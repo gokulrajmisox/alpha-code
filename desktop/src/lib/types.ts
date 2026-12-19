@@ -6,6 +6,8 @@ export type AppRoute =
   | "workspace"
   | "agents"
   | "vision"
+  | "memory"
+  | "product"
   | "activity"
   | "settings";
 
@@ -493,3 +495,403 @@ export interface ToastMessage {
   undoLabel?: string;
   onUndo?: () => void;
 }
+
+// =====================================================================
+// ALPHA MEMORY TYPES
+// =====================================================================
+
+export type MemoryCategory = "project" | "semantic" | "episodic" | "agent" | "preference";
+export type MemoryScope = "project" | "global" | "agent";
+export type MemorySearchMode = "hybrid" | "vector" | "keyword" | "graph";
+
+export interface MemoryEmbeddingSpaceSummary {
+  model_id: string;
+  dimensions: number;
+  vector_count: number;
+}
+
+export interface MemoryStorageStats {
+  db_path: string;
+  schema_version: number;
+  db_size_bytes: number;
+  wal_size_bytes: number;
+  total_projects: number;
+  total_collections: number;
+  total_items: number;
+  active_items: number;
+  total_vectors: number;
+  total_graph_nodes: number;
+  total_graph_edges: number;
+  category_counts: Record<string, number>;
+  embedding_models: MemoryEmbeddingSpaceSummary[];
+  integrity_ok: boolean;
+  fts5_enabled: boolean;
+}
+
+export interface MemoryProjectIndex {
+  id: string;
+  name: string;
+  root_path: string;
+  repo_revision: string | null;
+  languages: string[];
+  frameworks: string[];
+  indexed_files: number;
+  chunk_count: number;
+  vector_count: number;
+  graph_node_count: number;
+  graph_edge_count: number;
+  last_indexed_at: string | null;
+  last_job_status: string | null;
+}
+
+export interface MemoryCollection {
+  id: string;
+  project_id: string | null;
+  name: string;
+  category: MemoryCategory;
+  embedding_provider: string;
+  embedding_model: string;
+  embedding_dims: number | null;
+  status: string;
+  chunk_count: number;
+  vector_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MemoryItem {
+  id: string;
+  project_id: string | null;
+  collection_id: string;
+  category: MemoryCategory;
+  scope: MemoryScope;
+  agent_id: string | null;
+  agent_role: string | null;
+  title: string;
+  content: string;
+  source_path: string | null;
+  symbol_name: string | null;
+  language: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  repo_revision: string | null;
+  content_hash: string;
+  chunk_type: string;
+  trust: "high" | "medium" | "low";
+  user_approved: boolean;
+  active: boolean;
+  has_embedding: boolean;
+  embedding_model: string | null;
+  embedding_dims: number | null;
+  created_at: string;
+  updated_at: string;
+  access_count: number;
+  redacted: boolean;
+}
+
+export interface MemoryEvidenceCitation {
+  memory_id: string;
+  project_id: string | null;
+  source_path: string | null;
+  symbol_name: string | null;
+  language: string | null;
+  line_start: number | null;
+  line_end: number | null;
+  repo_revision: string | null;
+  content_hash: string;
+  excerpt: string;
+}
+
+export interface MemorySearchHit {
+  item: MemoryItem;
+  citation: MemoryEvidenceCitation;
+  score: number;
+  semantic_score: number | null;
+  lexical_score: number | null;
+  graph_score: number | null;
+  match_source: string;
+}
+
+export interface MemorySearchResponse {
+  query: string;
+  mode_used: MemorySearchMode;
+  hits: MemorySearchHit[];
+  vector_search_available: boolean;
+  active_embedding_model: string | null;
+  skipped_dimension_mismatches: number;
+  warnings: string[];
+  elapsed_ms: number;
+}
+
+export interface MemoryExclusionRule {
+  id: string;
+  project_id: string | null;
+  pattern: string;
+  reason: string;
+  built_in: boolean;
+}
+
+export interface MemoryPrivacySettings {
+  local_only: boolean;
+  allow_remote_embeddings: boolean;
+  store_episodic: boolean;
+  store_preferences_explicit_only: boolean;
+  max_storage_mb: number;
+  retention_days: number;
+  redact_secrets: boolean;
+  max_concurrent_workers: number;
+}
+
+export interface MemoryKnowledgeNode {
+  id: string;
+  project_id: string;
+  kind: string;
+  name: string;
+  path: string | null;
+  symbol: string | null;
+  updated_at: string;
+}
+
+export interface MemoryKnowledgeEdge {
+  id: string;
+  project_id: string;
+  from_node: string;
+  to_node: string;
+  relation: string;
+  weight: number;
+  evidence_path: string | null;
+  evidence_line: number | null;
+}
+
+export interface MemoryGraphSnapshot {
+  project_id: string;
+  nodes: MemoryKnowledgeNode[];
+  edges: MemoryKnowledgeEdge[];
+}
+
+export interface MemoryIngestReport {
+  job_id: string;
+  project_id: string;
+  status: string;
+  files_scanned: number;
+  files_indexed: number;
+  files_unchanged: number;
+  files_removed: number;
+  files_failed: number;
+  chunks_written: number;
+  chunks_deduplicated: number;
+  vectors_written: number;
+  secrets_redacted_count: number;
+  graph_nodes_written: number;
+  graph_edges_written: number;
+  warnings: string[];
+}
+
+// =====================================================================
+// ALPHA VISION 2.0 PERCEPTION TYPES
+// =====================================================================
+
+export interface VisionOcrBlock {
+  text: string;
+  bbox: { x: number; y: number; width: number; height: number };
+  confidence: number;
+  line_group: number;
+}
+
+export interface VisionDetectedElement {
+  id: string;
+  kind: string;
+  label: string;
+  source: string;
+  bbox: { x: number; y: number; width: number; height: number };
+  confidence: number;
+  interactable: boolean;
+  value: string | null;
+}
+
+export interface VisionObservation {
+  frame_id: number | null;
+  timestamp_ms: number;
+  scale_factor: number;
+  summary: string;
+  ocr: {
+    engine: string;
+    available: boolean;
+    status_message: string;
+    blocks: VisionOcrBlock[];
+    full_text: string;
+    elapsed_ms: number;
+  };
+  accessibility: {
+    engine: string;
+    available: boolean;
+    status_message: string;
+    window_title: string | null;
+    flat_count: number;
+    root: Record<string, unknown> | null;
+    elapsed_ms: number;
+  };
+  ui_elements: VisionDetectedElement[];
+}
+
+export interface VisionFrameHistoryEntry {
+  frame_id: number;
+  timestamp_ms: number;
+  width: number;
+  height: number;
+  mime_type: string;
+  byte_len: number;
+  active_window_title: string | null;
+  scale_factor: number;
+}
+
+// =====================================================================
+// PROJECT -> PRODUCT TYPES
+// =====================================================================
+
+export type IntakeMode =
+  | "existing_repository"
+  | "existing_local_project"
+  | "new_product_idea"
+  | "modernization";
+
+export type QualityGateKind =
+  | "requirements_review"
+  | "architecture_review"
+  | "implementation"
+  | "compile_and_type_check"
+  | "unit_tests"
+  | "integration_tests"
+  | "security_checks"
+  | "ux_verification"
+  | "code_review"
+  | "acceptance_criteria";
+
+export type QualityGateState = "pending" | "passed" | "failed" | "skipped_not_applicable";
+
+export interface GroundedStatement {
+  statement: string;
+  source:
+    | { kind: "repository_fact"; path: string; line: number | null; excerpt: string }
+    | { kind: "proposed_improvement"; rationale: string };
+}
+
+export interface ProductRoadmapItem {
+  id: string;
+  track: string;
+  title: string;
+  objective: string;
+  user_value: string;
+  priority: number;
+  dependencies: string[];
+  file_scope: string[];
+  technical_scope: string;
+  acceptance_criteria: string[];
+  test_strategy: string;
+  risk: string;
+  complexity: string;
+  approved: boolean;
+  status: string;
+  owner_role: string;
+  quality_gates: {
+    kind: QualityGateKind;
+    state: QualityGateState;
+    evidence: string | null;
+    updated_at: string | null;
+  }[];
+  vision_verification: {
+    task_id: string;
+    passed: boolean;
+    summary: string;
+    pixel_diff_ratio: number;
+    unexpected_dialog_detected: boolean;
+    verified_at: string;
+  } | null;
+}
+
+export interface ProductHealthMetric {
+  name: string;
+  score_pct: number | null;
+  numerator: number;
+  denominator: number;
+  formula_explanation: string;
+  status: string;
+}
+
+export interface ProductWorkspaceState {
+  project_id: string;
+  intake_mode: IntakeMode;
+  idea_summary: string | null;
+  discovery: {
+    project_name: string;
+    root_path: string;
+    repo_revision: string | null;
+    detected_version: string | null;
+    languages: string[];
+    frameworks: string[];
+    manifests: string[];
+    entry_points: string[];
+    api_files: string[];
+    schema_files: string[];
+    auth_files: string[];
+    test_files: string[];
+    doc_files: string[];
+    ci_and_deploy_files: string[];
+    license_files: string[];
+    build_scripts: string[];
+    test_scripts: string[];
+    source_file_count: number;
+    debt_markers: { path: string; line: number; marker: string; text: string }[];
+    exists_summary: string[];
+    incomplete_summary: string[];
+    missing_summary: string[];
+  };
+  definition: {
+    product_name: string;
+    purpose: GroundedStatement;
+    problem_statement: GroundedStatement;
+    main_capabilities: GroundedStatement[];
+    product_risks: GroundedStatement[];
+    security_requirements: GroundedStatement[];
+  };
+  architecture: {
+    system_overview: GroundedStatement;
+    components: GroundedStatement[];
+    data_architecture: GroundedStatement[];
+    api_design: GroundedStatement[];
+    auth_design: GroundedStatement;
+    deployment_architecture: GroundedStatement;
+    architectural_debt: GroundedStatement[];
+  };
+  roadmap: {
+    items: ProductRoadmapItem[];
+    last_updated: string;
+  };
+  release: {
+    version_detected: string | null;
+    build_scripts_present: boolean;
+    test_scripts_present: boolean;
+    manifest_present: boolean;
+    license_present: boolean;
+    changelog_present: boolean;
+    readme_present: boolean;
+    ci_present: boolean;
+    signing_ready: boolean;
+    checksums: { path: string; sha256: string; size_bytes: number }[];
+    blockers: string[];
+    completed_features: number;
+    total_features: number;
+    requires_human_approval: boolean;
+    ready_for_human_signoff: boolean;
+  };
+  health: {
+    project_id: string;
+    product_name: string;
+    metrics: ProductHealthMetric[];
+    overall_note: string;
+    calculated_at: string;
+  };
+  generated_docs: Record<string, string>;
+  updated_at: string;
+}
+

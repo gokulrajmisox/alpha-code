@@ -409,4 +409,193 @@ export const alphaIpc = {
     requireTauri();
     return invoke<{ ok: boolean; message: string }>("start_daemon");
   },
+
+  // --- ALPHA VISION 2.0 ---
+  async visionGetPerception(): Promise<import("./types").VisionObservation> {
+    requireTauri();
+    return invoke("vision_get_perception");
+  },
+  async visionGetFrames(): Promise<{ frames: import("./types").VisionFrameHistoryEntry[] }> {
+    requireTauri();
+    return invoke("vision_get_frames");
+  },
+  async visionSetPolicy(permissionProfile?: string, localOnly?: boolean): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("vision_set_policy", {
+      permissionProfile: permissionProfile ?? null,
+      localOnly: localOnly ?? null,
+    });
+  },
+  async visionObserveTarget(target: string, targetId?: string): Promise<VisionStatus> {
+    requireTauri();
+    return invoke("vision_observe_target", { target, targetId: targetId ?? null });
+  },
+  async visionRunVerifiedTask(request: Record<string, unknown>): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("vision_run_verified_task", { request });
+  },
+
+  // --- ALPHA MEMORY ---
+  async memoryGetStats(): Promise<import("./types").MemoryStorageStats | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("memory_get_stats");
+  },
+  async memoryListProjects(): Promise<import("./types").MemoryProjectIndex[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("memory_list_projects");
+  },
+  async memoryListCollections(projectId?: string): Promise<import("./types").MemoryCollection[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("memory_list_collections", { projectId: projectId ?? null });
+  },
+  async memoryListItems(projectId?: string, category?: string, limit = 100): Promise<import("./types").MemoryItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("memory_list_items", {
+      projectId: projectId ?? null,
+      category: category ?? null,
+      requestingAgentId: null,
+      limit,
+    });
+  },
+  async memoryDeleteItem(memoryId: string): Promise<boolean> {
+    requireTauri();
+    return invoke("memory_delete_item", { memoryId, requestingAgentId: null });
+  },
+  async memoryDeleteProject(projectId: string): Promise<boolean> {
+    requireTauri();
+    return invoke("memory_delete_project", { projectId });
+  },
+  async memorySearch(
+    query: Record<string, unknown>,
+    embeddingProvider?: string,
+    embeddingModel?: string,
+    embeddingEndpoint?: string
+  ): Promise<import("./types").MemorySearchResponse> {
+    requireTauri();
+    return invoke("memory_search", {
+      query,
+      embeddingProvider: embeddingProvider ?? null,
+      embeddingModel: embeddingModel ?? null,
+      embeddingEndpoint: embeddingEndpoint ?? null,
+    });
+  },
+  async memoryIngestProject(
+    path: string,
+    projectName?: string,
+    forceReindex = false,
+    embeddingProvider?: string,
+    embeddingModel?: string,
+    embeddingEndpoint?: string
+  ): Promise<import("./types").MemoryIngestReport> {
+    requireTauri();
+    return invoke("memory_ingest_project", {
+      path,
+      projectName: projectName ?? null,
+      forceReindex,
+      embeddingProvider: embeddingProvider ?? null,
+      embeddingModel: embeddingModel ?? null,
+      embeddingEndpoint: embeddingEndpoint ?? null,
+    });
+  },
+  async memoryCancelIngest(): Promise<boolean> {
+    requireTauri();
+    return invoke("memory_cancel_ingest");
+  },
+  async memoryQueryGraph(projectId: string, search?: string): Promise<import("./types").MemoryGraphSnapshot> {
+    requireTauri();
+    return invoke("memory_query_graph", {
+      options: { project_id: projectId, search: search ?? null, limit: 150 },
+    });
+  },
+  async memoryListExclusions(projectId?: string): Promise<import("./types").MemoryExclusionRule[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("memory_list_exclusions", { projectId: projectId ?? null });
+  },
+  async memoryAddExclusion(pattern: string, reason: string, projectId?: string): Promise<import("./types").MemoryExclusionRule> {
+    requireTauri();
+    return invoke("memory_add_exclusion", { projectId: projectId ?? null, pattern, reason });
+  },
+  async memoryRemoveExclusion(ruleId: string): Promise<boolean> {
+    requireTauri();
+    return invoke("memory_remove_exclusion", { ruleId });
+  },
+  async memoryGetPrivacy(): Promise<import("./types").MemoryPrivacySettings | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("memory_get_privacy");
+  },
+  async memoryUpdatePrivacy(settings: import("./types").MemoryPrivacySettings): Promise<import("./types").MemoryPrivacySettings> {
+    requireTauri();
+    return invoke("memory_update_privacy", { settings });
+  },
+  async memoryCreateBackup(destPath: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("memory_create_backup", { destPath });
+  },
+  async memoryRestoreBackup(backupPath: string): Promise<import("./types").MemoryStorageStats> {
+    requireTauri();
+    return invoke("memory_restore_backup", { backupPath });
+  },
+
+  // --- PROJECT -> PRODUCT ---
+  async productListWorkspaces(): Promise<import("./types").ProductWorkspaceState[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("product_list_workspaces");
+  },
+  async productAnalyzeRepository(
+    path: string,
+    intakeMode?: import("./types").IntakeMode,
+    ideaSummary?: string
+  ): Promise<{ project_id: string; product_state: import("./types").ProductWorkspaceState }> {
+    requireTauri();
+    return invoke("product_analyze_repository", {
+      path,
+      intakeMode: intakeMode ?? "existing_repository",
+      ideaSummary: ideaSummary ?? null,
+    });
+  },
+  async productApproveRoadmapItem(
+    projectId: string,
+    itemId: string,
+    approved: boolean,
+    priority?: number
+  ): Promise<import("./types").ProductWorkspaceState> {
+    requireTauri();
+    return invoke("product_approve_roadmap_item", {
+      projectId,
+      itemId,
+      approved,
+      priority: priority ?? null,
+    });
+  },
+  async productUpdateQualityGate(
+    projectId: string,
+    itemId: string,
+    gate: import("./types").QualityGateKind,
+    gateState: import("./types").QualityGateState,
+    evidence?: string
+  ): Promise<import("./types").ProductWorkspaceState> {
+    requireTauri();
+    return invoke("product_update_quality_gate", {
+      projectId,
+      itemId,
+      gate,
+      gateState,
+      evidence: evidence ?? null,
+    });
+  },
+  async productGenerateDoc(
+    projectId: string,
+    kind: string
+  ): Promise<[import("./types").ProductWorkspaceState, string]> {
+    requireTauri();
+    return invoke("product_generate_doc", { projectId, kind });
+  },
+  async productExportPlan(projectId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("product_export_plan", { projectId });
+  },
+  async productValidateRoadmap(projectId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("product_validate_roadmap", { projectId });
+  },
 };

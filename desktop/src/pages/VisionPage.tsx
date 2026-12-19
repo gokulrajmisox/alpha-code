@@ -20,6 +20,54 @@ export default function VisionPage() {
   const { vision, refreshVision, pushToast } = useAppStore();
   const [busy, setBusy] = useState(false);
   const [commandDraft, setCommandDraft] = useState("");
+  const [captureTarget, setCaptureTarget] = useState("primary_monitor");
+  const [permissionProfile, setPermissionProfile] = useState("approval_required");
+  const [perception, setPerception] = useState<import("../lib/types").VisionObservation | null>(null);
+  const [frameHistory, setFrameHistory] = useState<import("../lib/types").VisionFrameHistoryEntry[]>([]);
+
+  const handleLoadPerception = async () => {
+    if (!vision?.reachable) return;
+    setBusy(true);
+    try {
+      const [obs, frames] = await Promise.all([
+        alphaIpc.visionGetPerception(),
+        alphaIpc.visionGetFrames(),
+      ]);
+      setPerception(obs);
+      setFrameHistory(frames.frames ?? []);
+      await refreshVision();
+      pushToast({ title: "Perception updated", description: obs.summary, tone: "info" });
+    } catch (err) {
+      pushToast({ title: "Perception inspection failed", description: String(err), tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handlePolicyChange = async (next: string) => {
+    setPermissionProfile(next);
+    if (!vision?.reachable) return;
+    try {
+      await alphaIpc.visionSetPolicy(next, vision.local_only);
+      pushToast({ title: `Vision policy set to ${next}`, tone: "success" });
+    } catch (err) {
+      pushToast({ title: "Could not update policy", description: String(err), tone: "error" });
+    }
+  };
+
+  const handleCaptureTarget = async () => {
+    if (!vision?.reachable) return;
+    setBusy(true);
+    try {
+      await alphaIpc.visionObserveTarget(captureTarget);
+      await refreshVision();
+      pushToast({ title: `Captured target: ${captureTarget}`, tone: "info" });
+    } catch (err) {
+      pushToast({ title: "Targeted capture failed", description: String(err), tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
 
   const handleDelegateCommand = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -318,6 +366,45 @@ export default function VisionPage() {
                 Submit to Vision
               </Button>
             </form>
+          </div>
+
+          <div className="border-t border-[var(--border-subtle)] pt-5 space-y-2.5">
+            <h2 className="type-eyebrow">Perception & policy (v2)</h2>
+            <select
+              aria-label="Capture target"
+              value={captureTarget}
+              onChange={(e) => setCaptureTarget(e.target.value)}
+              className="h-8 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-app)] px-2 text-[12px] text-[var(--text-primary)]"
+            >
+              <option value="primary_monitor">Primary monitor</option>
+              <option value="active_window">Active window</option>
+              <option value="virtual_desktop">Full virtual desktop</option>
+            </select>
+            <select
+              aria-label="Permission profile"
+              value={permissionProfile}
+              onChange={(e) => void handlePolicyChange(e.target.value)}
+              className="h-8 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-app)] px-2 text-[12px] text-[var(--text-primary)]"
+            >
+              <option value="read_only">Policy: Read-only</option>
+              <option value="approval_required">Policy: Approval required</option>
+              <option value="trusted">Policy: Trusted (still gates Critical)</option>
+            </select>
+            <div className="flex flex-wrap gap-2">
+              <Button size="sm" variant="secondary" disabled={!vision?.reachable || busy} onClick={() => void handleCaptureTarget()}>
+                Capture target
+              </Button>
+              <Button size="sm" variant="secondary" disabled={!vision?.reachable || busy} onClick={() => void handleLoadPerception()}>
+                Inspect OCR / UIA
+              </Button>
+            </div>
+            {perception && (
+              <div className="space-y-1.5 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-app)] p-2.5 text-[11px] text-[var(--text-secondary)]">
+                <p>OCR: <strong>{perception.ocr.available ? `${perception.ocr.blocks.length} blocks` : "unavailable"}</strong></p>
+                <p>A11y: <strong>{perception.accessibility.available ? `${perception.accessibility.flat_count} nodes` : "unavailable"}</strong></p>
+                <p>UI elements: <strong>{perception.ui_elements.length}</strong> · Frames: <strong>{frameHistory.length}</strong></p>
+              </div>
+            )}
           </div>
 
           <div className="border-t border-[var(--border-subtle)] pt-5">

@@ -4,7 +4,9 @@ mod agent_profiles;
 mod daemon_client;
 mod logger;
 mod mcp_config;
+mod memory_commands;
 mod models;
+mod product_commands;
 mod provider_registry;
 mod secret_store;
 mod swarm_traffic;
@@ -12,6 +14,7 @@ mod swarm_traffic;
 use agent_profiles::{
     load_agent_profiles, remove_agent_profile_from, save_agent_profile_to, AgentRoleProfile,
 };
+use alpha_memory::AlphaMemoryEngine;
 use chrono::Utc;
 use daemon_client::{DaemonClientManager, DaemonConnectionStatus, DaemonError};
 use logger::{log_event, redact_secrets};
@@ -34,6 +37,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use swarm_traffic::{append_desktop_comm_log, load_traffic_feed, SwarmTrafficFeed};
@@ -49,6 +53,8 @@ struct AppState {
     vision_sidecar: Mutex<Option<Child>>,
     running_tasks: Arc<Mutex<HashMap<String, Child>>>,
     daemon: Arc<DaemonClientManager>,
+    memory_engine: Mutex<Option<Arc<AlphaMemoryEngine>>>,
+    memory_cancel: Arc<AtomicBool>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -2407,6 +2413,104 @@ async fn vision_delegate_command(
 }
 
 #[tauri::command]
+async fn vision_get_perception() -> Result<Value, String> {
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(6))?;
+    let resp = client
+        .get(format!("http://{bind}/api/perception"))
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision perception failed", resp).await);
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Invalid perception JSON: {e}"))
+}
+
+#[tauri::command]
+async fn vision_get_frames() -> Result<Value, String> {
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(3))?;
+    let resp = client
+        .get(format!("http://{bind}/api/frames"))
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision frame history failed", resp).await);
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Invalid frame history JSON: {e}"))
+}
+
+#[tauri::command]
+async fn vision_set_policy(
+    permission_profile: Option<String>,
+    local_only: Option<bool>,
+) -> Result<Value, String> {
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(4))?;
+    let resp = client
+        .post(format!("http://{bind}/api/policy"))
+        .json(&json!({
+            "permission_profile": permission_profile,
+            "local_only": local_only,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision policy update failed", resp).await);
+    }
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Invalid policy JSON: {e}"))
+}
+
+#[tauri::command]
+async fn vision_observe_target(
+    state: tauri::State<'_, AppState>,
+    target: String,
+    target_id: Option<String>,
+) -> Result<VisionStatus, String> {
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(6))?;
+    let resp = client
+        .post(format!("http://{bind}/api/observe"))
+        .json(&json!({
+            "target": target,
+            "target_id": target_id,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision targeted capture failed", resp).await);
+    }
+    Ok(
+        fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3)).await,
+    )
+}
+
+#[tauri::command]
+async fn vision_run_verified_task(request: Value) -> Result<Value, String> {
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(12))?;
+    let resp = client
+        .post(format!("http://{bind}/api/verify-task"))
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    resp.json::<Value>()
+        .await
+        .map_err(|e| format!("Invalid verify-task JSON: {e}"))
+}
+
+#[tauri::command]
 async fn get_vision_status(state: tauri::State<'_, AppState>) -> Result<VisionStatus, String> {
     let settings = load_stored_settings();
     let managed = sidecar_alive(&state);
@@ -2896,6 +3000,44 @@ pub fn run() {
             vision_confirm,
             vision_set_mic,
             vision_delegate_command,
+            vision_get_perception,
+            vision_get_frames,
+            vision_set_policy,
+            vision_observe_target,
+            vision_run_verified_task,
+            memory_commands::memory_get_stats,
+            memory_commands::memory_list_projects,
+            memory_commands::memory_list_collections,
+            memory_commands::memory_list_items,
+            memory_commands::memory_store_item,
+            memory_commands::memory_delete_item,
+            memory_commands::memory_delete_project,
+            memory_commands::memory_search,
+            memory_commands::memory_ingest_project,
+            memory_commands::memory_cancel_ingest,
+            memory_commands::memory_query_graph,
+            memory_commands::memory_list_exclusions,
+            memory_commands::memory_add_exclusion,
+            memory_commands::memory_remove_exclusion,
+            memory_commands::memory_get_privacy,
+            memory_commands::memory_update_privacy,
+            memory_commands::memory_list_jobs,
+            memory_commands::memory_create_backup,
+            memory_commands::memory_restore_backup,
+            memory_commands::memory_assemble_context,
+            memory_commands::memory_import_legacy,
+            product_commands::product_list_workspaces,
+            product_commands::product_get_workspace,
+            product_commands::product_analyze_repository,
+            product_commands::product_approve_roadmap_item,
+            product_commands::product_update_quality_gate,
+            product_commands::product_validate_roadmap,
+            product_commands::product_export_plan,
+            product_commands::product_generate_doc,
+            product_commands::product_evaluate_release,
+            product_commands::product_prepare_task_context,
+            product_commands::product_attach_vision_verification,
+            product_commands::product_plan_failure_recovery,
             list_activity,
             clear_activity,
             open_project_folder,

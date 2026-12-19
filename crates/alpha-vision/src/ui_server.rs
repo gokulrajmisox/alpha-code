@@ -88,7 +88,23 @@ pub fn dispatch_request(
             )
         }
         ("POST", "/api/observe") => {
-            match runtime.observe("ui_operator", CaptureTarget::PrimaryMonitor, None) {
+            let v: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let target = match v.get("target").and_then(Value::as_str).unwrap_or("primary_monitor") {
+                "virtual_desktop" => CaptureTarget::VirtualDesktop,
+                "active_window" => CaptureTarget::ActiveWindow,
+                "monitor" => v
+                    .get("target_id")
+                    .and_then(Value::as_str)
+                    .map(|id| CaptureTarget::Monitor(id.to_string()))
+                    .unwrap_or(CaptureTarget::PrimaryMonitor),
+                "window" => v
+                    .get("target_id")
+                    .and_then(|x| x.as_u64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+                    .map(CaptureTarget::Window)
+                    .unwrap_or(CaptureTarget::ActiveWindow),
+                _ => CaptureTarget::PrimaryMonitor,
+            };
+            match runtime.observe("ui_operator", target, None) {
                 Ok(frame) => {
                     let preview = format!(
                         "data:{};base64,{}",
@@ -102,6 +118,60 @@ pub fn dispatch_request(
                     )
                 }
                 Err(e) => ("400 Bad Request", "application/json", json!({ "error": e.to_string() }).to_string()),
+            }
+        }
+        ("GET", "/api/perception") => {
+            match runtime.observe_perception("ui_operator", CaptureTarget::PrimaryMonitor) {
+                Ok(obs) => ("200 OK", "application/json", serde_json::to_string(&obs).unwrap_or_default()),
+                Err(e) => ("409 Conflict", "application/json", json!({ "error": e.to_string() }).to_string()),
+            }
+        }
+        ("GET", "/api/frames") => {
+            let frames = runtime.frame_history();
+            ("200 OK", "application/json", json!({ "frames": frames }).to_string())
+        }
+        ("GET", "/api/audit") => {
+            let status = runtime.status();
+            ("200 OK", "application/json", json!({ "audit_tail": status.safety.audit_tail }).to_string())
+        }
+        ("POST", "/api/policy") => {
+            let v: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            if let Some(prof_raw) = v.get("permission_profile").and_then(Value::as_str) {
+                let profile = match prof_raw.trim().to_ascii_lowercase().as_str() {
+                    "read_only" => crate::computer_use::PermissionProfile::ReadOnly,
+                    "trusted" => crate::computer_use::PermissionProfile::Trusted,
+                    _ => crate::computer_use::PermissionProfile::ApprovalRequired,
+                };
+                runtime.set_permission_profile(profile);
+            }
+            let local_only = v.get("local_only").and_then(Value::as_bool);
+            if local_only.is_some() {
+                let cur = runtime.status().provider;
+                runtime.set_provider(cur.provider, Some(cur.model), local_only);
+            }
+            (
+                "200 OK",
+                "application/json",
+                json!({
+                    "ok": true,
+                    "permission_profile": runtime.permission_profile(),
+                    "local_only": runtime.status().provider.local_only
+                })
+                .to_string(),
+            )
+        }
+        ("POST", "/api/verify-task") => {
+            match serde_json::from_str::<crate::computer_use::VisionTaskRequest>(body) {
+                Ok(req) => {
+                    let result = runtime.run_verified_task(&req);
+                    let code = match result.status.as_str() {
+                        "completed" => "200 OK",
+                        "needs_approval" | "blocked" | "stopped" | "paused" => "409 Conflict",
+                        _ => "422 Unprocessable Entity",
+                    };
+                    (code, "application/json", serde_json::to_string(&result).unwrap_or_default())
+                }
+                Err(e) => ("400 Bad Request", "application/json", json!({ "error": format!("Invalid task request: {e}") }).to_string()),
             }
         }
         ("POST", "/api/pause") => {
@@ -183,7 +253,8 @@ pub fn dispatch_request(
             let v: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
             let active = v.get("mic_streaming").and_then(|b| b.as_bool()).unwrap_or(false);
             runtime.set_mic_streaming(active);
-            ("200 OK", "application/json", json!({ "mic_streaming": active }).to_string())
+            let actual = runtime.status().voice.mic_streaming;
+            ("200 OK", "application/json", json!({ "mic_streaming": actual, "voice_mode": runtime.status().voice.mode.as_str() }).to_string())
         }
         _ => ("404 Not Found", "application/json", json!({ "error": "not found" }).to_string()),
     }

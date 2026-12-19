@@ -3,8 +3,10 @@
 pub mod agents;
 pub mod bench;
 pub mod capture;
+pub mod computer_use;
 pub mod config;
 pub mod mcp_server;
+pub mod perception;
 pub mod platform;
 pub mod providers;
 pub mod safety;
@@ -13,7 +15,14 @@ pub mod voice;
 
 use anyhow::Result;
 use capture::{CaptureManager, CapturedFrame};
+use computer_use::{
+    ObservePlanActVerifyEngine, PermissionProfile, VisionTaskRequest, VisionTaskResult,
+};
 use config::{AlphaVisionConfig, VisionProviderKind};
+use perception::{
+    DesktopObservation, FrameHistoryEntry, FrameHistoryRing, PlatformAccessibilityInspector,
+    TesseractCliOcrEngine,
+};
 use platform::{
     CaptureTarget, DesktopAction, DesktopBackend, MonitorInfo, PlatformCapabilities, Rect,
     WindowInfo, create_native_backend,
@@ -49,6 +58,10 @@ pub struct VisionRuntimeStatus {
     pub active_window: Option<WindowInfo>,
     pub last_frame: Option<CapturedFrame>,
     pub annotations: Vec<DesktopAnnotation>,
+    #[serde(default)]
+    pub permission_profile: PermissionProfile,
+    #[serde(default)]
+    pub frame_history_count: usize,
 }
 
 pub struct AlphaVisionRuntime {
@@ -61,6 +74,8 @@ pub struct AlphaVisionRuntime {
     annotations: Mutex<Vec<DesktopAnnotation>>,
     next_annotation_id: Mutex<u64>,
     screen_capture_active: Mutex<bool>,
+    frame_history: Mutex<FrameHistoryRing>,
+    permission_profile: Mutex<PermissionProfile>,
 }
 
 impl AlphaVisionRuntime {
@@ -83,6 +98,8 @@ impl AlphaVisionRuntime {
             annotations: Mutex::new(Vec::new()),
             next_annotation_id: Mutex::new(1),
             screen_capture_active: Mutex::new(false),
+            frame_history: Mutex::new(FrameHistoryRing::new(24)),
+            permission_profile: Mutex::new(PermissionProfile::ApprovalRequired),
         }
     }
 
@@ -142,11 +159,54 @@ impl AlphaVisionRuntime {
         );
         *self.screen_capture_active.lock().unwrap() = false;
         let frame = res?;
+        let scale_factor = self
+            .backend
+            .list_monitors()
+            .ok()
+            .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.scale_factor))
+            .unwrap_or(1.0);
+        let active_title = self.foreground_window().map(|w| w.title);
+        self.frame_history.lock().unwrap().push(FrameHistoryEntry {
+            frame_id: frame.frame_id,
+            timestamp_ms: frame.captured_at_ms,
+            width: frame.width,
+            height: frame.height,
+            mime_type: frame.mime_type.clone(),
+            byte_len: frame.image_bytes.len(),
+            active_window_title: active_title,
+            scale_factor,
+        });
         self.safety
             .lock()
             .unwrap()
             .record_observed_frame(frame.clone(), actor);
         Ok(frame)
+    }
+
+    pub fn frame_history(&self) -> Vec<FrameHistoryEntry> {
+        self.frame_history.lock().unwrap().list()
+    }
+
+    pub fn permission_profile(&self) -> PermissionProfile {
+        *self.permission_profile.lock().unwrap()
+    }
+
+    pub fn set_permission_profile(&self, profile: PermissionProfile) {
+        *self.permission_profile.lock().unwrap() = profile;
+    }
+
+    pub fn observe_perception(&self, actor: &str, target: CaptureTarget) -> Result<DesktopObservation> {
+        let ocr = TesseractCliOcrEngine::default();
+        let a11y = PlatformAccessibilityInspector;
+        let (obs, _) = ObservePlanActVerifyEngine::build_observation(self, actor, target, &ocr, &a11y)?;
+        Ok(obs)
+    }
+
+    pub fn run_verified_task(&self, req: &VisionTaskRequest) -> VisionTaskResult {
+        let profile = self.permission_profile();
+        let ocr = TesseractCliOcrEngine::default();
+        let a11y = PlatformAccessibilityInspector;
+        ObservePlanActVerifyEngine::run_task(self, req, profile, &ocr, &a11y)
     }
 
     pub fn act(
@@ -328,6 +388,8 @@ impl AlphaVisionRuntime {
             active_window: self.foreground_window(),
             last_frame,
             annotations,
+            permission_profile: self.permission_profile(),
+            frame_history_count: self.frame_history.lock().unwrap().list().len(),
         }
     }
 }

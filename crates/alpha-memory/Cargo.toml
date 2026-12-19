@@ -1,0 +1,32 @@
+[package]
+name = "alpha-memory"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ALPHA MEMORY: local-first SQLite FTS5 + exact vector intelligence, repository ingestion, knowledge graph, and hybrid retrieval engine"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "alpha_memory"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.41", features = ["bundled", "fallible_uint"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util"] }
+
+[lints]
+workspace = true

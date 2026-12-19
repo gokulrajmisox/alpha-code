@@ -8,10 +8,12 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  Database,
   Eye,
   FolderGit2,
   FolderPlus,
   Home,
+  Layers,
   Monitor,
   Moon,
   PanelLeft,
@@ -40,8 +42,10 @@ const NAV_ITEMS: {
 }[] = [
   { id: "home", label: "Home", icon: Home, shortcut: "H" },
   { id: "projects", label: "Projects", icon: FolderGit2, shortcut: "P" },
+  { id: "product", label: "Product", icon: Layers, shortcut: "O" },
   { id: "agents", label: "Agents", icon: Bot, shortcut: "A" },
   { id: "vision", label: "Vision", icon: Eye, shortcut: "V" },
+  { id: "memory", label: "Memory", icon: Database, shortcut: "M" },
   { id: "activity", label: "Activity", icon: Activity, shortcut: "L" },
   { id: "settings", label: "Settings", icon: Settings, shortcut: "S" },
 ];
@@ -254,9 +258,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         const map: Record<string, AppRoute> = {
           h: "home",
           p: "projects",
+          o: "product",
           w: "workspace",
           a: "agents",
           v: "vision",
+          m: "memory",
           l: "activity",
           s: "settings",
         };

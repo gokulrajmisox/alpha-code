@@ -12,6 +12,8 @@ const ProjectsPage = lazy(() => import("./pages/ProjectsPage"));
 const WorkspacePage = lazy(() => import("./pages/WorkspacePage"));
 const AgentsPage = lazy(() => import("./pages/AgentsPage"));
 const VisionPage = lazy(() => import("./pages/VisionPage"));
+const MemoryPage = lazy(() => import("./pages/MemoryPage"));
+const ProductPage = lazy(() => import("./pages/ProductPage"));
 const ActivityPage = lazy(() => import("./pages/ActivityPage"));
 const SettingsPage = lazy(() => import("./pages/SettingsPage"));
 
@@ -49,6 +51,8 @@ export default function App() {
             {route === "workspace" && <WorkspacePage />}
             {route === "agents" && <AgentsPage />}
             {route === "vision" && <VisionPage />}
+            {route === "memory" && <MemoryPage />}
+            {route === "product" && <ProductPage />}
             {route === "activity" && <ActivityPage />}
             {route === "settings" && <SettingsPage />}
           </motion.div>

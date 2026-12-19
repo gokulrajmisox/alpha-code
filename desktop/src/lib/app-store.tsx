@@ -86,7 +86,7 @@ const AppStoreContext = createContext<AppStoreValue | null>(null);
 const ONBOARDING_KEY = "alpha-desktop-onboarding-dismissed";
 const READ_IDS_KEY = "alpha-desktop-read-activity-ids";
 const LAST_PROJECT_KEY = "alpha-desktop-last-project-id";
-const VALID_ROUTES: AppRoute[] = ["home", "projects", "workspace", "agents", "vision", "activity", "settings"];
+const VALID_ROUTES: AppRoute[] = ["home", "projects", "workspace", "agents", "vision", "memory", "product", "activity", "settings"];
 
 function routeFromLocation(): AppRoute {
   try {

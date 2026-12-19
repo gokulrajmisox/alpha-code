@@ -1,0 +1,30 @@
+[package]
+name = "alpha-product"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ALPHA CODE Project-to-Product engine: discovery, product & architecture intelligence, roadmap DAG, quality gates, docs generation, release readiness, and ALPHA CORE integration"
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "alpha_product"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-memory = { path = "../alpha-memory" }
+alpha-plan = { path = "../alpha-plan" }
+alpha-swarm-core = { path = "../alpha-swarm-core" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

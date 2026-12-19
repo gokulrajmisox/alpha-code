@@ -21,6 +21,8 @@ members = [
     "crates/alpha-ambient-types",
     "crates/alpha-auth-types",
     "crates/alpha-embedding",
+    "crates/alpha-memory",
+    "crates/alpha-product",
     "crates/alpha-gateway-types",
     "crates/alpha-import-core",
     "crates/alpha-pdf",
