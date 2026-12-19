@@ -1,6 +1,9 @@
 import { useMemo, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Bot,
+  ChevronDown,
+  ChevronRight,
   GitFork,
   Pause,
   Play,
@@ -10,13 +13,13 @@ import {
   Square,
   UserCheck,
 } from "lucide-react";
-import { AnimatedContent, ShinyText } from "../components/alpha-motion";
+import { AnimatedContent } from "../components/alpha-motion";
+import { AgentRelay, ContextMeter } from "../components/react-bits";
 import {
   Button,
   EmptyState,
   Input,
   PageHeader,
-  Panel,
   ProgressBar,
   StatusBadge,
   ToggleSwitch,
@@ -24,12 +27,23 @@ import {
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
 import type { AgentRecord } from "../lib/types";
-import { formatNumber, friendlyAgentStatus } from "../lib/utils";
+import { cn, formatNumber, friendlyAgentStatus } from "../lib/utils";
 
 export default function AgentsPage() {
-  const { agents, refreshAgents, pushToast, askConfirm, setRoute } = useAppStore();
+  const {
+    agents,
+    settings,
+    selectedAgentId: selectedId,
+    setSelectedAgentId: setSelectedId,
+    refreshAgents,
+    pushToast,
+    askConfirm,
+    setRoute,
+  } = useAppStore();
+  const reduced = useReducedMotion();
   const [advanced, setAdvanced] = useState(false);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [expandedId, setExpandedId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -39,6 +53,14 @@ export default function AgentsPage() {
     () => list.find((a) => a.id === selectedId) ?? list[0] ?? null,
     [list, selectedId]
   );
+
+  const tokenItems = useMemo(() => {
+    if (!selected) return [];
+    const items: { label: string; tokens: number }[] = [];
+    if (selected.context_tokens != null) items.push({ label: "Context", tokens: selected.context_tokens });
+    if (selected.output_tokens != null) items.push({ label: "Output", tokens: selected.output_tokens });
+    return items;
+  }, [selected]);
 
   const handleControl = async (
     agent: AgentRecord,
@@ -62,19 +84,15 @@ export default function AgentsPage() {
   };
 
   return (
-    <div className="mx-auto max-w-6xl px-6 py-8">
+    <div className="mx-auto max-w-[1140px] px-6 py-9 md:px-10">
       <PageHeader
-        eyebrow="Multi-Agent"
-        title="Agent Center"
-        description="See what agents are working on in plain language. Toggle Advanced view to inspect task dependencies."
+        eyebrow="Control Center"
+        title="Agents"
+        description="Structured execution timeline for orchestrator and worker sessions. Toggle Advanced view to inspect routing and dependencies."
         actions={
           <>
-            <div className="flex items-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3">
-              <ToggleSwitch
-                checked={advanced}
-                onChange={setAdvanced}
-                label="Advanced view"
-              />
+            <div className="flex items-center px-1">
+              <ToggleSwitch checked={advanced} onChange={setAdvanced} label="Advanced" />
             </div>
             <Button variant="secondary" size="sm" onClick={() => void refreshAgents()}>
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -86,16 +104,16 @@ export default function AgentsPage() {
 
       {list.length === 0 ? (
         <EmptyState
-          icon={<Bot className="h-5 w-5" aria-hidden="true" />}
+          icon={<Bot className="h-4 w-4" aria-hidden="true" />}
           title={
             agents?.connection === "offline"
-              ? "Backend is offline"
-              : "No agents are running right now"
+              ? "Runtime disconnected"
+              : "No active agent sessions"
           }
           description={
             agents?.connection === "offline"
-              ? "Open ALPHA CODE inside the Tauri desktop app to connect to live agent sessions."
-              : "ALPHA CODE reads real sessions from ~/.alpha/state/swarm/. Start a task from Home when you are ready."
+              ? "Launch inside the Tauri desktop shell to stream live swarm state from ~/.alpha/state/swarm/."
+              : "Start a task from Home to dispatch an orchestrator and worker agents here."
           }
           action={
             <Button variant="primary" onClick={() => setRoute("home")}>
@@ -104,93 +122,214 @@ export default function AgentsPage() {
           }
         />
       ) : (
-        <AnimatedContent className="grid grid-cols-1 gap-5 lg:grid-cols-3">
-          {/* Agent Cards */}
-          <div className="space-y-2.5 lg:col-span-2">
-            {list.map((agent) => {
-              const st = friendlyAgentStatus(agent.status);
-              const isSelected = selected?.id === agent.id;
-              return (
-                <button
-                  key={agent.id}
-                  type="button"
-                  onClick={() => setSelectedId(agent.id)}
-                  className={`w-full rounded-[var(--radius-md)] border p-4 text-left transition-colors cursor-pointer ${
-                    isSelected
-                      ? "border-[var(--accent)] bg-[var(--bg-elevated)]"
-                      : "border-[var(--border)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]"
-                  }`}
-                >
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
-                          {agent.label}
-                        </span>
-                        <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[10.5px] capitalize text-[var(--text-secondary)]">
-                          {agent.role}
-                        </span>
-                      </div>
-                      <p className="mt-1 line-clamp-2 text-[13px] text-[var(--text-secondary)]">
-                        {agent.assigned_task ?? "Standing by for instructions"}
-                      </p>
-                    </div>
-                    <StatusBadge tone={st.tone}>
-                      {agent.status === "working" ? <ShinyText text={st.label} /> : st.label}
-                    </StatusBadge>
-                  </div>
+        <AnimatedContent className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_316px]">
+          {/* Engineering Execution Timeline (no nested card soup) */}
+          <div className="min-w-0">
+            <div className="flex items-center justify-between border-b border-[var(--border)] pb-2 text-[11px] font-mono uppercase tracking-[0.1em] text-[var(--text-tertiary)]">
+              <span>Agent / Assignment</span>
+              <span>Status</span>
+            </div>
 
-                  {agent.progress_pct != null && (
-                    <div className="mt-3 space-y-1">
-                      <div className="flex justify-between text-[11px] text-[var(--text-tertiary)]">
-                        <span>Progress</span>
-                        <span className="font-mono">{agent.progress_pct}%</span>
-                      </div>
-                      <ProgressBar value={agent.progress_pct} tone={st.tone} />
-                    </div>
-                  )}
+            <ul className="divide-y divide-[var(--border-subtle)] border-b border-[var(--border-subtle)]">
+              {list.map((agent) => {
+                const st = friendlyAgentStatus(agent.status);
+                const isSelected = selected?.id === agent.id;
+                const isExpanded = expandedId === agent.id;
+                return (
+                  <li key={agent.id} className={cn(isSelected && "bg-[var(--bg-surface)]")}>
+                    <div className="relative flex items-start gap-3 px-2 py-3.5">
+                      {isSelected && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-0 top-2 bottom-2 w-[2px] rounded-full bg-[var(--accent)]"
+                        />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setExpandedId(isExpanded ? null : agent.id)}
+                        aria-expanded={isExpanded}
+                        aria-label={`${isExpanded ? "Collapse" : "Expand"} ${agent.label}`}
+                        className="mt-0.5 rounded p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        ) : (
+                          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                        )}
+                      </button>
 
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2.5 text-[11.5px] text-[var(--text-tertiary)]">
-                    <span>
-                      {agent.provider ?? "Default provider"}
-                      {agent.output_tokens != null ? ` · ${formatNumber(agent.output_tokens)} tokens` : ""}
-                    </span>
-                    {agent.heartbeat_age_secs != null && (
-                      <span className="font-mono">Updated {agent.heartbeat_age_secs}s ago</span>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedId(agent.id)}
+                        className="min-w-0 flex-1 text-left cursor-pointer"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-baseline gap-2.5">
+                            <span className="truncate text-[14px] font-medium text-[var(--text-primary)]">
+                              {agent.label}
+                            </span>
+                            <span className="font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
+                              {agent.role}
+                            </span>
+                          </div>
+                          <StatusBadge tone={st.tone}>{st.label}</StatusBadge>
+                        </div>
+
+                        <p className="mt-1 line-clamp-2 text-[13px] text-[var(--text-secondary)]">
+                          {agent.assigned_task ?? "Standing by for instructions"}
+                        </p>
+
+                        <div className="mt-2 flex flex-wrap items-center gap-3 font-mono text-[11px] text-[var(--text-tertiary)]">
+                          <span>{agent.provider ?? "default provider"}</span>
+                          {agent.output_tokens != null && <span>{formatNumber(agent.output_tokens)} tok</span>}
+                          {agent.heartbeat_age_secs != null && <span>{agent.heartbeat_age_secs}s ago</span>}
+                          {agent.blocked_by.length > 0 && <span>waits: {agent.blocked_by.join(", ")}</span>}
+                        </div>
+
+                        {agent.progress_pct != null && (
+                          <div className="mt-2.5 max-w-[260px]">
+                            <ProgressBar value={agent.progress_pct} tone="accent" />
+                          </div>
+                        )}
+                      </button>
+                    </div>
+
+                    <AnimatePresence initial={false}>
+                      {isExpanded && (
+                        <motion.div
+                          initial={reduced ? false : { height: 0, opacity: 0 }}
+                          animate={{ height: "auto", opacity: 1 }}
+                          exit={reduced ? undefined : { height: 0, opacity: 0 }}
+                          transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+                          className="overflow-hidden"
+                        >
+                          <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-app)] px-9 py-3 text-[12px] space-y-2">
+                            <div className="flex flex-wrap gap-4 font-mono text-[11px] text-[var(--text-tertiary)]">
+                              <span>id: {agent.id}</span>
+                              <span>swarm: {agent.swarm_id}</span>
+                              <span>context: {agent.context_tokens ?? "n/a"}</span>
+                            </div>
+                            {agent.output_tail ? (
+                              <pre className="max-h-40 overflow-auto rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 font-mono text-[11px] text-[var(--text-body)] whitespace-pre-wrap">
+                                {agent.output_tail}
+                              </pre>
+                            ) : (
+                              <p className="text-[12px] text-[var(--text-tertiary)]">No output recorded yet.</p>
+                            )}
+                          </div>
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </li>
+                );
+              })}
+            </ul>
+
+            {/* Optional Advanced Routing & Task Dependencies */}
+            {advanced && (
+              <div className="mt-10 space-y-8 border-t border-[var(--border)] pt-7">
+                <div>
+                  <h2 className="type-section mb-4 flex items-center gap-2">
+                    <Bot className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+                    Routing topology
+                  </h2>
+                  <div className="max-w-xl space-y-2.5">
+                    <AgentRelay
+                      agents={list.map((a) => ({
+                        id: a.id,
+                        name: a.label,
+                        task: a.role,
+                      }))}
+                      colored={false}
+                      value={selected?.id}
+                      onChange={setSelectedId}
+                      label="Orchestrator"
+                    />
+                    <p className="text-[11.5px] leading-[1.45] text-[var(--text-tertiary)]">
+                      Displays active agent routing selection from local swarm state. Live inter-agent message edges are not exposed by the standalone desktop backend yet.
+                    </p>
                   </div>
-                </button>
-              );
-            })}
+                </div>
+
+                {tasks.length > 0 && (
+                  <div>
+                    <h2 className="type-section mb-3 flex items-center gap-2">
+                      <GitFork className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+                      Task dependencies ({tasks.length})
+                    </h2>
+                    <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                      {tasks.map((t) => {
+                        const isTaskSelected = selectedTaskId === `${t.swarm_id}-${t.id}`;
+                        return (
+                          <li key={`${t.swarm_id}-${t.id}`}>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setSelectedTaskId(isTaskSelected ? null : `${t.swarm_id}-${t.id}`)
+                              }
+                              aria-expanded={isTaskSelected}
+                              className={cn(
+                                "flex w-full flex-wrap items-baseline justify-between gap-3 py-2.5 px-2 -mx-2 rounded-[var(--radius-xs)] text-left text-[12.5px] transition-colors cursor-pointer",
+                                isTaskSelected ? "bg-[var(--bg-surface)]" : "hover:bg-[var(--bg-surface)]"
+                              )}
+                            >
+                              <div className="flex min-w-0 items-baseline gap-3">
+                                <span className="font-mono text-[11px] text-[var(--text-tertiary)]">{t.id}</span>
+                                <span className="truncate text-[var(--text-primary)]">{t.content}</span>
+                              </div>
+                              <div className="flex items-center gap-3 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                                {t.blocked_by.length > 0 && <span>after {t.blocked_by.join(", ")}</span>}
+                                <span className="uppercase">{t.status}</span>
+                              </div>
+                            </button>
+                            {isTaskSelected && (
+                              <div className="px-2 pb-3 pt-1 font-mono text-[11px] text-[var(--text-secondary)] space-y-1">
+                                <p>priority: {t.priority} · assigned: {t.assigned_to ?? "unassigned"}</p>
+                                <p>blocked_by: {t.blocked_by.join(", ") || "none"}</p>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          {/* Detail Panel */}
-          <Panel className="h-fit p-4 space-y-4">
+          {/* Hairline Contextual Detail Column */}
+          <aside className="border-t border-[var(--border-subtle)] pt-6 lg:border-t-0 lg:border-l lg:border-[var(--border-subtle)] lg:pl-7 lg:pt-0 space-y-6">
             {selected ? (
               <>
                 <div>
-                  <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">{selected.label}</h2>
-                  <p className="text-[12px] text-[var(--text-secondary)]">Role: {selected.role}</p>
+                  <span className="type-eyebrow">Selected</span>
+                  <h2 className="mt-1.5 text-[17px] font-medium tracking-[-0.02em] text-[var(--text-primary)]">
+                    {selected.label}
+                  </h2>
+                  <p className="mt-0.5 font-mono text-[11.5px] text-[var(--text-tertiary)]">
+                    {selected.role}
+                  </p>
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
                   {selected.status === "paused" ? (
                     <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleControl(selected, "resume")}>
-                      <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Play className="h-3 w-3" aria-hidden="true" />
                       Resume
                     </Button>
                   ) : (
                     <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "pause")}>
-                      <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Pause className="h-3 w-3" aria-hidden="true" />
                       Pause
                     </Button>
                   )}
                   <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "retry")}>
-                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <RotateCcw className="h-3 w-3" aria-hidden="true" />
                     Retry
                   </Button>
                   <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "reassign")}>
-                    <UserCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <UserCheck className="h-3 w-3" aria-hidden="true" />
                     Reassign
                   </Button>
                   <Button
@@ -207,14 +346,17 @@ export default function AgentsPage() {
                       })
                     }
                   >
-                    <Square className="h-3.5 w-3.5" aria-hidden="true" />
-                    Cancel
+                    <Square className="h-3 w-3" aria-hidden="true" />
+                    Stop
                   </Button>
                 </div>
+                <p className="text-[11px] leading-[1.45] text-[var(--text-tertiary)]">
+                  Standalone desktop logs control requests honestly; use the `alpha` TUI/CLI to interrupt live swarm workers directly.
+                </p>
 
-                <div className="border-t border-[var(--border-subtle)] pt-3">
-                  <label className="mb-1.5 block text-[12px] font-medium text-[var(--text-secondary)]">
-                    Send note to agent
+                <div className="border-t border-[var(--border-subtle)] pt-4">
+                  <label className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">
+                    Send note
                   </label>
                   <form
                     className="flex gap-1.5"
@@ -229,68 +371,28 @@ export default function AgentsPage() {
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
                       placeholder="Clarify instructions…"
-                      className="h-8 text-[12px]"
+                      className="text-[12px]"
                     />
                     <Button type="submit" size="sm" variant="secondary" disabled={!message.trim() || busy}>
-                      <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                      <Send className="h-3 w-3" aria-hidden="true" />
                     </Button>
                   </form>
                 </div>
 
-                {selected.output_tail && (
-                  <div className="border-t border-[var(--border-subtle)] pt-3">
-                    <p className="mb-1 text-[11.5px] font-medium text-[var(--text-secondary)]">Latest output</p>
-                    <pre className="max-h-40 overflow-auto rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-input)] p-2.5 font-mono text-[11px] text-[var(--text-primary)] whitespace-pre-wrap">
-                      {selected.output_tail}
-                    </pre>
-                  </div>
-                )}
-
-                {advanced && (
-                  <div className="border-t border-[var(--border-subtle)] pt-3 space-y-1.5 font-mono text-[11px] text-[var(--text-tertiary)]">
-                    <p>id: {selected.id}</p>
-                    <p>swarm: {selected.swarm_id}</p>
-                    <p>context_tokens: {selected.context_tokens ?? "n/a"}</p>
-                    <p>blocked_by: {selected.blocked_by.join(", ") || "none"}</p>
+                {tokenItems.length > 0 && (
+                  <div className="border-t border-[var(--border-subtle)] pt-4">
+                    <ContextMeter
+                      title="Token budget"
+                      items={tokenItems}
+                      limit={settings?.swarm_default_token_budget ?? 200000}
+                      showRemaining
+                    />
                   </div>
                 )}
               </>
             ) : null}
-          </Panel>
+          </aside>
         </AnimatedContent>
-      )}
-
-      {/* Advanced DAG / Task Dependencies Panel (hidden by default!) */}
-      {advanced && tasks.length > 0 && (
-        <Panel className="mt-6 p-4">
-          <div className="mb-3 flex items-center gap-2">
-            <GitFork className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-              Task dependencies ({tasks.length})
-            </h2>
-          </div>
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 lg:grid-cols-3">
-            {tasks.map((t) => (
-              <div
-                key={`${t.swarm_id}-${t.id}`}
-                className="rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-elevated)] p-3 text-[12px]"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{t.id}</span>
-                  <span className="rounded bg-[var(--bg-app)] px-1.5 py-0.5 text-[10px] uppercase text-[var(--text-secondary)]">
-                    {t.status}
-                  </span>
-                </div>
-                <p className="mt-1 line-clamp-2 text-[var(--text-primary)]">{t.content}</p>
-                {t.blocked_by.length > 0 && (
-                  <p className="mt-1.5 font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                    waits for: {t.blocked_by.join(", ")}
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        </Panel>
       )}
     </div>
   );

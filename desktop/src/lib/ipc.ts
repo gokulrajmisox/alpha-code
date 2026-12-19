@@ -118,6 +118,11 @@ export const alphaIpc = {
     return invoke<PromptSubmitResult>("submit_prompt", { submission });
   },
 
+  async stopSubmittedTask(taskId: string): Promise<{ ok: boolean; message: string }> {
+    requireTauri();
+    return invoke<{ ok: boolean; message: string }>("stop_submitted_task", { taskId });
+  },
+
   async getAgentsSnapshot(): Promise<AgentsSnapshot> {
     if (!isTauriRuntime()) {
       return {
@@ -200,6 +205,16 @@ export const alphaIpc = {
   async listActivity(limit = 200): Promise<ActivityEvent[]> {
     if (!isTauriRuntime()) return [];
     return invoke<ActivityEvent[]>("list_activity", { limit });
+  },
+
+  async clearActivity(): Promise<void> {
+    requireTauri();
+    return invoke<void>("clear_activity");
+  },
+
+  async openProjectFolder(projectId: string): Promise<void> {
+    requireTauri();
+    return invoke<void>("open_project_folder", { projectId });
   },
 
   async getSettings(): Promise<AppSettings> {

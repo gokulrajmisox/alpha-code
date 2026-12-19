@@ -5,7 +5,7 @@ mod models;
 use chrono::Utc;
 use models::*;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,6 +17,7 @@ use uuid::Uuid;
 #[derive(Default)]
 struct AppState {
     vision_sidecar: Mutex<Option<Child>>,
+    running_tasks: Mutex<HashMap<String, Child>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -885,7 +886,13 @@ fn run_workspace_command(project_id: String, command: String) -> Result<TestRunR
 }
 
 #[tauri::command]
-fn submit_prompt(submission: PromptSubmission) -> Result<PromptSubmitResult, String> {
+fn submit_prompt(
+    state: tauri::State<'_, AppState>,
+    submission: PromptSubmission,
+) -> Result<PromptSubmitResult, String> {
+    if submission.prompt.trim().is_empty() {
+        return Err("Prompt cannot be empty.".to_string());
+    }
     let Some(alpha_bin) = find_alpha_binary() else {
         return Ok(PromptSubmitResult {
             accepted: false,
@@ -930,6 +937,10 @@ fn submit_prompt(submission: PromptSubmission) -> Result<PromptSubmitResult, Str
     match cmd.spawn() {
         Ok(child) => {
             let task_id = format!("pid-{}", child.id());
+            {
+                let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
+                tasks.insert(task_id.clone(), child);
+            }
             append_activity(
                 "task_assigned",
                 "Submitted prompt to ALPHA CODE",
@@ -948,6 +959,42 @@ fn submit_prompt(submission: PromptSubmission) -> Result<PromptSubmitResult, Str
             })
         }
         Err(e) => Err(format!("Failed to launch `alpha run`: {e}")),
+    }
+}
+
+#[tauri::command]
+fn stop_submitted_task(state: tauri::State<'_, AppState>, task_id: String) -> Result<ActionReply, String> {
+    let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut child) = tasks.remove(task_id.trim()) else {
+        return Ok(ActionReply {
+            ok: false,
+            message: format!("Task {task_id} is not running or was not started in this desktop session."),
+        });
+    };
+    match child.try_wait() {
+        Ok(Some(status)) => Ok(ActionReply {
+            ok: false,
+            message: format!("Task {task_id} already exited (status: {status})."),
+        }),
+        Ok(None) => {
+            child
+                .kill()
+                .map_err(|e| format!("Failed to stop task {task_id}: {e}"))?;
+            let _ = child.wait();
+            append_activity(
+                "recovery",
+                format!("Stopped task {task_id}"),
+                "Terminated by user from ALPHA CODE Desktop.",
+                None,
+                Some("alpha-cli".to_string()),
+                "warning",
+            );
+            Ok(ActionReply {
+                ok: true,
+                message: format!("Stopped task {task_id}."),
+            })
+        }
+        Err(e) => Err(format!("Could not inspect task {task_id}: {e}")),
     }
 }
 
@@ -1165,6 +1212,43 @@ fn list_activity(limit: Option<usize>) -> Result<Vec<ActivityEvent>, String> {
     let mut items: Vec<ActivityEvent> = read_json_vec(&activity_path());
     items.truncate(limit.unwrap_or(200));
     Ok(items)
+}
+
+#[tauri::command]
+fn clear_activity() -> Result<(), String> {
+    let empty: Vec<ActivityEvent> = Vec::new();
+    write_json_atomic(&activity_path(), &empty)
+}
+
+#[tauri::command]
+fn open_project_folder(project_id: String) -> Result<(), String> {
+    let project = find_project(&project_id)?;
+    let dir = PathBuf::from(&project.path);
+    if !dir.is_dir() {
+        return Err("Project folder no longer exists on disk.".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open folder: {e}"))?;
+    }
+    Ok(())
 }
 
 fn read_mcp_summaries() -> Vec<McpServerSummary> {
@@ -1439,6 +1523,7 @@ pub fn run() {
             run_project_tests,
             run_workspace_command,
             submit_prompt,
+            stop_submitted_task,
             get_agents_snapshot,
             control_agent,
             get_vision_status,
@@ -1446,6 +1531,8 @@ pub fn run() {
             vision_confirm,
             vision_set_mic,
             list_activity,
+            clear_activity,
+            open_project_folder,
             get_settings,
             save_settings,
             save_provider_key,

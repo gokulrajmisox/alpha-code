@@ -20,18 +20,18 @@ export function Button({
     <button
       type={type}
       className={cn(
-        "inline-flex items-center justify-center gap-2 rounded-[var(--radius-sm)] font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45 cursor-pointer whitespace-nowrap select-none",
+        "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] font-medium tracking-[-0.01em] transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] disabled:pointer-events-none cursor-pointer whitespace-nowrap select-none",
         variant === "primary" &&
-          "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] border border-transparent disabled:bg-[var(--bg-active)] disabled:text-[var(--text-tertiary)] disabled:border-[var(--border)] disabled:opacity-100",
+          "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] border border-transparent disabled:bg-[var(--bg-active)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)]",
         variant === "secondary" &&
-          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border)]",
+          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-active)] border border-[var(--border)] disabled:text-[var(--text-disabled)] disabled:opacity-70",
         variant === "ghost" &&
-          "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent",
+          "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent disabled:text-[var(--text-disabled)]",
         variant === "danger" &&
-          "bg-[var(--error-soft)] text-[var(--error)] hover:bg-[var(--error)] hover:text-[#090A0C] border border-[var(--error-border)]",
-        size === "sm" && "h-8 px-2.5 text-[12px]",
-        size === "md" && "h-9 px-3.5 text-[13px]",
-        size === "lg" && "h-10 px-4 text-[14px]",
+          "bg-transparent text-[var(--text-primary)] hover:bg-[var(--error)] hover:text-[#08090B] hover:border-transparent border border-[var(--error-border)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)]",
+        size === "sm" && "h-7 px-2.5 text-[12px]",
+        size === "md" && "h-8 px-3 text-[13px]",
+        size === "lg" && "h-9 px-4 text-[13.5px]",
         className
       )}
       {...props}
@@ -55,17 +55,7 @@ export function StatusBadge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
-        tone === "neutral" &&
-          "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]",
-        tone === "accent" &&
-          "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]",
-        tone === "success" &&
-          "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]",
-        tone === "warning" &&
-          "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]",
-        tone === "error" &&
-          "border-[var(--error-border)] bg-[var(--error-soft)] text-[var(--error)]",
+        "inline-flex items-center gap-1.5 font-mono text-[11px] font-normal tracking-[0.01em] text-[var(--text-secondary)] whitespace-nowrap",
         className
       )}
     >
@@ -73,7 +63,7 @@ export function StatusBadge({
         <span
           aria-hidden="true"
           className={cn(
-            "h-1.5 w-1.5 rounded-full",
+            "h-[5px] w-[5px] rounded-full",
             tone === "neutral" && "bg-[var(--text-tertiary)]",
             tone === "accent" && "bg-[var(--accent)]",
             tone === "success" && "bg-[var(--success)]",
@@ -95,7 +85,7 @@ export function Panel({
   return (
     <div
       className={cn(
-        "rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-surface)]",
+        "rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)]",
         className
       )}
       {...props}
@@ -117,18 +107,18 @@ export function PageHeader({
   actions?: React.ReactNode;
 }) {
   return (
-    <header className="flex flex-wrap items-end justify-between gap-4 pb-6">
+    <header className="flex flex-wrap items-end justify-between gap-4 border-b border-[var(--border-subtle)] pb-6 mb-7">
       <div className="min-w-0">
         {eyebrow && (
-          <p className="mb-1 text-[11px] font-medium uppercase tracking-[0.14em] text-[var(--text-tertiary)]">
+          <p className="type-eyebrow mb-2">
             {eyebrow}
           </p>
         )}
-        <h1 className="text-[26px] font-semibold leading-tight tracking-[-0.025em] text-[var(--text-primary)]">
+        <h1 className="type-page">
           {title}
         </h1>
         {description && (
-          <p className="mt-1.5 max-w-2xl text-[13.5px] text-[var(--text-secondary)]">
+          <p className="mt-2 max-w-[60ch] text-[13.5px] leading-[1.52] text-[var(--text-secondary)]">
             {description}
           </p>
         )}
@@ -154,15 +144,15 @@ export function EmptyState({
   return (
     <div
       className={cn(
-        "flex flex-col items-center justify-center rounded-[var(--radius-md)] border border-dashed border-[var(--border)] bg-[var(--bg-surface)] px-6 py-12 text-center",
+        "flex flex-col items-start justify-center border-y border-[var(--border-subtle)] py-12 text-left",
         className
       )}
     >
-      <div className="mb-3 flex h-10 w-10 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
+      <div className="mb-3 flex h-8 w-8 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] text-[var(--text-secondary)]">
         {icon}
       </div>
-      <h3 className="text-[15px] font-medium text-[var(--text-primary)]">{title}</h3>
-      <p className="mt-1 max-w-md text-[13px] text-[var(--text-secondary)]">{description}</p>
+      <h3 className="text-[15px] font-medium tracking-[-0.015em] text-[var(--text-primary)]">{title}</h3>
+      <p className="mt-1 max-w-[52ch] text-[13px] leading-[1.5] text-[var(--text-secondary)]">{description}</p>
       {action && <div className="mt-4">{action}</div>}
     </div>
   );
@@ -226,7 +216,7 @@ export function Kbd({ children, className }: { children: React.ReactNode; classN
   return (
     <kbd
       className={cn(
-        "inline-flex min-w-[20px] items-center justify-center rounded-[5px] border border-[var(--border)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-secondary)]",
+        "inline-flex min-w-[18px] items-center justify-center rounded-[4px] border border-[var(--border)] bg-[var(--bg-surface)] px-1.5 py-[1px] font-mono text-[10px] font-normal text-[var(--text-secondary)]",
         className
       )}
     >
@@ -249,7 +239,7 @@ export function ProgressBar({ value, tone = "accent" }: { value: number; tone?: 
         className={cn(
           "h-full rounded-full transition-all duration-300",
           tone === "accent" && "bg-[var(--accent)]",
-          tone === "success" && "bg-[var(--success)]",
+          tone === "success" && "bg-[var(--accent)]",
           tone === "warning" && "bg-[var(--warning)]",
           tone === "error" && "bg-[var(--error)]",
           tone === "neutral" && "bg-[var(--text-secondary)]"
@@ -267,9 +257,10 @@ export function Input({
   return (
     <input
       className={cn(
-        "h-9 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-input)] px-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] transition-colors focus:border-[var(--accent)]",
+        "h-8 w-full rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-input)] px-2.5 text-[13px] font-normal text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)]",
         className
       )}
+      style={{ backgroundColor: "var(--bg-input)", color: "var(--text-primary)" }}
       {...props}
     />
   );
@@ -277,13 +268,14 @@ export function Input({
 
 export function Select({
   className,
+  style,
   children,
   ...props
 }: React.SelectHTMLAttributes<HTMLSelectElement>) {
   return (
     <select
       className={cn(
-        "h-9 appearance-none rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-input)] pl-2.5 pr-7 text-[13px] text-[var(--text-primary)] transition-colors focus:border-[var(--accent)] cursor-pointer bg-no-repeat bg-[right_0.55rem_center] bg-[length:12px_12px]",
+        "h-8 appearance-none rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-input)] pl-2.5 pr-7 text-[12.5px] font-normal text-[var(--text-body)] transition-colors hover:border-[var(--border-strong)] focus:border-[var(--accent)] cursor-pointer",
         className
       )}
       style={{
@@ -291,7 +283,11 @@ export function Select({
         WebkitAppearance: "none",
         MozAppearance: "none",
         backgroundImage:
-          "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238A92A0' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")",
+          "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23888C94' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E\")",
+        backgroundRepeat: "no-repeat",
+        backgroundPosition: "right 0.55rem center",
+        backgroundSize: "11px 11px",
+        ...style,
       }}
       {...props}
     >

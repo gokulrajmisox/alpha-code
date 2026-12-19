@@ -11,6 +11,18 @@ import type {
   VisionStatus,
 } from "./types";
 
+export type SettingsSection =
+  | "general"
+  | "appearance"
+  | "providers"
+  | "accounts"
+  | "mcp"
+  | "agents"
+  | "permissions"
+  | "privacy"
+  | "resources"
+  | "advanced";
+
 interface ConfirmRequest {
   title: string;
   description: string;
@@ -23,9 +35,19 @@ interface AppStoreValue {
   route: AppRoute;
   setRoute: (route: AppRoute) => void;
   activeProjectId: string | null;
+  setActiveProjectId: (id: string | null) => void;
   openProject: (projectId: string) => void;
+  selectedAgentId: string | null;
+  setSelectedAgentId: (id: string | null) => void;
+  settingsSection: SettingsSection;
+  setSettingsSection: (s: SettingsSection) => void;
+  openSettingsSection: (s: SettingsSection) => void;
+  projectsModalRequest: "create" | "import" | null;
+  requestProjectsModal: (mode: "create" | "import" | null) => void;
   composerPrefill: string;
   setComposerPrefill: (value: string) => void;
+  activeTaskId: string | null;
+  setActiveTaskId: (id: string | null) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
   onboardingOpen: boolean;
@@ -35,8 +57,13 @@ interface AppStoreValue {
   agents: AgentsSnapshot | null;
   vision: VisionStatus | null;
   activity: ActivityEvent[];
+  readActivityIds: Set<string>;
+  markAllActivityRead: () => void;
+  markActivityRead: (id: string) => void;
+  clearAllActivity: () => Promise<void>;
   settings: AppSettings | null;
   loading: boolean;
+  refreshing: boolean;
   error: string | null;
   refreshAll: () => Promise<void>;
   refreshVision: () => Promise<void>;
@@ -55,11 +82,46 @@ interface AppStoreValue {
 const AppStoreContext = createContext<AppStoreValue | null>(null);
 
 const ONBOARDING_KEY = "alpha-desktop-onboarding-dismissed";
+const READ_IDS_KEY = "alpha-desktop-read-activity-ids";
+const LAST_PROJECT_KEY = "alpha-desktop-last-project-id";
+const VALID_ROUTES: AppRoute[] = ["home", "projects", "workspace", "agents", "vision", "activity", "settings"];
+
+function routeFromLocation(): AppRoute {
+  try {
+    const h = window.location.hash.replace(/^#\/?/, "").trim() as AppRoute;
+    if (VALID_ROUTES.includes(h)) return h;
+  } catch {
+    // ignore
+  }
+  return "home";
+}
+
+function loadReadIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(READ_IDS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) return new Set(arr.filter((x): x is string => typeof x === "string"));
+  } catch {
+    // ignore
+  }
+  return new Set();
+}
 
 export function AppStoreProvider({ children }: { children: React.ReactNode }) {
-  const [route, setRoute] = useState<AppRoute>("home");
-  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [route, setRouteState] = useState<AppRoute>(routeFromLocation);
+  const [activeProjectId, setActiveProjectIdState] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(LAST_PROJECT_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("general");
+  const [projectsModalRequest, setProjectsModalRequest] = useState<"create" | "import" | null>(null);
   const [composerPrefill, setComposerPrefill] = useState("");
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
 
@@ -68,13 +130,50 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [agents, setAgents] = useState<AgentsSnapshot | null>(null);
   const [vision, setVision] = useState<VisionStatus | null>(null);
   const [activity, setActivity] = useState<ActivityEvent[]>([]);
+  const [readActivityIds, setReadActivityIds] = useState<Set<string>>(loadReadIds);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const toastCounter = useRef(0);
+
+  // Browser/native back & forward history integration via hash routing.
+  const setRoute = useCallback((next: AppRoute) => {
+    setRouteState(next);
+    try {
+      const target = `#/${next}`;
+      if (window.location.hash !== target) {
+        window.history.pushState({ route: next }, "", target);
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      setRouteState(routeFromLocation());
+    };
+    window.addEventListener("popstate", onPop);
+    window.addEventListener("hashchange", onPop);
+    return () => {
+      window.removeEventListener("popstate", onPop);
+      window.removeEventListener("hashchange", onPop);
+    };
+  }, []);
+
+  const setActiveProjectId = useCallback((id: string | null) => {
+    setActiveProjectIdState(id);
+    try {
+      if (id) window.localStorage.setItem(LAST_PROJECT_KEY, id);
+      else window.localStorage.removeItem(LAST_PROJECT_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -89,14 +188,45 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     [dismissToast]
   );
 
+  const persistReadIds = useCallback((next: Set<string>) => {
+    setReadActivityIds(next);
+    try {
+      window.localStorage.setItem(READ_IDS_KEY, JSON.stringify(Array.from(next).slice(-400)));
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const markActivityRead = useCallback(
+    (id: string) => {
+      setReadActivityIds((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        try {
+          window.localStorage.setItem(READ_IDS_KEY, JSON.stringify(Array.from(next).slice(-400)));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const markAllActivityRead = useCallback(() => {
+    const next = new Set(readActivityIds);
+    for (const ev of activity) next.add(ev.id);
+    persistReadIds(next);
+  }, [activity, readActivityIds, persistReadIds]);
+
   const refreshProjects = useCallback(async () => {
     try {
       const list = await alphaIpc.listProjects(true);
       setProjects(list);
-      setActiveProjectId((curr) => {
+      setActiveProjectIdState((curr) => {
         if (curr && list.some((p) => p.id === curr)) return curr;
-        const firstActive = list.find((p) => !p.archived);
-        return firstActive?.id ?? null;
+        return list.find((p) => !p.archived)?.id ?? null;
       });
     } catch (e) {
       setError(String(e));
@@ -130,6 +260,21 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const clearAllActivity = useCallback(async () => {
+    try {
+      await alphaIpc.clearActivity();
+      setActivity([]);
+      persistReadIds(new Set());
+      pushToast({ title: "Notifications cleared", tone: "info" });
+    } catch (e) {
+      pushToast({
+        title: "Cannot clear notifications offline",
+        description: String(e),
+        tone: "warning",
+      });
+    }
+  }, [persistReadIds, pushToast]);
+
   const refreshSettings = useCallback(async () => {
     try {
       const s = await alphaIpc.getSettings();
@@ -141,6 +286,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
   const refreshAll = useCallback(async () => {
     setError(null);
+    setRefreshing(true);
     try {
       const [ov, proj, ag, vs, act, set] = await Promise.all([
         alphaIpc.getRuntimeOverview(),
@@ -156,7 +302,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setVision(vs);
       setActivity(act);
       setSettings(set);
-      setActiveProjectId((curr) => {
+      setActiveProjectIdState((curr) => {
         if (curr && proj.some((p) => p.id === curr)) return curr;
         return proj.find((p) => !p.archived)?.id ?? null;
       });
@@ -173,6 +319,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setError(String(e));
     } finally {
       setLoading(false);
+      setRefreshing(false);
     }
   }, []);
 
@@ -180,7 +327,6 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     void refreshAll();
   }, [refreshAll]);
 
-  // Lightweight polling for live runtime overview/agents when visible (never excessive).
   useEffect(() => {
     const id = window.setInterval(() => {
       if (document.hidden) return;
@@ -190,10 +336,29 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     return () => window.clearInterval(id);
   }, [refreshAgents]);
 
-  const openProject = useCallback((projectId: string) => {
-    setActiveProjectId(projectId);
-    setRoute("workspace");
-  }, []);
+  const openProject = useCallback(
+    (projectId: string) => {
+      setActiveProjectId(projectId);
+      setRoute("workspace");
+    },
+    [setActiveProjectId, setRoute]
+  );
+
+  const openSettingsSection = useCallback(
+    (s: SettingsSection) => {
+      setSettingsSection(s);
+      setRoute("settings");
+    },
+    [setRoute]
+  );
+
+  const requestProjectsModal = useCallback(
+    (mode: "create" | "import" | null) => {
+      setProjectsModalRequest(mode);
+      if (mode) setRoute("projects");
+    },
+    [setRoute]
+  );
 
   const handleSetOnboardingOpen = useCallback((open: boolean) => {
     setOnboardingOpen(open);
@@ -211,9 +376,19 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       route,
       setRoute,
       activeProjectId,
+      setActiveProjectId,
       openProject,
+      selectedAgentId,
+      setSelectedAgentId,
+      settingsSection,
+      setSettingsSection,
+      openSettingsSection,
+      projectsModalRequest,
+      requestProjectsModal,
       composerPrefill,
       setComposerPrefill,
+      activeTaskId,
+      setActiveTaskId,
       commandPaletteOpen,
       setCommandPaletteOpen,
       onboardingOpen,
@@ -223,8 +398,13 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       agents,
       vision,
       activity,
+      readActivityIds,
+      markAllActivityRead,
+      markActivityRead,
+      clearAllActivity,
       settings,
       loading,
+      refreshing,
       error,
       refreshAll,
       refreshVision,
@@ -241,9 +421,17 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }),
     [
       route,
+      setRoute,
       activeProjectId,
+      setActiveProjectId,
       openProject,
+      selectedAgentId,
+      settingsSection,
+      openSettingsSection,
+      projectsModalRequest,
+      requestProjectsModal,
       composerPrefill,
+      activeTaskId,
       commandPaletteOpen,
       onboardingOpen,
       handleSetOnboardingOpen,
@@ -252,8 +440,13 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       agents,
       vision,
       activity,
+      readActivityIds,
+      markAllActivityRead,
+      markActivityRead,
+      clearAllActivity,
       settings,
       loading,
+      refreshing,
       error,
       refreshAll,
       refreshVision,

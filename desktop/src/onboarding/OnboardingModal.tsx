@@ -72,13 +72,13 @@ export function OnboardingModal() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={reduced ? undefined : { opacity: 0, scale: 0.98 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-xl overflow-hidden rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+            className="relative z-10 w-full max-w-xl overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)]"
             style={{ boxShadow: "var(--shadow-lg)" }}
           >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-6 py-4">
               <div className="flex items-center gap-2.5">
                 <AlphaMark size={20} />
-                <span className="text-[13px] font-semibold tracking-[0.16em]" style={{ fontFamily: "var(--font-display)" }}>
+                <span className="text-[13px] font-medium tracking-[0.16em] text-[var(--text-primary)]" style={{ fontFamily: "var(--font-display)" }}>
                   WELCOME TO ALPHA CODE
                 </span>
               </div>
@@ -95,7 +95,7 @@ export function OnboardingModal() {
             <div className="p-6">
               {step === 0 && (
                 <div>
-                  <h2 className="text-[22px] font-semibold text-[var(--text-primary)]">
+                  <h2 className="text-[22px] font-medium text-[var(--text-primary)]">
                     Calm, transparent AI engineering on your desktop.
                   </h2>
                   <p className="mt-2 text-[13.5px] text-[var(--text-secondary)]">
@@ -127,7 +127,7 @@ export function OnboardingModal() {
                   <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-elevated)]">
                     <FolderGit2 className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
                   </div>
-                  <h2 className="text-[20px] font-semibold text-[var(--text-primary)]">
+                  <h2 className="text-[20px] font-medium text-[var(--text-primary)]">
                     Open your first project
                   </h2>
                   <p className="mt-1.5 text-[13px] text-[var(--text-secondary)]">
@@ -152,7 +152,7 @@ export function OnboardingModal() {
                   <div className="mb-3 inline-flex h-9 w-9 items-center justify-center rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-elevated)]">
                     <ShieldCheck className="h-4 w-4 text-[var(--success)]" aria-hidden="true" />
                   </div>
-                  <h2 className="text-[20px] font-semibold text-[var(--text-primary)]">
+                  <h2 className="text-[20px] font-medium text-[var(--text-primary)]">
                     You stay in control
                   </h2>
                   <ul className="mt-3 space-y-2 text-[13px] text-[var(--text-secondary)]">

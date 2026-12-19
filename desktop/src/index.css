@@ -16,12 +16,15 @@
     margin: 0;
     padding: 0;
     background-color: var(--bg-app);
-    color: var(--text-primary);
+    color: var(--text-body);
     font-family: var(--font-sans);
     font-size: 14px;
-    line-height: 1.5;
+    line-height: 1.52;
+    letter-spacing: -0.011em;
+    font-feature-settings: "ss01" on, "cv01" on;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
     overflow: hidden;
   }
 
@@ -30,7 +33,8 @@
   h3,
   h4 {
     font-family: var(--font-display);
-    letter-spacing: -0.02em;
+    font-weight: 500;
+    letter-spacing: -0.03em;
     color: var(--text-primary);
   }
 
@@ -39,6 +43,7 @@
   kbd,
   .font-mono {
     font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
   }
 
   button,
@@ -61,10 +66,82 @@
     box-shadow: var(--focus-ring);
   }
 
-  ::selection {
-    background-color: var(--accent-soft);
+  /* Keep autofilled & password inputs matching the exact monochrome input surface */
+  input[type="password"],
+  input[type="text"],
+  input[type="number"] {
+    background-color: var(--bg-input);
     color: var(--text-primary);
   }
+  input:-webkit-autofill,
+  input:-webkit-autofill:hover,
+  input:-webkit-autofill:focus {
+    -webkit-box-shadow: 0 0 0 1000px var(--bg-input) inset;
+    -webkit-text-fill-color: var(--text-primary);
+    caret-color: var(--text-primary);
+  }
+  .alpha-composer-input:focus-visible {
+    box-shadow: none;
+  }
+
+  ::selection {
+    background-color: var(--bg-active);
+    color: var(--text-primary);
+  }
+}
+
+/* Editorial type utility classes */
+.type-display {
+  font-family: var(--font-display);
+  font-size: var(--type-display);
+  font-weight: 500;
+  line-height: 1.04;
+  letter-spacing: -0.042em;
+  color: var(--text-primary);
+}
+.type-page {
+  font-family: var(--font-display);
+  font-size: var(--type-page);
+  font-weight: 500;
+  line-height: 1.12;
+  letter-spacing: -0.032em;
+  color: var(--text-primary);
+}
+.type-section {
+  font-family: var(--font-display);
+  font-size: var(--type-section);
+  font-weight: 500;
+  line-height: 1.28;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+.type-eyebrow {
+  font-family: var(--font-mono);
+  font-size: var(--type-eyebrow);
+  font-weight: 400;
+  line-height: 1.2;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--text-tertiary);
+}
+.type-meta {
+  font-family: var(--font-mono);
+  font-size: var(--type-meta);
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: 0.005em;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-tertiary);
+}
+
+/* Composer subtle bottom mask */
+.alpha-composer-dock {
+  background: linear-gradient(
+    to top,
+    var(--bg-app) 62%,
+    color-mix(in srgb, var(--bg-app) 84%, transparent) 84%,
+    transparent 100%
+  );
 }
 
 /* Custom hairline scrollbars */

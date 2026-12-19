@@ -11,7 +11,7 @@ import {
   RefreshCw,
   RotateCcw,
 } from "lucide-react";
-import { Button, EmptyState, PageHeader, Panel, Select, StatusBadge } from "../components/ui";
+import { Button, EmptyState, PageHeader, Select, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import type { ActivityEventType } from "../lib/types";
 import { formatRelativeTime } from "../lib/utils";
@@ -66,26 +66,26 @@ export default function ActivityPage() {
   const virtualizer = useVirtualizer({
     count: filtered.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 74,
+    estimateSize: () => 68,
     overscan: 8,
   });
 
   return (
-    <div className="mx-auto max-w-5xl px-6 py-8">
+    <div className="mx-auto max-w-[1040px] px-6 py-9 md:px-10">
       <PageHeader
-        eyebrow="Timeline"
+        eyebrow="Ledger"
         title="Activity"
-        description="Chronological record of real workspace actions, agent progress, checks, and recovery events."
+        description="Chronological log of workspace actions, agent assignments, checks, and recovery events."
         actions={
           <Button variant="secondary" size="sm" onClick={() => void refreshActivity()}>
-            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <RefreshCw className="h-3 w-3" aria-hidden="true" />
             Refresh
           </Button>
         }
       />
 
-      {/* Filters */}
-      <div className="mb-5 flex flex-wrap gap-2">
+      {/* Minimal Inline Filter Bar */}
+      <div className="mb-6 flex flex-wrap gap-2">
         <Select aria-label="Filter by project" value={projectFilter} onChange={(e) => setProjectFilter(e.target.value)}>
           <option value="all">All projects</option>
           {projectNames.map((n) => (
@@ -113,13 +113,13 @@ export default function ActivityPage() {
 
       {filtered.length === 0 ? (
         <EmptyState
-          icon={<Activity className="h-5 w-5" aria-hidden="true" />}
+          icon={<Activity className="h-4 w-4" aria-hidden="true" />}
           title="No activity recorded yet"
-          description="Events appear here automatically as you import projects, run checks, or start agents."
+          description="Events appear here automatically as you import projects, run checks, or dispatch agents."
         />
       ) : (
-        <Panel className="overflow-hidden">
-          <div ref={parentRef} className="max-h-[640px] overflow-y-auto px-4">
+        <div className="border-t border-[var(--border)]">
+          <div ref={parentRef} className="max-h-[640px] overflow-y-auto">
             <div
               style={{
                 height: `${virtualizer.getTotalSize()}px`,
@@ -134,10 +134,10 @@ export default function ActivityPage() {
                   ev.severity === "error"
                     ? "error"
                     : ev.severity === "warning"
-                    ? "warning"
-                    : ev.severity === "success"
-                    ? "success"
-                    : "neutral";
+                      ? "warning"
+                      : ev.severity === "success"
+                        ? "success"
+                        : "neutral";
                 return (
                   <div
                     key={ev.id}
@@ -148,19 +148,17 @@ export default function ActivityPage() {
                       width: "100%",
                       transform: `translateY(${row.start}px)`,
                     }}
-                    className="flex items-start justify-between gap-4 border-b border-[var(--border-subtle)] py-3.5"
+                    className="flex items-start justify-between gap-4 border-b border-[var(--border-subtle)] py-3"
                   >
                     <div className="flex min-w-0 items-start gap-3">
-                      <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
-                        <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                      </span>
+                      <Icon className="mt-1 h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
                       <div className="min-w-0">
                         <p className="truncate text-[13.5px] font-medium text-[var(--text-primary)]">{ev.title}</p>
                         <p className="mt-0.5 line-clamp-1 text-[12.5px] text-[var(--text-secondary)]">{ev.detail}</p>
-                        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-tertiary)]">
+                        <div className="mt-1 flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-[var(--text-tertiary)]">
                           {ev.project_name && <span>{ev.project_name}</span>}
                           {ev.agent_label && <span>· {ev.agent_label}</span>}
-                          {ev.severity !== "info" && <StatusBadge tone={tone} dot={false}>{ev.severity}</StatusBadge>}
+                          {ev.severity !== "info" && <StatusBadge tone={tone} dot>{ev.severity}</StatusBadge>}
                         </div>
                       </div>
                     </div>
@@ -172,7 +170,7 @@ export default function ActivityPage() {
               })}
             </div>
           </div>
-        </Panel>
+        </div>
       )}
     </div>
   );

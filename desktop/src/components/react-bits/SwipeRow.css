@@ -1,0 +1,148 @@
+.swipe-row {
+  --sr-h: 54px;
+  --sr-r: var(--radius-xs);
+  --sr-a: 76px;
+  --sr-row: var(--bg-app);
+  --sr-text: var(--text-primary);
+  --sr-drawer: var(--bg-active);
+  --sr-on-drawer: var(--text-primary);
+  --sr-action: var(--error);
+  --sr-on-action: var(--error-ink);
+  --sr-collapse: 180ms;
+  --sr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  position: relative;
+  height: var(--sr-h);
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow: hidden;
+  opacity: 1;
+  transition:
+    height var(--sr-collapse) var(--sr-ease-out),
+    opacity var(--sr-collapse) var(--sr-ease-out);
+}
+.swipe-row[data-phase="collapsing"] {
+  height: 0 !important;
+  margin-bottom: 0 !important;
+  opacity: 0;
+  border-width: 0;
+}
+.swipe-row[data-disabled] {
+  opacity: 0.55;
+  pointer-events: none;
+}
+.swipe-row__clip {
+  position: relative;
+  height: var(--sr-h);
+  overflow: hidden;
+  background: var(--sr-row);
+}
+.swipe-row__rail {
+  position: absolute;
+  inset: 0;
+  background: var(--sr-drawer);
+}
+.swipe-row__action {
+  position: absolute;
+  top: 0;
+  display: grid;
+  place-items: center;
+  width: var(--sr-a);
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: var(--sr-drawer);
+  color: var(--sr-on-drawer);
+  font: inherit;
+  cursor: pointer;
+}
+.swipe-row__glyph {
+  display: grid;
+  justify-items: center;
+  gap: 3px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+.swipe-row__icon {
+  display: inline-flex;
+}
+.swipe-row__block {
+  position: absolute;
+  top: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--sr-action);
+}
+.swipe-row[data-direction="left"] .swipe-row__block {
+  left: calc(100% - var(--sr-a));
+}
+.swipe-row[data-direction="right"] .swipe-row__block {
+  right: calc(100% - var(--sr-a));
+}
+.swipe-row__action--commit {
+  background: transparent;
+  color: var(--sr-on-action);
+}
+.swipe-row[data-direction="left"] .swipe-row__action--commit {
+  left: 0;
+}
+.swipe-row[data-direction="right"] .swipe-row__action--commit {
+  right: 0;
+}
+.swipe-row__surface {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  height: 100%;
+  padding: 0 14px;
+  background: var(--sr-row);
+  color: var(--sr-text);
+  touch-action: pan-y;
+  cursor: grab;
+}
+.swipe-row[data-dragging] .swipe-row__surface {
+  cursor: grabbing;
+}
+.swipe-row__toggle {
+  position: absolute;
+  top: 50%;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  border: 0;
+  background: transparent;
+  color: var(--sr-text);
+}
+.swipe-row[data-direction="left"] .swipe-row__toggle {
+  right: 12px;
+}
+.swipe-row__toggle:focus-visible {
+  width: auto;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 12px;
+  overflow: visible;
+  clip-path: none;
+  background: var(--bg-active);
+  font-size: 11.5px;
+  white-space: nowrap;
+  transform: translateY(-50%);
+}
+.swipe-row__sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .swipe-row {
+    transition: none !important;
+  }
+}
