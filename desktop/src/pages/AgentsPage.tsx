@@ -11,6 +11,7 @@ import {
   UserCheck,
 } from "lucide-react";
 import { AnimatedContent, ShinyText } from "../components/alpha-motion";
+import { AgentRelay, ContextMeter } from "../components/react-bits";
 import {
   Button,
   EmptyState,
@@ -27,7 +28,7 @@ import type { AgentRecord } from "../lib/types";
 import { formatNumber, friendlyAgentStatus } from "../lib/utils";
 
 export default function AgentsPage() {
-  const { agents, refreshAgents, pushToast, askConfirm, setRoute } = useAppStore();
+  const { agents, settings, refreshAgents, pushToast, askConfirm, setRoute } = useAppStore();
   const [advanced, setAdvanced] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
@@ -39,6 +40,14 @@ export default function AgentsPage() {
     () => list.find((a) => a.id === selectedId) ?? list[0] ?? null,
     [list, selectedId]
   );
+
+  const tokenItems = useMemo(() => {
+    if (!selected) return [];
+    const items: { label: string; tokens: number }[] = [];
+    if (selected.context_tokens != null) items.push({ label: "Context", tokens: selected.context_tokens });
+    if (selected.output_tokens != null) items.push({ label: "Output", tokens: selected.output_tokens });
+    return items;
+  }, [selected]);
 
   const handleControl = async (
     agent: AgentRecord,
@@ -124,7 +133,7 @@ export default function AgentsPage() {
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="truncate text-[14.5px] font-semibold text-[var(--text-primary)]">
+                        <span className="truncate text-[14.5px] font-medium text-[var(--text-primary)]">
                           {agent.label}
                         </span>
                         <span className="rounded-[5px] border border-[var(--border-subtle)] bg-[var(--bg-app)] px-1.5 py-0.5 text-[10.5px] capitalize text-[var(--text-secondary)]">
@@ -169,7 +178,7 @@ export default function AgentsPage() {
             {selected ? (
               <>
                 <div>
-                  <h2 className="text-[15px] font-semibold text-[var(--text-primary)]">{selected.label}</h2>
+                  <h2 className="text-[15px] font-medium text-[var(--text-primary)]">{selected.label}</h2>
                   <p className="text-[12px] text-[var(--text-secondary)]">Role: {selected.role}</p>
                 </div>
 
@@ -237,6 +246,17 @@ export default function AgentsPage() {
                   </form>
                 </div>
 
+                {tokenItems.length > 0 && (
+                  <div className="border-t border-[var(--border-subtle)] pt-3">
+                    <ContextMeter
+                      title="Token budget"
+                      items={tokenItems}
+                      limit={settings?.swarm_default_token_budget ?? 200000}
+                      showRemaining
+                    />
+                  </div>
+                )}
+
                 {selected.output_tail && (
                   <div className="border-t border-[var(--border-subtle)] pt-3">
                     <p className="mb-1 text-[11.5px] font-medium text-[var(--text-secondary)]">Latest output</p>
@@ -260,12 +280,36 @@ export default function AgentsPage() {
         </AnimatedContent>
       )}
 
-      {/* Advanced DAG / Task Dependencies Panel (hidden by default!) */}
+      {/* Advanced Agent Relay & DAG Panel (hidden by default!) */}
+      {advanced && list.length > 0 && (
+        <Panel className="mt-6 p-4">
+          <div className="mb-3 flex items-center gap-2">
+            <Bot className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+            <h2 className="text-[14px] font-medium text-[var(--text-primary)]">
+              Active agent routing ({list.length})
+            </h2>
+          </div>
+          <div className="max-w-xl">
+            <AgentRelay
+              agents={list.map((a) => ({
+                id: a.id,
+                name: a.label,
+                task: a.role,
+              }))}
+              colored={false}
+              value={selected?.id}
+              onChange={setSelectedId}
+              label="Coordinator"
+            />
+          </div>
+        </Panel>
+      )}
+
       {advanced && tasks.length > 0 && (
         <Panel className="mt-6 p-4">
           <div className="mb-3 flex items-center gap-2">
             <GitFork className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
-            <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
+            <h2 className="text-[14px] font-medium text-[var(--text-primary)]">
               Task dependencies ({tasks.length})
             </h2>
           </div>

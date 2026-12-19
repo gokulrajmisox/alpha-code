@@ -1,0 +1,175 @@
+.fuse-button {
+  --fb-ink: var(--text-primary);
+  --fb-bg: var(--bg-elevated);
+  --fb-fuse: var(--accent);
+  --fb-fuse-h: 1.5px;
+  --fb-radius: 8px;
+  --fb-fade: 180ms;
+  --fb-press: 0.97;
+  --fb-h: 32px;
+  --fb-fs: 12px;
+  --fb-icon: 13px;
+  --fb-px: 11px;
+  --fb-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+
+  position: relative;
+  display: inline-grid;
+  grid-template-columns: minmax(0, 1fr);
+  height: var(--fb-h);
+  border-radius: var(--fb-radius);
+  background: var(--fb-bg);
+  color: var(--fb-ink);
+  border: 1px solid var(--border);
+  font-family: inherit;
+  font-size: var(--fb-fs);
+  font-weight: 500;
+  line-height: 1;
+  overflow: hidden;
+  isolation: isolate;
+  user-select: none;
+  touch-action: manipulation;
+  transition: transform 160ms var(--fb-ease-out);
+}
+.fuse-button[data-pressed] {
+  transform: scale(var(--fb-press));
+}
+.fuse-button:has(:focus-visible) {
+  box-shadow: var(--focus-ring);
+}
+.fuse-button__face {
+  position: relative;
+  grid-area: 1 / 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0 var(--fb-px);
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0;
+  filter: blur(2px);
+  visibility: hidden;
+  transition:
+    opacity var(--fb-fade) ease,
+    filter var(--fb-fade) ease,
+    visibility 0s linear var(--fb-fade),
+    background-color 160ms ease;
+}
+.fuse-button[data-phase="idle"] .fuse-button__idle,
+.fuse-button[data-phase="armed"] .fuse-button__undo,
+.fuse-button[data-phase="settled"] .fuse-button__settled {
+  opacity: 1;
+  filter: blur(0);
+  visibility: visible;
+  transition-delay: 0s;
+}
+.fuse-button[data-instant] .fuse-button__face {
+  transition-duration: 0s;
+}
+.fuse-button__idle:disabled,
+.fuse-button__settled {
+  cursor: default;
+}
+.fuse-button[data-phase="idle"]:has(.fuse-button__idle:disabled) {
+  opacity: 0.5;
+}
+.fuse-button__icon {
+  display: inline-flex;
+  width: var(--fb-icon);
+  height: var(--fb-icon);
+}
+.fuse-button__icon--undo {
+  transform: rotate(-70deg);
+  transition: transform var(--fb-fade) var(--fb-ease-out);
+}
+.fuse-button[data-phase="armed"] .fuse-button__icon--undo {
+  transform: rotate(0deg);
+}
+.fuse-button__timer {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: calc(var(--fb-icon) + 7px);
+  aspect-ratio: 1;
+  border-radius: 50%;
+  font-size: 0.78em;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.fuse-button__dial {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  transform: rotate(-90deg);
+}
+.fuse-button__fuse {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: var(--fb-fuse-h);
+  background: var(--fb-fuse);
+  transform-origin: left center;
+  pointer-events: none;
+}
+.fuse-button[data-fuse="top"] .fuse-button__fuse {
+  bottom: auto;
+  top: 0;
+}
+.fuse-button__rim {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--fb-fade) ease;
+}
+.fuse-button[data-phase="armed"] .fuse-button__rim {
+  opacity: 1;
+}
+.fuse-button__rim rect {
+  x: calc(var(--fb-fuse-h) / 2);
+  y: calc(var(--fb-fuse-h) / 2);
+  width: calc(100% - var(--fb-fuse-h));
+  height: calc(100% - var(--fb-fuse-h));
+  rx: max(0px, calc(var(--fb-radius) - var(--fb-fuse-h) / 2));
+  fill: none;
+  stroke: var(--fb-fuse);
+  stroke-width: var(--fb-fuse-h);
+  stroke-linecap: round;
+  stroke-dasharray: 1;
+}
+.fuse-button__status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+.fuse-button__idle:not(:disabled):hover,
+.fuse-button__undo:hover {
+  background: var(--bg-hover);
+}
+@media (prefers-reduced-motion: reduce) {
+  .fuse-button[data-pressed] {
+    transform: none;
+  }
+  .fuse-button .fuse-button__face {
+    filter: none;
+  }
+  .fuse-button .fuse-button__icon--undo {
+    transform: none;
+  }
+}

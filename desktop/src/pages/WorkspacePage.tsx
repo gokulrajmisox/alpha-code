@@ -15,6 +15,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
+import { FuseButton, LatticeLoader } from "../components/react-bits";
 import { Button, EmptyState, Input, Panel, Skeleton, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
@@ -24,7 +25,7 @@ import { cn, formatBytes, friendlyAgentStatus } from "../lib/utils";
 type WorkspaceTab = "overview" | "files" | "git" | "tests" | "preview";
 
 export default function WorkspacePage() {
-  const { activeProjectId, projects, setRoute, agents, pushToast, refreshActivity } = useAppStore();
+  const { activeProjectId, projects, setRoute, agents, pushToast, refreshActivity, refreshProjects } = useAppStore();
   const project = projects.find((p) => p.id === activeProjectId) ?? null;
 
   const [tab, setTab] = useState<WorkspaceTab>("overview");
@@ -137,7 +138,7 @@ export default function WorkspacePage() {
         <div className="flex flex-wrap items-start justify-between gap-3 pb-4">
           <div className="min-w-0">
             <div className="flex items-center gap-2.5">
-              <h1 className="truncate text-[22px] font-semibold text-[var(--text-primary)]">{project.name}</h1>
+              <h1 className="truncate text-[22px] font-medium text-[var(--text-primary)]">{project.name}</h1>
               {snap?.branch && (
                 <span className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-secondary)]">
                   <GitBranch className="h-3 w-3" aria-hidden="true" />
@@ -167,6 +168,32 @@ export default function WorkspacePage() {
               <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
               Shell
             </Button>
+            <FuseButton
+              key={`${project.id}-${project.archived}`}
+              label={project.archived ? "Restore" : "Archive"}
+              undoLabel="Undo"
+              doneLabel={project.archived ? "Restored" : "Archived"}
+              size="sm"
+              fuse="timer"
+              commitOn="fuseEnd"
+              undoWindow={4000}
+              onCommit={() => {
+                const nextArchived = !project.archived;
+                void alphaIpc
+                  .updateProjectFlags(project.id, { archived: nextArchived })
+                  .then(() => refreshProjects())
+                  .then(() =>
+                    pushToast({
+                      title: nextArchived ? "Project archived" : "Project restored",
+                      description: project.name,
+                      tone: "info",
+                    })
+                  )
+                  .catch((err) =>
+                    pushToast({ title: "Could not update project", description: String(err), tone: "error" })
+                  );
+              }}
+            />
           </div>
         </div>
 
@@ -210,11 +237,11 @@ export default function WorkspacePage() {
           <AnimatedContent className="grid grid-cols-1 gap-5 lg:grid-cols-3">
             <div className="space-y-4 lg:col-span-2">
               <Panel className="p-4">
-                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">Project summary</h2>
+                <h2 className="text-[14px] font-medium text-[var(--text-primary)]">Project summary</h2>
                 <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div>
                     <p className="text-[11.5px] text-[var(--text-tertiary)]">Changed files</p>
-                    <p className="mt-0.5 font-mono text-[18px] font-semibold text-[var(--text-primary)]">
+                    <p className="mt-0.5 font-mono text-[18px] font-medium text-[var(--text-primary)]">
                       {snap?.git_files.length ?? 0}
                     </p>
                   </div>
@@ -233,7 +260,28 @@ export default function WorkspacePage() {
                   <div>
                     <p className="text-[11.5px] text-[var(--text-tertiary)]">Last test</p>
                     <p className="mt-0.5 text-[13px] font-medium text-[var(--text-primary)]">
-                      {testResult ? (testResult.passed ? "Passed" : "Failed") : "Not run"}
+                      {(testing || testResult) && (
+              <div className="flex items-center px-1">
+                <LatticeLoader
+                  status={testing ? "working" : testResult?.passed ? "done" : "error"}
+                  elapsed={testing ? undefined : testResult ? testResult.duration_ms / 1000 : undefined}
+                  label="Running checks"
+                  doneLabel="Passed in"
+                  errorLabel="Failed after"
+                  pattern="sweep"
+                  grid={4}
+                  shape="square"
+                  cellSize={3.5}
+                  gap={1.5}
+                  fontSize={12.5}
+                  color="var(--text-body)"
+                  dotColor="var(--accent)"
+                  showTimer
+                />
+              </div>
+            )}
+
+            {testResult ? (testResult.passed ? "Passed" : "Failed") : "Not run"}
                     </p>
                   </div>
                 </div>
@@ -241,11 +289,11 @@ export default function WorkspacePage() {
 
               <Panel className="p-4">
                 <div className="mb-3 flex items-center justify-between">
-                  <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">Files at root</h2>
+                  <h2 className="text-[14px] font-medium text-[var(--text-primary)]">Files at root</h2>
                   <button
                     type="button"
                     onClick={() => setTab("files")}
-                    className="text-[12px] text-[var(--accent)] hover:underline cursor-pointer"
+                    className="text-[12px] text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
                   >
                     Browse files
                   </button>
@@ -268,7 +316,7 @@ export default function WorkspacePage() {
                         {entry.is_dir ? (
                           <FolderOpen className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
                         ) : (
-                          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
                         )}
                         <span className="truncate font-mono">{entry.name}</span>
                       </span>
@@ -287,7 +335,7 @@ export default function WorkspacePage() {
               <Panel className="p-4">
                 <div className="mb-2.5 flex items-center gap-2">
                   <Bot className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
-                  <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">Agent activity</h2>
+                  <h2 className="text-[13.5px] font-medium text-[var(--text-primary)]">Agent activity</h2>
                 </div>
                 {projectAgents.length === 0 ? (
                   <p className="text-[12.5px] text-[var(--text-tertiary)]">
@@ -311,7 +359,7 @@ export default function WorkspacePage() {
               </Panel>
 
               <Panel className="p-4">
-                <h2 className="mb-2.5 text-[13.5px] font-semibold text-[var(--text-primary)]">Recent commits</h2>
+                <h2 className="mb-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">Recent commits</h2>
                 {(snap?.recent_commits ?? []).length === 0 ? (
                   <p className="text-[12.5px] text-[var(--text-tertiary)]">No Git commits found yet.</p>
                 ) : (
@@ -332,7 +380,7 @@ export default function WorkspacePage() {
         ) : tab === "files" ? (
           <AnimatedContent className="grid grid-cols-1 gap-4 lg:grid-cols-3">
             <Panel className="p-3 lg:col-span-1">
-              <h2 className="mb-2 px-1 text-[12.5px] font-semibold text-[var(--text-secondary)]">
+              <h2 className="mb-2 px-1 text-[12.5px] font-medium text-[var(--text-secondary)]">
                 Workspace files
               </h2>
               <div className="max-h-[520px] space-y-0.5 overflow-y-auto">
@@ -349,7 +397,7 @@ export default function WorkspacePage() {
                         className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer"
                       >
                         <span className="truncate font-mono text-[var(--text-primary)]">{gf.path}</span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--accent)]">{gf.status}</span>
+                        <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)]">{gf.status}</span>
                       </button>
                     ))}
                   </div>
@@ -370,7 +418,7 @@ export default function WorkspacePage() {
                     {entry.is_dir ? (
                       <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                     ) : (
-                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />
+                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
                     )}
                     <span className="truncate font-mono">{entry.name}</span>
                   </button>
@@ -407,7 +455,7 @@ export default function WorkspacePage() {
         ) : tab === "git" ? (
           <AnimatedContent className="space-y-4">
             <Panel className="p-4">
-              <h2 className="mb-3 text-[14px] font-semibold text-[var(--text-primary)]">
+              <h2 className="mb-3 text-[14px] font-medium text-[var(--text-primary)]">
                 Working tree status ({snap?.git_files.length ?? 0} changed)
               </h2>
               {!snap?.is_git_repo ? (
@@ -421,7 +469,7 @@ export default function WorkspacePage() {
                       <button
                         type="button"
                         onClick={() => void openFile(gf.path)}
-                        className="truncate font-mono text-[var(--text-primary)] hover:text-[var(--accent)] cursor-pointer"
+                        className="truncate font-mono text-[var(--text-primary)] hover:underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
                       >
                         {gf.path}
                       </button>
@@ -451,6 +499,27 @@ export default function WorkspacePage() {
                 </Button>
               </div>
             </Panel>
+
+            {(testing || testResult) && (
+              <div className="flex items-center px-1">
+                <LatticeLoader
+                  status={testing ? "working" : testResult?.passed ? "done" : "error"}
+                  elapsed={testing ? undefined : testResult ? testResult.duration_ms / 1000 : undefined}
+                  label="Running checks"
+                  doneLabel="Passed in"
+                  errorLabel="Failed after"
+                  pattern="sweep"
+                  grid={4}
+                  shape="square"
+                  cellSize={3.5}
+                  gap={1.5}
+                  fontSize={12.5}
+                  color="var(--text-body)"
+                  dotColor="var(--accent)"
+                  showTimer
+                />
+              </div>
+            )}
 
             {testResult ? (
               <Panel className="overflow-hidden">
@@ -482,7 +551,7 @@ export default function WorkspacePage() {
         ) : (
           <AnimatedContent>
             <Panel className="p-5">
-              <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">README preview</h2>
+              <h2 className="text-[14px] font-medium text-[var(--text-primary)]">README preview</h2>
               {snap?.readme_preview ? (
                 <pre className="mt-3 max-h-[520px] overflow-auto whitespace-pre-wrap font-sans text-[13px] leading-relaxed text-[var(--text-secondary)]">
                   {snap.readme_preview}

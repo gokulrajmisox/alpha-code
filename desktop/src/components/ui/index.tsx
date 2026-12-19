@@ -22,13 +22,13 @@ export function Button({
       className={cn(
         "inline-flex items-center justify-center gap-2 rounded-[var(--radius-sm)] font-medium transition-colors duration-150 disabled:pointer-events-none disabled:opacity-45 cursor-pointer whitespace-nowrap select-none",
         variant === "primary" &&
-          "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] border border-transparent disabled:bg-[var(--bg-active)] disabled:text-[var(--text-tertiary)] disabled:border-[var(--border)] disabled:opacity-100",
+          "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] border border-transparent disabled:bg-[var(--bg-active)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)] disabled:opacity-100",
         variant === "secondary" &&
-          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border)]",
+          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-[var(--border)] disabled:text-[var(--text-disabled)]",
         variant === "ghost" &&
-          "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent",
+          "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent disabled:text-[var(--text-disabled)]",
         variant === "danger" &&
-          "bg-[var(--error-soft)] text-[var(--error)] hover:bg-[var(--error)] hover:text-[#090A0C] border border-[var(--error-border)]",
+          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--error)] hover:text-[#090A0C] border border-[var(--error-border)] disabled:text-[var(--text-disabled)]",
         size === "sm" && "h-8 px-2.5 text-[12px]",
         size === "md" && "h-9 px-3.5 text-[13px]",
         size === "lg" && "h-10 px-4 text-[14px]",
@@ -55,17 +55,7 @@ export function StatusBadge({
   return (
     <span
       className={cn(
-        "inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
-        tone === "neutral" &&
-          "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]",
-        tone === "accent" &&
-          "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]",
-        tone === "success" &&
-          "border-[var(--success-border)] bg-[var(--success-soft)] text-[var(--success)]",
-        tone === "warning" &&
-          "border-[var(--warning-border)] bg-[var(--warning-soft)] text-[var(--warning)]",
-        tone === "error" &&
-          "border-[var(--error-border)] bg-[var(--error-soft)] text-[var(--error)]",
+        "inline-flex items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-body)] whitespace-nowrap",
         className
       )}
     >
@@ -124,7 +114,7 @@ export function PageHeader({
             {eyebrow}
           </p>
         )}
-        <h1 className="text-[26px] font-semibold leading-tight tracking-[-0.025em] text-[var(--text-primary)]">
+        <h1 className="text-[26px] font-medium leading-tight tracking-[-0.025em] text-[var(--text-primary)]">
           {title}
         </h1>
         {description && (
@@ -249,7 +239,7 @@ export function ProgressBar({ value, tone = "accent" }: { value: number; tone?: 
         className={cn(
           "h-full rounded-full transition-all duration-300",
           tone === "accent" && "bg-[var(--accent)]",
-          tone === "success" && "bg-[var(--success)]",
+          tone === "success" && "bg-[var(--accent)]",
           tone === "warning" && "bg-[var(--warning)]",
           tone === "error" && "bg-[var(--error)]",
           tone === "neutral" && "bg-[var(--text-secondary)]"

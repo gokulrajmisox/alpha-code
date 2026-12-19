@@ -213,8 +213,8 @@ export default function ProjectsPage() {
                 <div>
                   <div className="flex items-start justify-between gap-2">
                     <div className="min-w-0">
-                      <h3 className="flex items-center gap-1.5 truncate text-[15px] font-semibold text-[var(--text-primary)]">
-                        {p.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-[var(--gold)]" aria-hidden="true" />}
+                      <h3 className="flex items-center gap-1.5 truncate text-[15px] font-medium text-[var(--text-primary)]">
+                        {p.pinned && <Pin className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
                         <span className="truncate">{p.name}</span>
                       </h3>
                       <p className="mt-0.5 truncate font-mono text-[11.5px] text-[var(--text-tertiary)]" title={p.path}>
@@ -268,7 +268,7 @@ export default function ProjectsPage() {
                         title={p.pinned ? "Unpin" : "Pin"}
                         className={cn(
                           "rounded p-1 hover:bg-[var(--bg-hover)] cursor-pointer",
-                          p.pinned ? "text-[var(--gold)]" : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                          p.pinned ? "text-[var(--accent)]" : "text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
                         )}
                       >
                         <Pin className="h-3.5 w-3.5" aria-hidden="true" />
@@ -287,7 +287,7 @@ export default function ProjectsPage() {
                         onClick={(e) => removeProject(p, e)}
                         aria-label="Remove project"
                         title="Remove from list"
-                        className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--error-soft)] hover:text-[var(--error)] cursor-pointer"
+                        className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--error-soft)] hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                       </button>
@@ -315,7 +315,7 @@ export default function ProjectsPage() {
             style={{ boxShadow: "var(--shadow-lg)" }}
           >
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-[17px] font-semibold text-[var(--text-primary)]">
+              <h2 className="text-[17px] font-medium text-[var(--text-primary)]">
                 {modalMode === "create" ? "Create a new project" : "Import existing repository"}
               </h2>
               <button

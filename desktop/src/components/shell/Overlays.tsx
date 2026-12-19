@@ -52,7 +52,7 @@ export function ToastViewport() {
                     t.onUndo?.();
                     dismissToast(t.id);
                   }}
-                  className="mt-1 text-[12px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  className="mt-1 text-[12px] font-medium text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
                 >
                   {t.undoLabel ?? "Undo"}
                 </button>
@@ -102,7 +102,7 @@ export function ConfirmDialog() {
             className="relative z-10 w-full max-w-md rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5"
             style={{ boxShadow: "var(--shadow-lg)" }}
           >
-            <h2 id="confirm-title" className="text-[16px] font-semibold text-[var(--text-primary)]">
+            <h2 id="confirm-title" className="text-[16px] font-medium text-[var(--text-primary)]">
               {confirmRequest.title}
             </h2>
             <p id="confirm-desc" className="mt-1.5 text-[13px] text-[var(--text-secondary)]">

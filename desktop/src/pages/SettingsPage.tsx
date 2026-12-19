@@ -14,6 +14,7 @@ import {
   Trash2,
   UserCheck,
 } from "lucide-react";
+import { KeyReveal, SwipeRow } from "../components/react-bits";
 import { Button, Input, PageHeader, Panel, Select, StatusBadge, ToggleSwitch } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
@@ -143,7 +144,7 @@ export default function SettingsPage() {
           {section === "general" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">General</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">General</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">Everyday workspace defaults.</p>
               </div>
               <ToggleSwitch
@@ -163,7 +164,7 @@ export default function SettingsPage() {
           {section === "appearance" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Appearance</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Appearance</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Both themes are tuned independently for contrast, clarity, and low eye strain.
                 </p>
@@ -205,7 +206,7 @@ export default function SettingsPage() {
           {section === "providers" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Models & providers</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Models & providers</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Guided provider setup. API keys are write-only and are never displayed again after saving.
                 </p>
@@ -260,6 +261,20 @@ export default function SettingsPage() {
                     Save key
                   </Button>
                 </div>
+                {apiKeyDraft.trim().length > 0 && (
+                  <div className="space-y-1.5 pt-1">
+                    <KeyReveal
+                      value={apiKeyDraft}
+                      label="Unsaved API key draft"
+                      mode="hold"
+                      copyable={false}
+                      hideAfter={4000}
+                    />
+                    <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                      Local preview of your unsaved draft only. Masking is not encryption — saved keys stay write-only and are never read back.
+                    </p>
+                  </div>
+                )}
               </form>
             </>
           )}
@@ -267,7 +282,7 @@ export default function SettingsPage() {
           {section === "accounts" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Accounts</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Accounts</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   ALPHA CODE reuses your existing local CLI sign-ins without exposing stored tokens to the UI.
                 </p>
@@ -281,7 +296,7 @@ export default function SettingsPage() {
           {section === "mcp" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">MCP integrations</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">MCP integrations</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Connect external tool servers in plain terms. Authorization headers are redacted automatically.
                 </p>
@@ -290,29 +305,57 @@ export default function SettingsPage() {
               {(settings?.mcp_servers ?? []).length === 0 ? (
                 <p className="text-[13px] text-[var(--text-tertiary)]">No MCP servers configured in ~/.alpha/mcp.json.</p>
               ) : (
-                <ul className="space-y-2">
-                  {settings?.mcp_servers.map((m) => (
-                    <li
-                      key={m.name}
-                      className="flex items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-elevated)] px-3.5 py-2.5"
-                    >
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-[var(--text-primary)]">{m.name}</p>
-                        <p className="truncate font-mono text-[11.5px] text-[var(--text-tertiary)]">
-                          {m.transport} · {m.target_label}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => void alphaIpc.removeMcpServer(m.name).then(() => refreshSettings())}
-                        aria-label={`Remove ${m.name}`}
-                        className="rounded p-1.5 text-[var(--text-tertiary)] hover:bg-[var(--error-soft)] hover:text-[var(--error)] cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                <div className="space-y-2">
+                  <ul className="space-y-2">
+                    {settings?.mcp_servers.map((m) => (
+                      <li key={m.name}>
+                        <SwipeRow
+                          label={`MCP server ${m.name}`}
+                          height={58}
+                          radius={8}
+                          actions={[{ id: "remove", label: "Remove", dismiss: true }]}
+                          onCommit={() =>
+                            void alphaIpc
+                              .removeMcpServer(m.name)
+                              .then(() => refreshSettings())
+                              .then(() => pushToast({ title: `Removed ${m.name}`, tone: "info" }))
+                              .catch((err) =>
+                                pushToast({ title: "Could not remove MCP server", description: String(err), tone: "error" })
+                              )
+                          }
+                        >
+                          <div className="flex w-full items-center justify-between gap-2 min-w-0">
+                            <div className="min-w-0">
+                              <p className="truncate text-[13px] font-medium text-[var(--text-primary)]">{m.name}</p>
+                              <p className="truncate font-mono text-[11.5px] text-[var(--text-tertiary)]">
+                                {m.transport} · {m.target_label}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void alphaIpc
+                                  .removeMcpServer(m.name)
+                                  .then(() => refreshSettings())
+                                  .then(() => pushToast({ title: `Removed ${m.name}`, tone: "info" }))
+                                  .catch((err) =>
+                                    pushToast({ title: "Could not remove MCP server", description: String(err), tone: "error" })
+                                  )
+                              }
+                              aria-label={`Remove ${m.name}`}
+                              className="shrink-0 rounded p-1.5 text-[var(--text-tertiary)] hover:bg-[var(--error-soft)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
+                        </SwipeRow>
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                    Tip: Drag a row left (or press ArrowLeft) to reveal Remove, or click the remove button.
+                  </p>
+                </div>
               )}
 
               <form onSubmit={handleAddMcp} className="flex flex-wrap gap-2 border-t border-[var(--border-subtle)] pt-4">
@@ -343,7 +386,7 @@ export default function SettingsPage() {
           {section === "agents" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Agent configuration</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Agent configuration</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Keep parallel work bounded and easy to supervise.
                 </p>
@@ -384,7 +427,7 @@ export default function SettingsPage() {
           {section === "permissions" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Desktop permissions</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Desktop permissions</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Human-first safeguards for ALPHA VISION desktop automation.
                 </p>
@@ -413,7 +456,7 @@ export default function SettingsPage() {
           {section === "privacy" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Privacy</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Privacy</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Control diagnostic telemetry and local data visibility.
                 </p>
@@ -430,7 +473,7 @@ export default function SettingsPage() {
           {section === "resources" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Resource limits</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Resource limits</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   Keep ALPHA CODE responsive on 16 GB RAM laptops.
                 </p>
@@ -460,7 +503,7 @@ export default function SettingsPage() {
           {section === "advanced" && (
             <>
               <div>
-                <h2 className="text-[16px] font-semibold text-[var(--text-primary)]">Advanced developer settings</h2>
+                <h2 className="text-[16px] font-medium text-[var(--text-primary)]">Advanced developer settings</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
                   The CLI and terminal UI remain fully available as power-user interfaces.
                 </p>

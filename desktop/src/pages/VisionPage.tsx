@@ -1,7 +1,6 @@
 import { useEffect, useState } from "react";
 import {
   Camera,
-  Check,
   Mic,
   MicOff,
   Monitor,
@@ -9,10 +8,9 @@ import {
   Pause,
   Play,
   RotateCcw,
-  ShieldAlert,
-  X,
 } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
+import { AgentGate, LatticeLoader } from "../components/react-bits";
 import { Button, EmptyState, PageHeader, Panel, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
@@ -93,7 +91,19 @@ export default function VisionPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {isCapturing && (
-              <StatusBadge tone="accent">Screen capture active</StatusBadge>
+              <span className="inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-2.5 py-1">
+                <LatticeLoader
+                  status="working"
+                  label="Capturing screen"
+                  pattern="orbit"
+                  cellSize={4}
+                  gap={1.5}
+                  fontSize={11.5}
+                  color="var(--text-body)"
+                  dotColor="var(--accent)"
+                  showTimer
+                />
+              </span>
             )}
             {vision?.mic_streaming && (
               <StatusBadge tone="error">Microphone live</StatusBadge>
@@ -156,36 +166,24 @@ export default function VisionPage() {
         </Button>
       </Panel>
 
-      {/* Human approval prompt banner */}
+      {/* Human approval gate (physical action required, single-shot & irreversible) */}
       {vision?.pending_approval && (
-        <Panel className="mb-5 border-[var(--warning-border)] bg-[var(--warning-soft)] p-4">
-          <div className="flex flex-wrap items-start justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-[var(--warning)]" aria-hidden="true" />
-              <div>
-                <h2 className="text-[14px] font-semibold text-[var(--text-primary)]">
-                  Approval required before continuing
-                </h2>
-                <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-                  {vision.pending_approval.action_summary}
-                </p>
-                <p className="mt-0.5 text-[12px] text-[var(--text-tertiary)]">
-                  {vision.pending_approval.reason} (risk: {vision.pending_approval.risk_level})
-                </p>
-              </div>
-            </div>
-            <div className="flex gap-2">
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => void handleConfirm(false)}>
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                Deny
-              </Button>
-              <Button variant="primary" size="sm" disabled={busy} onClick={() => void handleConfirm(true)}>
-                <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                Approve action
-              </Button>
-            </div>
-          </div>
-        </Panel>
+        <div className="mb-5">
+          <AgentGate
+            key={vision.pending_approval.ticket_id}
+            title="Approve desktop action?"
+            description={`${vision.pending_approval.action_summary} — ${vision.pending_approval.reason} (risk: ${vision.pending_approval.risk_level})`}
+            showScope={false}
+            reversible={false}
+            width="100%"
+            radius={14}
+            onDecision={(decision) => {
+              if (busy) return;
+              if (decision === "allow") void handleConfirm(true);
+              else if (decision === "deny") void handleConfirm(false);
+            }}
+          />
+        </div>
       )}
 
       <AnimatedContent className="grid grid-cols-1 gap-5 lg:grid-cols-3">
@@ -226,7 +224,7 @@ export default function VisionPage() {
         {/* Details & Observation History */}
         <div className="space-y-4">
           <Panel className="p-4 space-y-2.5 text-[12.5px]">
-            <h2 className="text-[13.5px] font-semibold text-[var(--text-primary)]">Session details</h2>
+            <h2 className="text-[13.5px] font-medium text-[var(--text-primary)]">Session details</h2>
             <div className="flex justify-between gap-2">
               <span className="text-[var(--text-tertiary)]">Active app</span>
               <span className="truncate font-medium text-[var(--text-primary)]">
@@ -255,7 +253,7 @@ export default function VisionPage() {
           </Panel>
 
           <Panel className="p-4">
-            <h2 className="mb-2.5 text-[13.5px] font-semibold text-[var(--text-primary)]">
+            <h2 className="mb-2.5 text-[13.5px] font-medium text-[var(--text-primary)]">
               Observation history
             </h2>
             {(vision?.audit_log ?? []).length === 0 ? (

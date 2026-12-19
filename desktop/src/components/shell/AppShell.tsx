@@ -196,7 +196,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 />
                 {!collapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
                 {!collapsed && item.id === "agents" && workingAgents > 0 && (
-                  <span className="rounded-full bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--accent)]">
+                  <span className="rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-body)]">
                     {workingAgents}
                   </span>
                 )}
@@ -391,7 +391,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     style={{ boxShadow: "var(--shadow-lg)" }}
                   >
                     <div className="mb-2 flex items-center justify-between">
-                      <span className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                         Notifications
                       </span>
                       <button
@@ -400,7 +400,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           setNotifOpen(false);
                           setRoute("activity");
                         }}
-                        className="text-[11.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                        className="text-[11.5px] text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 hover:text-[var(--text-primary)] cursor-pointer"
                       >
                         View all
                       </button>

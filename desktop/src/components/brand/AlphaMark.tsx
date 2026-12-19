@@ -15,7 +15,7 @@ export function AlphaMark({ size = 24, className }: AlphaMarkProps) {
     >
       <path d="M55 24H60V50L32 106H14Z" fill="var(--text-primary)" />
       <path d="M68 24H73L114 106H96L68 50Z" fill="var(--text-primary)" />
-      <path d="M51 80H77L84 94H44Z" fill="var(--gold)" />
+      <path d="M51 80H77L84 94H44Z" fill="var(--text-secondary)" />
     </svg>
   );
 }

@@ -19,9 +19,9 @@ import {
   ClickSpark,
   CountUp,
   MagnetButton,
-  ShinyText,
   SpotlightCard,
 } from "../components/alpha-motion";
+import { LatticeLoader } from "../components/react-bits";
 import { EmptyState, Panel, ProgressBar, Select, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
@@ -172,14 +172,25 @@ export default function HomePage() {
         <p className="mb-3 text-[11px] font-medium uppercase tracking-[0.2em] text-[var(--text-tertiary)]">
           ALPHA CODE
         </p>
-        <h1 className="text-[34px] md:text-[42px] font-semibold leading-[1.12] tracking-[-0.03em] text-[var(--text-primary)]">
+        <h1 className="text-[34px] md:text-[42px] font-medium leading-[1.12] tracking-[-0.03em] text-[var(--text-primary)]">
           <BlurText text="What are we building today?" />
         </h1>
-        {runningAgents.length > 0 && (
-          <div className="mt-3 inline-flex items-center gap-2 rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-[12px]">
-            <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />
-            <ShinyText
-              text={`${runningAgents.length} agent${runningAgents.length === 1 ? " is" : "s are"} working`}
+        {(submitting || runningAgents.length > 0) && (
+          <div className="mt-3 inline-flex items-center rounded-full border border-[var(--border)] bg-[var(--bg-elevated)] px-3 py-1">
+            <LatticeLoader
+              status="working"
+              label={
+                submitting
+                  ? "Submitting task"
+                  : `${runningAgents.length} agent${runningAgents.length === 1 ? " is" : "s are"} working`
+              }
+              pattern="orbit"
+              cellSize={4}
+              gap={1.5}
+              fontSize={12}
+              color="var(--text-body)"
+              dotColor="var(--accent)"
+              showTimer
             />
           </div>
         )}
@@ -300,7 +311,7 @@ export default function HomePage() {
                 aria-label="Submit prompt"
                 title="Submit (Ctrl+Enter)"
                 className={cn(
-                  "inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:bg-[var(--bg-active)] disabled:text-[var(--text-tertiary)] disabled:border disabled:border-[var(--border)] disabled:pointer-events-none cursor-pointer"
+                  "inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] bg-[var(--accent)] px-3 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] disabled:bg-[var(--bg-active)] disabled:text-[var(--text-disabled)] disabled:border disabled:border-[var(--border)] disabled:pointer-events-none cursor-pointer"
                 )}
               >
                 <span>{submitting ? "Sending…" : "Run"}</span>
@@ -350,7 +361,7 @@ export default function HomePage() {
         {/* Recent Projects */}
         <section className="lg:col-span-2 space-y-3" aria-labelledby="recent-projects-heading">
           <div className="flex items-center justify-between">
-            <h2 id="recent-projects-heading" className="text-[14px] font-semibold text-[var(--text-primary)]">
+            <h2 id="recent-projects-heading" className="text-[14px] font-medium text-[var(--text-primary)]">
               Recent projects
             </h2>
             <button
@@ -419,7 +430,7 @@ export default function HomePage() {
         <div className="space-y-4">
           <Panel className="p-4">
             <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">Running now</h2>
+              <h2 className="text-[13px] font-medium text-[var(--text-primary)]">Running now</h2>
               <button
                 type="button"
                 onClick={() => setRoute("agents")}
@@ -454,7 +465,7 @@ export default function HomePage() {
 
           <Panel className="p-4">
             <div className="mb-2.5 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">Recent activity</h2>
+              <h2 className="text-[13px] font-medium text-[var(--text-primary)]">Recent activity</h2>
               <button
                 type="button"
                 onClick={() => setRoute("activity")}
@@ -484,7 +495,7 @@ export default function HomePage() {
           <Panel className="p-4">
             <div className="mb-2 flex items-center gap-2">
               <Cpu className="h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-              <h2 className="text-[13px] font-semibold text-[var(--text-primary)]">Resources</h2>
+              <h2 className="text-[13px] font-medium text-[var(--text-primary)]">Resources</h2>
             </div>
             <div className="grid grid-cols-2 gap-2 text-[12px]">
               <div>

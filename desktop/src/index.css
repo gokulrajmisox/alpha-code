@@ -16,7 +16,7 @@
     margin: 0;
     padding: 0;
     background-color: var(--bg-app);
-    color: var(--text-primary);
+    color: var(--text-body);
     font-family: var(--font-sans);
     font-size: 14px;
     line-height: 1.5;
@@ -30,6 +30,7 @@
   h3,
   h4 {
     font-family: var(--font-display);
+    font-weight: 500;
     letter-spacing: -0.02em;
     color: var(--text-primary);
   }
@@ -62,7 +63,7 @@
   }
 
   ::selection {
-    background-color: var(--accent-soft);
+    background-color: var(--bg-active);
     color: var(--text-primary);
   }
 }
