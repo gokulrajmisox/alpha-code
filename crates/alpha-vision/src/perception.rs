@@ -286,7 +286,12 @@ $root = if ({target_pid} -gt 0) {{
 }} else {{
   [System.Windows.Automation.AutomationElement]::FocusedElement
 }};
-if ($null -eq $root) {{ '{}' ; exit 0 }}
+if ($null -eq $root) {{ '{{}}' ; exit 0 }}
+function Safe-Int([double]$v, [bool]$nonNeg) {{
+  if ([double]::IsNaN($v) -or [double]::IsInfinity($v)) {{ return 0 }}
+  if ($nonNeg -and $v -lt 0) {{ return 0 }}
+  return [int][Math]::Round($v)
+}}
 function Dump-Node($el, $depth, [ref]$budget) {{
   if ($null -eq $el -or $depth -gt 3 -or $budget.Value -le 0) {{ return $null }}
   $budget.Value--
@@ -307,11 +312,11 @@ function Dump-Node($el, $depth, [ref]$budget) {{
     control_type = [string]$el.Current.ControlType.ProgrammaticName
     value = $null
     states = @()
-    bbox = [PSCustomObject]@{{ x = [int]$r.X; y = [int]$r.Y; width = [int]([Math]::Max(0, $r.Width)); height = [int]([Math]::Max(0, $r.Height)) }}
+    bbox = [PSCustomObject]@{{ x = Safe-Int $r.X $false; y = Safe-Int $r.Y $false; width = Safe-Int $r.Width $true; height = Safe-Int $r.Height $true }}
     is_enabled = [bool]$el.Current.IsEnabled
     is_focused = [bool]$el.Current.HasKeyboardFocus
-    supports_click = $el.Current.ControlType.ProgrammaticName -match 'Button|MenuItem|TabItem|Hyperlink'
-    supports_text = $el.Current.ControlType.ProgrammaticName -match 'Edit|Document'
+    supports_click = [bool]($el.Current.ControlType.ProgrammaticName -match 'Button|MenuItem|TabItem|Hyperlink')
+    supports_text = [bool]($el.Current.ControlType.ProgrammaticName -match 'Edit|Document')
     children = $children
   }}
 }}
