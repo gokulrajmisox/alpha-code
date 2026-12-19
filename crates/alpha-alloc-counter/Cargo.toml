@@ -1,0 +1,11 @@
+[package]
+name = "alpha-alloc-counter"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Shared counting global allocator for ALPHA CODE allocation tests, benches, and probes."
+
+[dependencies]
+
+[lints]
+workspace = true

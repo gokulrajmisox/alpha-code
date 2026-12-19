@@ -1,0 +1,11 @@
+[Unit]
+Description=alpha pairing code service
+After=network.target
+
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/bin/alpha-pair-service.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

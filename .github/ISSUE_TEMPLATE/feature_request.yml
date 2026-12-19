@@ -1,0 +1,64 @@
+name: Feature request
+description: Propose a new capability or meaningful enhancement for ALPHA CODE.
+title: "[feature]: "
+labels: ["type: feature", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check `ROADMAP.md` and `docs/plans/` first to avoid duplicates.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem being solved
+      description: What concrete pain point, limitation, or workflow gap does this address?
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed solution
+      description: Describe the behavior you would like ALPHA CODE to support.
+    validations:
+      required: true
+
+  - type: textarea
+    id: ux
+    attributes:
+      label: Expected user experience
+      description: CLI flags, TUI interaction, config keys, MCP tool behavior, or SDK ergonomics.
+
+  - type: textarea
+    id: technical
+    attributes:
+      label: Technical implications
+      description: Platform limits, memory/latency impact, backward compatibility, or security considerations.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing flags, scripts, MCP servers, or workarounds you tried.
+
+  - type: dropdown
+    id: components
+    attributes:
+      label: Related components
+      multiple: true
+      options:
+        - core
+        - runtime
+        - agents
+        - scheduler
+        - providers
+        - mcp
+        - desktop
+        - ui
+        - security
+        - storage
+        - performance
+        - documentation
+    validations:
+      required: true

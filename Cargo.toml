@@ -1,0 +1,680 @@
+[package]
+name = "alpha-code"
+version = "1.10.0"
+description = "ALPHA CODE - Autonomous Intelligence. Collaborative Engineering."
+edition = "2024"
+autobins = false
+default-run = "alpha"
+
+[workspace]
+members = [
+    ".",
+    "crates/alpha-agent-runtime",
+    "crates/alpha-vision",
+    "crates/alpha-alloc-counter",
+    "crates/alpha-app-core",
+    "crates/alpha-sys",
+    "crates/alpha-docs-data",
+    "crates/alpha-base",
+    "crates/alpha-tui",
+    "crates/alpha-build-meta",
+    "crates/alpha-ambient-types",
+    "crates/alpha-auth-types",
+    "crates/alpha-embedding",
+    "crates/alpha-gateway-types",
+    "crates/alpha-import-core",
+    "crates/alpha-pdf",
+    "crates/alpha-logging",
+    "crates/alpha-background-types",
+    "crates/alpha-batch-types",
+    "crates/alpha-build-support",
+    "crates/alpha-compaction-core",
+    "crates/alpha-compose",
+    "crates/alpha-config-types",
+    "crates/alpha-command-risk",
+    "crates/alpha-core",
+    "crates/alpha-env",
+    "crates/alpha-fuzzy",
+    "crates/alpha-harness-api",
+    "crates/alpha-harness-api-server",
+    "crates/alpha-sdk",
+    "crates/alpha-memory-types",
+    "crates/alpha-message-types",
+    "crates/alpha-overnight-core",
+    "crates/alpha-plan",
+    "crates/alpha-productivity-core",
+    "crates/alpha-swarm-core",
+    "crates/alpha-protocol",
+    "crates/alpha-selfdev-types",
+    "crates/alpha-session-types",
+    "crates/alpha-setup-hints",
+    "crates/alpha-storage",
+    "crates/alpha-serverless",
+    "crates/alpha-serverless-tui",
+    "crates/alpha-side-panel-types",
+    "crates/alpha-applet-types",
+    "crates/alpha-azure-auth",
+    "crates/alpha-notify-email",
+    "crates/alpha-provider-metadata",
+    "crates/alpha-provider-env",
+    "crates/alpha-provider-core",
+    "crates/alpha-schema-dialect",
+    "crates/alpha-provider-bedrock",
+    "crates/alpha-provider-anthropic",
+    "crates/alpha-provider-antigravity",
+    "crates/alpha-provider-copilot",
+    "crates/alpha-provider-openrouter",
+    "crates/alpha-provider-openai",
+    "crates/alpha-provider-gemini",
+    "crates/alpha-provider-gemini-runtime",
+    "crates/alpha-provider-cursor-runtime",
+    "crates/alpha-provider-antigravity-runtime",
+    "crates/alpha-provider-copilot-runtime",
+    "crates/alpha-provider-openrouter-runtime",
+    "crates/alpha-provider-anthropic-runtime",
+    "crates/alpha-provider-openai-runtime",
+    "crates/alpha-provider-grok-build-runtime",
+    "crates/alpha-provider-doctor",
+    "crates/alpha-tui-markdown",
+    "crates/alpha-tui-messages",
+    "crates/alpha-usage-types",
+    "crates/alpha-tui-core",
+    "crates/alpha-tui-mermaid",
+    "crates/alpha-task-types",
+    "crates/alpha-todo-policy",
+    "crates/alpha-transport",
+    "crates/alpha-codemode",
+    "crates/alpha-tool-core",
+    "crates/alpha-tool-types",
+    "crates/alpha-tui-account-picker",
+    "crates/alpha-tui-anim",
+    "crates/alpha-tui-render",
+    "crates/alpha-tui-visual-debug",
+    "crates/alpha-tui-session-picker",
+    "crates/alpha-tui-style",
+    "crates/alpha-tui-permissions",
+    "crates/alpha-tui-tool-display",
+    "crates/alpha-tui-usage-overlay",
+    "crates/alpha-update-core",
+    "crates/alpha-terminal-launch",
+    "crates/alpha-terminal-image",
+    "crates/alpha-terminal-prompt",
+    "crates/alpha-voice",
+    "crates/alpha-desktop-open",
+    "crates/alpha-companion",
+    "crates/alpha-telemetry-core",
+    "crates/alpha-tui-workspace",
+    "crates/alpha-render-core",
+    "vendor/ratatui-alpha/ratatui-core",
+    "vendor/ratatui-alpha/ratatui-widgets",
+]
+
+[lib]
+name = "alpha_code"
+path = "src/lib.rs"
+
+[[bin]]
+name = "alpha"
+path = "src/main.rs"
+
+
+[[bin]]
+name = "test_api"
+path = "src/bin/test_api.rs"
+
+[[bin]]
+name = "alpha-harness"
+path = "src/bin/harness.rs"
+
+
+[[bin]]
+name = "session_memory_bench"
+path = "src/bin/session_memory_bench.rs"
+required-features = ["dev-bins"]
+
+[[bin]]
+name = "memory_recall_bench"
+path = "src/bin/memory_recall_bench.rs"
+required-features = ["dev-bins"]
+
+[[bin]]
+name = "mermaid_side_panel_probe"
+path = "src/bin/mermaid_side_panel_probe.rs"
+required-features = ["dev-bins"]
+
+[[bin]]
+name = "tui_bench"
+path = "src/bin/tui_bench.rs"
+required-features = ["dev-bins"]
+
+[dependencies]
+alpha-vision = { path = "crates/alpha-vision" }
+alpha-env = { path = "crates/alpha-env" }
+alpha-sys = { path = "crates/alpha-sys" }
+# Memory allocator (reduces fragmentation for long-running server)
+tikv-jemallocator = { version = "0.6", features = ["unprefixed_malloc_on_supported_platforms"], optional = true }
+
+# Async runtime
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# HTTP client
+reqwest = { version = "0.12", default-features = false, features = ["json", "charset", "http2", "system-proxy", "rustls-tls", "rustls-tls-native-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+
+# Serialization
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["raw_value"] }
+uuid = { version = "1", features = ["v4"] }
+toml = "0.8"
+
+# CLI
+clap = { version = "4", features = ["derive"] }
+
+# File operations
+
+# Utilities
+anyhow = "1"
+libc = "0.2"             # Unix system calls (flock)
+chrono = { version = "0.4", features = ["serde"] }
+
+# Embeddings (local inference) - behind feature flag (163 crates, slow to compile)
+
+# OAuth
+sha2 = "0.10"
+hex = "0.4"
+open = "5"               # Open URLs in browser
+alpha-tui-style = { path = "crates/alpha-tui-style" }
+alpha-tui-session-picker = { path = "crates/alpha-tui-session-picker", features = ["serde"] }
+
+# Streaming
+tokio-stream = "0.1"
+
+# TUI
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+unicode-width = "0.2"
+
+# Markdown & syntax highlighting
+
+# PDF parsing (behind feature flag)
+alpha-build-meta = { path = "crates/alpha-build-meta" }
+alpha-docs-data = { path = "crates/alpha-docs-data" }
+# Tiny leaf helpers (console/env/fs/id) used directly by the cli layer.
+# Presentation layer: the terminal UI (`tui`) + offline replay (`video_export`),
+# compiled as a separate rustc unit. It re-exports the application core
+# (`alpha-app-core`, which re-exports `alpha-base`), so the root crate (cli +
+# bin) re-exports everything via `pub use alpha_tui::*`. default-features=false
+# so the root feature set fully controls the downstream features (see
+# [features]).
+alpha-tui = { path = "crates/alpha-tui", default-features = false }
+alpha-terminal-prompt = { path = "crates/alpha-terminal-prompt" }
+alpha-voice = { path = "crates/alpha-voice" }
+alpha-companion = { path = "crates/alpha-companion" }
+# `alpha provider-doctor` / provider diagnostics; sits downstream of alpha-base
+# so doctor edits do not rebuild the base -> app-core -> tui spine.
+alpha-provider-doctor = { path = "crates/alpha-provider-doctor" }
+# Gemini provider runtime; sits downstream of alpha-base so gemini edits do
+# not rebuild the base -> app-core -> tui spine. Registered with the external
+# provider registry at startup (src/cli/startup.rs).
+alpha-provider-gemini-runtime = { path = "crates/alpha-provider-gemini-runtime" }
+alpha-provider-cursor-runtime = { path = "crates/alpha-provider-cursor-runtime" }
+alpha-provider-antigravity-runtime = { path = "crates/alpha-provider-antigravity-runtime" }
+alpha-provider-copilot-runtime = { path = "crates/alpha-provider-copilot-runtime" }
+alpha-provider-openrouter-runtime = { path = "crates/alpha-provider-openrouter-runtime" }
+alpha-provider-anthropic-runtime = { path = "crates/alpha-provider-anthropic-runtime" }
+alpha-provider-openai-runtime = { path = "crates/alpha-provider-openai-runtime" }
+alpha-provider-grok-build-runtime = { path = "crates/alpha-provider-grok-build-runtime" }
+alpha-selfdev-types = { path = "crates/alpha-selfdev-types" }
+
+# Archive extraction (for auto-update)
+tempfile = "3"
+
+[features]
+# Memory recall uses Jev Decisions and needs no local inference stack.
+# Keep embeddings opt-in for historical benchmarks/debugging only.
+default = ["pdf", "bedrock"]
+dev-bins = ["alpha-tui/dev-bins"]
+jemalloc = [
+    "dep:tikv-jemallocator",
+    "tikv-jemallocator/stats",
+    "alpha-tui/jemalloc",
+]
+jemalloc-prof = [
+    "jemalloc",
+    "tikv-jemallocator/profiling",
+    "alpha-tui/jemalloc-prof",
+]
+# Local embeddings and PDF extraction live in alpha-base / alpha-app-core;
+# these features just forward down the stack.
+embeddings = ["alpha-tui/embeddings"]
+# Live AWS Bedrock support (the AWS SDK stack) lives in alpha-provider-bedrock;
+# forwards down through alpha-tui -> alpha-app-core -> alpha-base.
+bedrock = ["alpha-tui/bedrock"]
+# Internal release feature: build a supported OpenSSL inside the CentOS 7
+# compatibility image while preserving the glibc 2.17 runtime baseline.
+linux-compat-vendored-openssl = ["alpha-tui/linux-compat-vendored-openssl"]
+mmdr-size-api = ["alpha-tui/mmdr-size-api"]
+pdf = ["alpha-tui/pdf"]
+
+# The harness API bridge ships inside the released binary as `alpha api-bridge`.
+# SDK users must not need a Rust toolchain to reach the API: requiring
+# `cargo run -p alpha-harness-api-server` made the TypeScript SDK unusable for
+# anyone who installed alpha from a release artifact. Unix-only because the
+# bridge listens on a Unix socket.
+[target.'cfg(unix)'.dependencies]
+alpha-harness-api-server = { path = "crates/alpha-harness-api-server" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.7"
+objc2 = "0.6"
+block2 = "0.6"
+objc2-foundation = { version = "0.3", features = [
+    "NSString",
+    "NSThread",
+    "NSRunLoop",
+    "NSDate",
+    "NSTimer",
+    "NSUserDefaults",
+    "NSValue",
+    "NSAttributedString",
+    "NSDictionary",
+    "block2",
+] }
+objc2-app-kit = { version = "0.3", features = [
+    "NSAppearance",
+    "NSApplication",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusItem",
+    "NSStatusBarButton",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSFont",
+    "NSFontDescriptor",
+    "NSImage",
+    "NSAttributedString",
+    "NSMenu",
+    "NSMenuItem",
+    "NSRunningApplication",
+] }
+objc2-user-notifications = "0.3"
+
+[profile.release]
+opt-level = 1
+debug = 0
+codegen-units = 256
+incremental = true
+
+[profile.selfdev]
+inherits = "release"
+opt-level = 0
+
+# Full LTO release for stable/distribution builds
+[profile.release-lto]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+incremental = false
+
+[profile.dev]
+debug = 0
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 0
+
+# Keep the idle-animation math kernels fully optimized even in debug-style
+# builds. This crate is pure, dependency-free numeric code (the trig-heavy 3D
+# samplers that otherwise dominate idle CPU). Pinning it to opt-level = 3 here
+# means the optimized object is compiled once and reused across iterative
+# dev/selfdev rebuilds, since it only recompiles when the animation code itself
+# changes. The "*" glob above sets the default for dependencies; these explicit
+# package entries take precedence for this one crate in each profile.
+[profile.dev.package."alpha-tui-anim"]
+opt-level = 3
+
+[profile.selfdev.package."alpha-tui-anim"]
+opt-level = 3
+
+[profile.test.package."alpha-tui-anim"]
+opt-level = 3
+
+# The fuzzy matcher runs a char-level DP over every picker entry on every
+# keystroke (e.g. /model search across hundreds of routes). Like the anim
+# kernels above, it is small, pure, dependency-free code that rarely changes,
+# so keeping it fully optimized in dev/selfdev builds costs one compile and
+# removes visible input lag in unoptimized builds.
+[profile.dev.package."alpha-fuzzy"]
+opt-level = 3
+
+[profile.selfdev.package."alpha-fuzzy"]
+opt-level = 3
+
+[profile.test.package."alpha-fuzzy"]
+opt-level = 3
+
+# Session snapshots can be tens of MB, and every reload re-parses them on the
+# resume path. Unoptimized, serde_json's tokenizer made a 40MB parse take
+# 0.7-1.7s in selfdev builds. It is a stable dependency, so optimizing it costs
+# one compile and never recompiles during iterative work.
+[profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.selfdev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.serde]
+opt-level = 3
+
+[profile.selfdev.package.serde]
+opt-level = 3
+
+[profile.release.package."alpha-fuzzy"]
+opt-level = 3
+
+# Keep the terminal render stack optimized even in dev/selfdev/test builds.
+#
+# Every TUI frame walks ratatui buffers cell-by-cell and re-measures visible
+# text with unicode-width/unicode-segmentation. At opt-level = 0 those inner
+# loops dominated live-client profiles (perf showed str_width, grapheme
+# bsearch, and Buffer::index_of_opt as the top symbols) and pushed a routine
+# full frame to ~12ms p50 / 21ms p95, which reads as input-line lag while
+# streaming saturates the redraw loop. These are stable third-party crates
+# that almost never recompile, so pinning them is a one-time compile cost
+# (same rationale as alpha-tui-anim above).
+[profile.dev.package.ratatui]
+opt-level = 3
+[profile.selfdev.package.ratatui]
+opt-level = 3
+[profile.test.package.ratatui]
+opt-level = 3
+
+[profile.dev.package.ratatui-core]
+opt-level = 3
+[profile.selfdev.package.ratatui-core]
+opt-level = 3
+[profile.test.package.ratatui-core]
+opt-level = 3
+
+[profile.dev.package.ratatui-widgets]
+opt-level = 3
+[profile.selfdev.package.ratatui-widgets]
+opt-level = 3
+[profile.test.package.ratatui-widgets]
+opt-level = 3
+
+[profile.dev.package.ratatui-crossterm]
+opt-level = 3
+[profile.selfdev.package.ratatui-crossterm]
+opt-level = 3
+[profile.test.package.ratatui-crossterm]
+opt-level = 3
+
+[profile.dev.package.crossterm]
+opt-level = 3
+[profile.selfdev.package.crossterm]
+opt-level = 3
+[profile.test.package.crossterm]
+opt-level = 3
+
+[profile.dev.package.unicode-width]
+opt-level = 3
+[profile.selfdev.package.unicode-width]
+opt-level = 3
+[profile.test.package.unicode-width]
+opt-level = 3
+
+[profile.dev.package.unicode-segmentation]
+opt-level = 3
+[profile.selfdev.package.unicode-segmentation]
+opt-level = 3
+[profile.test.package.unicode-segmentation]
+opt-level = 3
+
+[profile.dev.package.unicode-truncate]
+opt-level = 3
+[profile.selfdev.package.unicode-truncate]
+opt-level = 3
+[profile.test.package.unicode-truncate]
+opt-level = 3
+
+[profile.dev.package.unicode-linebreak]
+opt-level = 3
+[profile.selfdev.package.unicode-linebreak]
+opt-level = 3
+[profile.test.package.unicode-linebreak]
+opt-level = 3
+
+[profile.dev.package.compact_str]
+opt-level = 3
+[profile.selfdev.package.compact_str]
+opt-level = 3
+[profile.test.package.compact_str]
+opt-level = 3
+
+# The streaming markdown path re-renders every text delta in the focused TUI.
+# Live clients run selfdev builds, so keep it optimized there. Measured with
+# the ignored stream_cost_probe test (9k-char reply, per update late in the
+# reply): 0.219 ms at opt-level 0, 0.059 ms with these three at opt-level 3.
+[profile.selfdev.package.pulldown-cmark]
+opt-level = 3
+[profile.selfdev.package."alpha-tui-markdown"]
+opt-level = 3
+[profile.selfdev.package."alpha-render-core"]
+opt-level = 3
+
+# Keep the text-shaping stack optimized even in dev/selfdev/test builds.
+#
+# cosmic-text + rustybuzz + ttf-parser + swash + yazi do all of the desktop
+# transcript glyph shaping. At opt-level = 0 they are 15-40x slower, which made
+# scrolling real (emoji/markdown-heavy) transcripts janky in dev/selfdev builds
+# even though the production release build was smooth. These are stable
+# third-party crates that almost never recompile, so pinning them to opt-level =
+# 3 costs a one-time compile and is then reused across every iterative alpha
+# rebuild (same rationale as alpha-tui-anim above). It does NOT slow down
+# recompiles of alpha's own crates.
+[profile.dev.package.cosmic-text]
+opt-level = 3
+[profile.selfdev.package.cosmic-text]
+opt-level = 3
+[profile.test.package.cosmic-text]
+opt-level = 3
+
+[profile.dev.package.rustybuzz]
+opt-level = 3
+[profile.selfdev.package.rustybuzz]
+opt-level = 3
+[profile.test.package.rustybuzz]
+opt-level = 3
+
+[profile.dev.package.ttf-parser]
+opt-level = 3
+[profile.selfdev.package.ttf-parser]
+opt-level = 3
+[profile.test.package.ttf-parser]
+opt-level = 3
+
+[profile.dev.package.swash]
+opt-level = 3
+[profile.selfdev.package.swash]
+opt-level = 3
+[profile.test.package.swash]
+opt-level = 3
+
+[profile.dev.package.yazi]
+opt-level = 3
+[profile.selfdev.package.yazi]
+opt-level = 3
+[profile.test.package.yazi]
+opt-level = 3
+
+[profile.dev.package.fontdb]
+opt-level = 3
+[profile.selfdev.package.fontdb]
+opt-level = 3
+[profile.test.package.fontdb]
+opt-level = 3
+
+# Keep the raster image pipeline optimized in dev/selfdev/test builds.
+#
+# Inline transcript images decode (png/zune-jpeg/fdeflate/miniz_oxide), resize
+# (image), and base64-encode (kitty transmit) at draw time; at opt-level 0 a
+# single screenshot costs 100-200ms per decode/resize, which reads as input
+# lag. These are pure pixel crates with no alpha logic, so optimizing them
+# does not hurt rebuild times for our own code.
+[profile.dev.package.image]
+opt-level = 3
+[profile.selfdev.package.image]
+opt-level = 3
+[profile.test.package.image]
+opt-level = 3
+
+[profile.dev.package.png]
+opt-level = 3
+[profile.selfdev.package.png]
+opt-level = 3
+[profile.test.package.png]
+opt-level = 3
+
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.selfdev.package.zune-jpeg]
+opt-level = 3
+[profile.test.package.zune-jpeg]
+opt-level = 3
+
+[profile.dev.package.fdeflate]
+opt-level = 3
+[profile.selfdev.package.fdeflate]
+opt-level = 3
+[profile.test.package.fdeflate]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+[profile.selfdev.package.miniz_oxide]
+opt-level = 3
+[profile.test.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.base64]
+opt-level = 3
+[profile.selfdev.package.base64]
+opt-level = 3
+[profile.test.package.base64]
+opt-level = 3
+
+# session_search scans multi-megabyte session files with memchr-based
+# case-insensitive matching; keep the SIMD scanner optimized everywhere.
+[profile.dev.package.memchr]
+opt-level = 3
+[profile.selfdev.package.memchr]
+opt-level = 3
+[profile.test.package.memchr]
+opt-level = 3
+
+# The embedding stack (tract ONNX inference + HF tokenizer) runs the MiniLM
+# model for memory recall/maintenance on the shared server. At opt-level 0 a
+# single embed measured ~666 ms (matmul inner loops unoptimized), which keeps
+# the model "busy" long enough that the idle unloader rarely fires and burns
+# CPU on every memory-maintenance pass. These crates are pure compute and
+# change only when the dependency is bumped, so the optimized objects are
+# compiled once and cached across dev/selfdev iterations.
+[profile.dev.package.tract-core]
+opt-level = 3
+[profile.selfdev.package.tract-core]
+opt-level = 3
+[profile.test.package.tract-core]
+opt-level = 3
+[profile.dev.package.tract-linalg]
+opt-level = 3
+[profile.selfdev.package.tract-linalg]
+opt-level = 3
+[profile.test.package.tract-linalg]
+opt-level = 3
+[profile.dev.package.tract-data]
+opt-level = 3
+[profile.selfdev.package.tract-data]
+opt-level = 3
+[profile.test.package.tract-data]
+opt-level = 3
+[profile.dev.package.tract-hir]
+opt-level = 3
+[profile.selfdev.package.tract-hir]
+opt-level = 3
+[profile.test.package.tract-hir]
+opt-level = 3
+[profile.dev.package.tract-onnx]
+opt-level = 3
+[profile.selfdev.package.tract-onnx]
+opt-level = 3
+[profile.test.package.tract-onnx]
+opt-level = 3
+[profile.dev.package.tract-onnx-opl]
+opt-level = 3
+[profile.selfdev.package.tract-onnx-opl]
+opt-level = 3
+[profile.test.package.tract-onnx-opl]
+opt-level = 3
+[profile.dev.package.tract-nnef]
+opt-level = 3
+[profile.selfdev.package.tract-nnef]
+opt-level = 3
+[profile.test.package.tract-nnef]
+opt-level = 3
+[profile.dev.package.ndarray]
+opt-level = 3
+[profile.selfdev.package.ndarray]
+opt-level = 3
+[profile.test.package.ndarray]
+opt-level = 3
+[profile.dev.package.tokenizers]
+opt-level = 3
+[profile.selfdev.package.tokenizers]
+opt-level = 3
+[profile.test.package.tokenizers]
+opt-level = 3
+
+[profile.test]
+debug = 0
+incremental = true
+codegen-units = 256
+
+[dev-dependencies]
+async-stream = "0.3"
+alpha-harness-api = { path = "crates/alpha-harness-api" }
+# Used by tests/context_window_matrix.rs to assert the shared context-window
+# resolution invariants directly, without going through a live provider.
+alpha-provider-core = { path = "crates/alpha-provider-core" }
+# Enables the downstream test-support helpers (storage::lock_test_env,
+# auth::test_sandbox, bus::reset_models_updated_publish_state_for_tests, the
+# ExternalAuthReviewCandidate read accessors) for the root crate's own cli test
+# target. Feature unification applies this only to test/bench/example builds,
+# never to a normal `cargo build`/release binary.
+alpha-tui = { path = "crates/alpha-tui", default-features = false, features = ["test-support"] }
+
+[build-dependencies]
+
+# ratatui-alpha: in-tree fork of ratatui-core / ratatui-widgets tuned for
+# alpha's per-frame hot paths. See vendor/ratatui-alpha/README.md.
+[patch.crates-io]
+ratatui-core = { path = "vendor/ratatui-alpha/ratatui-core" }
+ratatui-widgets = { path = "vendor/ratatui-alpha/ratatui-widgets" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "warn"
+
+[lints]
+workspace = true

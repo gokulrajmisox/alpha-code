@@ -1,0 +1,19 @@
+[package]
+name = "alpha-provider-anthropic"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-schema-dialect = { path = "../alpha-schema-dialect" }
+alpha-logging = { path = "../alpha-logging" }
+alpha-message-types = { path = "../alpha-message-types" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+alpha-alloc-counter = { path = "../alpha-alloc-counter" }
+
+[lints]
+workspace = true

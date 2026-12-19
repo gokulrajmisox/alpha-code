@@ -1,0 +1,14 @@
+[package]
+name = "alpha-provider-metadata"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "alpha_provider_metadata"
+path = "src/lib.rs"
+
+[dependencies]
+url = "2"
+
+[lints]
+workspace = true

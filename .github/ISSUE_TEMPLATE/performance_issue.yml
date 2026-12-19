@@ -1,0 +1,44 @@
+name: Performance issue
+description: Report slow startup, high memory usage, laggy TUI rendering, or latency regressions.
+title: "[perf]: "
+labels: ["type: enhancement", "area: performance", "status: needs-triage"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Alpha Code version & build profile
+      placeholder: "alpha 1.10.0 (release / selfdev / dev)"
+    validations:
+      required: true
+
+  - type: input
+    id: platform
+    attributes:
+      label: OS, CPU, RAM, and allocator
+      placeholder: "Linux x86_64, 16 GiB RAM, default allocator / jemalloc"
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: Performance symptom
+      description: What is slow or using excessive memory/CPU, and what baseline are you comparing against?
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Reproduction or benchmark command
+      description: Use an isolated `ALPHA_HOME` and `ALPHA_TEST_SESSION=1` when sharing synthetic runs (see `AGENTS.md`).
+      render: shell
+    validations:
+      required: true
+
+  - type: textarea
+    id: measurements
+    attributes:
+      label: Measured numbers / logs
+      description: Timings, RSS/PSS, frame times, `alpha vision bench --json`, or redacted profiling output.
+      render: text

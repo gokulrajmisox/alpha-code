@@ -1,0 +1,40 @@
+name: Documentation
+description: Report inaccurate, outdated, missing, or unclear documentation.
+title: "[docs]: "
+labels: ["type: documentation", "area: documentation", "status: needs-triage"]
+body:
+  - type: input
+    id: location
+    attributes:
+      label: File path or section
+      description: Which doc file or heading is affected?
+      placeholder: "docs/CONFIGURATION.md#environment-variables"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Documentation issue type
+      options:
+        - Outdated or inaccurate against code
+        - Missing documentation
+        - Broken link or diagram
+        - Unclear wording or typo
+        - Licensing or attribution correction
+    validations:
+      required: true
+
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Explain what is wrong or missing and include references to the relevant source file if known.
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggestion
+    attributes:
+      label: Suggested change
+      description: Optional proposed wording or outline.

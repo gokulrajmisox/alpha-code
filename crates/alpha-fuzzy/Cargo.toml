@@ -1,0 +1,12 @@
+[package]
+name = "alpha-fuzzy"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "alpha_fuzzy"
+path = "src/lib.rs"
+
+[lints]
+workspace = true

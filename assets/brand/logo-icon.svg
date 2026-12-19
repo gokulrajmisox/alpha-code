@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title">
+  <title id="title">ALPHA CODE icon</title>
+  <rect x="4" y="4" width="120" height="120" rx="22" fill="#0B0C0E"/>
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="21.25" fill="none" stroke="#2A2E35" stroke-width="1.5"/>
+  <g transform="translate(15.36,15.36) scale(0.76)">
+    <path d="M55 24H60V50L32 106H14Z" fill="#F5F2EB"/>
+    <path d="M68 24H73L114 106H96L68 50Z" fill="#F5F2EB"/>
+    <path d="M51 80H77L84 94H44Z" fill="#C2A878"/>
+  </g>
+</svg>

@@ -1,0 +1,12 @@
+[package]
+name = "alpha-compaction-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alpha-message-types = { path = "../alpha-message-types" }
+serde_json = "1"
+
+[lints]
+workspace = true

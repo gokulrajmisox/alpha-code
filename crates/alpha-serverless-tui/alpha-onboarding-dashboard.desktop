@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ALPHA CODE Onboarding Dashboard
+GenericName=ALPHA CODE onboarding monitor
+Comment=Terminal dashboard for ALPHA CODE onboarding: who is stuck, who never prompted, per-person timelines
+Exec=/usr/bin/kitty --class alpha-onboarding-tui --title "ALPHA CODE Onboarding Dashboard" /home/jeremy/.local/bin/alpha-onboarding-tui --gateway https://runtime.alpha.sh
+TryExec=/home/jeremy/.local/bin/alpha-onboarding-tui
+Icon=alpha
+Terminal=false
+StartupWMClass=alpha-onboarding-tui
+Categories=Development;Monitor;
+Keywords=alpha;onboarding;serverless;dashboard;terminal;tui;
+StartupNotify=false

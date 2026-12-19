@@ -1,0 +1,69 @@
+ALPHA CODE
+Copyright 2026 ALPHA CODE Contributors
+
+================================================================================
+Licensing Scope Notice
+================================================================================
+
+Eligible first-party code authored for ALPHA CODE (where all relevant copyright
+holders have approved dual licensing) is offered under the dual license:
+
+    MIT License (LICENSE-MIT) OR Apache License, Version 2.0 (LICENSE-APACHE)
+
+at your option.
+
+Components that carry an explicit pre-existing license declaration (including
+MIT-only workspace crates, SDK packages, packaging manifests, and vendored
+third-party crates) remain governed by their own declared license terms. See
+THIRD_PARTY_LICENSES.md and docs/LICENSE_COMPATIBILITY.md for the full audit,
+scope boundaries, and pending provenance items.
+
+================================================================================
+Preserved Upstream & Third-Party Attributions
+================================================================================
+
+This notice preserves attributions identified during the repository audit and
+does not modify any third-party license terms.
+
+1. TypeScript SDK (`sdk/typescript/`)
+   - Declared license: MIT (`sdk/typescript/package.json`)
+   - Declared author in package manifest: Jeremy Huang
+   - Repository metadata in manifest: `https://github.com/alpha-code/alpha-code`
+
+2. `vendor/mermaid-rs-renderer/` (v0.3.1)
+   - Declared license: MIT (`vendor/mermaid-rs-renderer/LICENSE`)
+   - Copyright (c) 2026 mermaid-rs-renderer contributors
+   - Upstream repository: https://github.com/1jehuang/mermaid-rs-renderer
+
+3. `vendor/ratatui-alpha/` (fork of `ratatui-core` 0.1.0 and `ratatui-widgets` 0.3.0)
+   - Declared license: MIT (`Cargo.toml` manifests in both crates)
+   - Upstream authors: Florian Dehau <work@fdehau.com>, The Ratatui Developers
+   - Upstream repository: https://github.com/ratatui/ratatui
+   - Audit note: The vendored directory's README references a `LICENSE` file
+     that is currently absent in this snapshot and should be restored verbatim
+     from the upstream Ratatui release prior to redistribution.
+
+4. `vendor/agentgrep/` (v0.2.0)
+   - Declared license: MIT (`vendor/agentgrep/Cargo.toml`)
+   - Audit note: No standalone `LICENSE` file is present in `vendor/agentgrep/`.
+     The upstream copyright notice and full MIT license text should be verified
+     and restored prior to redistribution.
+
+5. `crates/alpha-vision/` Architectural Reference
+   - Declared crate license: MIT (`crates/alpha-vision/Cargo.toml`)
+   - As documented in `docs/ALPHA_VISION_ARCHITECTURE_AND_LICENSING.md`, the
+     split-control architecture drew design reference from `lymvista/DeskDive`
+     v0.3.0 (dual-licensed MIT OR Apache-2.0) via a clean-room native Rust
+     implementation in `crates/alpha-vision` backed by `crates/alpha-sys`.
+
+6. Additional Existing MIT-Declared Workspace / Packaging Components
+   - `crates/alpha-gpui-components/` (`license = "MIT"`, excluded from root workspace)
+   - `sdk/npm/*` (`@alpha-code/alpha-code-*` platform packages, `"license": "MIT"`)
+   - `packaging/crates-io-placeholder/` (`license = "MIT"`)
+
+7. External Registry Dependencies
+   - Rust crates resolved in `Cargo.lock` (946 external packages; see
+     `THIRD_PARTY_LICENSES.md` for inspected license expressions and the 297
+     packages that were not present in the local offline Cargo cache).
+   - TypeScript SDK npm dependencies (`sdk/typescript/package-lock.json`) and
+     `telemetry-worker/package.json` dev dependencies.

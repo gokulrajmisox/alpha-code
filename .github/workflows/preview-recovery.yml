@@ -1,0 +1,33 @@
+name: Preview Recovery
+
+on:
+  # v1.0.0 closed this preview channel. No periodic or CI-completion polling.
+  workflow_dispatch:
+
+concurrency:
+  group: preview-recovery-master
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  reconcile:
+    if: >-
+      github.repository == 'alpha-code/alpha-code' &&
+      vars.ALPHA_V1_PREVIEW_ENABLED != 'false' &&
+      github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Never execute a PR head, workflow_run artifact, or caller-controlled ref
+      # with this token. Recovery only reads trusted default-branch source.
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          persist-credentials: false
+      - name: Reconcile unpublished master preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/reconcile_preview_release.py

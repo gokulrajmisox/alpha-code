@@ -1,0 +1,26 @@
+[package]
+name = "alpha-provider-grok-build-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Grok Build subscription runtime for ALPHA CODE over the Grok CLI chat proxy (direct HTTPS)"
+
+[lib]
+name = "alpha_provider_grok_build_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+# default-features = false: see alpha-provider-openrouter-runtime/Cargo.toml.
+alpha-base = { path = "../alpha-base", default-features = false }
+alpha-message-types = { path = "../alpha-message-types" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+alpha-provider-openrouter-runtime = { path = "../alpha-provider-openrouter-runtime" }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt"] }
+
+[lints]
+workspace = true

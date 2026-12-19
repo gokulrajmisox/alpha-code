@@ -1,0 +1,23 @@
+[package]
+name = "alpha-build-meta"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Single source of truth for compile-time build/version metadata.
+#
+# The build script computes the same ALPHA_* values that historically lived in
+# the root crate's build.rs and emits them via `cargo:rustc-env`. Downstream
+# code reads them through the `pub const` accessors below (e.g.
+# `alpha_build_meta::VERSION`) instead of `env!("ALPHA_VERSION")`, so any crate
+# in the workspace can depend on this leaf crate and obtain identical values
+# without duplicating the build script (which would double-increment the dev
+# patch counter).
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+
+[build-dependencies]
+
+[lints]
+workspace = true

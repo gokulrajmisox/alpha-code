@@ -1,0 +1,22 @@
+[package]
+name = "alpha-harness-api"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Stable, versioned client API for the ALPHA CODE harness (agent runtime)"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-session-types = { path = "../alpha-session-types" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+alpha-usage-types = { path = "../alpha-usage-types" }
+
+alpha-side-panel-types = { path = "../alpha-side-panel-types" }
+alpha-applet-types = { path = "../alpha-applet-types" }
+alpha-todo-policy = { path = "../alpha-todo-policy" }
+
+[dev-dependencies]
+
+[lints]
+workspace = true

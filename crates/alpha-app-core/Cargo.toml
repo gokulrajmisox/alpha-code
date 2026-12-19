@@ -1,0 +1,160 @@
+[package]
+name = "alpha-app-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Application core for alpha: all non-presentation modules (server, agent,
+# provider, auth, session, tool, config, etc.) extracted out of the monolithic
+# root `alpha` crate so they compile as a separate rustc unit. The root `alpha`
+# crate (cli + tui + bin) re-exports this crate's modules via `pub use
+# alpha_app_core::*`, preserving every existing `crate::<module>` path.
+
+[lib]
+name = "alpha_app_core"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-sys = { path = "../alpha-sys" }
+# NOTE: the jemalloc allocator stats live in `alpha-base` (process_memory) and
+# local embeddings live in `alpha-base` (embedding); this crate forwards those
+# features to alpha-base rather than depending on the backing crates directly.
+
+# Async runtime
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
+socket2 = "0.6"
+futures = "0.3"
+async-stream = "0.3"
+async-trait = "0.1"
+
+# HTTP client
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "blocking", "charset", "http2", "system-proxy", "rustls-tls", "rustls-tls-native-roots"] }
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+toml = "0.8"
+
+# CLI
+
+# File operations
+similar = "2"            # diffing for edits
+
+# Utilities
+anyhow = "1"
+libc = "0.2"             # Unix system calls (flock)
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+urlencoding = "2"        # URL encoding for web search
+uuid = { version = "1", features = ["v4", "v5"] }
+alpha-applet-types = { path = "../alpha-applet-types" }
+
+# Embeddings (local inference) live in alpha-base; this crate forwards the
+# `embeddings` feature to alpha-base rather than depending on alpha-embedding.
+alpha-harness-api = { path = "../alpha-harness-api" }
+alpha-productivity-core = { path = "../alpha-productivity-core" }
+alpha-import-core = { path = "../alpha-import-core" }
+
+# OAuth
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9.3"
+url = "2"
+alpha-agent-runtime = { path = "../alpha-agent-runtime" }
+alpha-ambient-types = { path = "../alpha-ambient-types" }
+alpha-notify-email = { path = "../alpha-notify-email" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+alpha-schema-dialect = { path = "../alpha-schema-dialect" }
+# NOTE: alpha-app-core does NOT depend on any alpha-tui-* crate. They were
+# unused dead dependency edges here (the TUI declares them itself). Removing
+# them stops a alpha-tui-* edit from cascading a recompile through app-core.
+alpha-update-core = { path = "../alpha-update-core" }
+
+# Streaming
+tokio-stream = "0.1"
+
+# NOTE: no ratatui/crossterm here. Terminal rendering and prompts belong to the
+# CLI and alpha-tui, so the shared runtime never touches a terminal.
+
+# PDF parsing (behind feature flag)
+alpha-pdf = { path = "../alpha-pdf", optional = true }
+alpha-build-support = { path = "../alpha-build-support" }
+alpha-build-meta = { path = "../alpha-build-meta" }
+
+# Foundational layer (provider, auth, config, session, message, memory, ...).
+# Re-exported via `pub use alpha_base::*` in lib.rs. default-features=false so
+# this crate controls alpha-base's optional features (see [features] below).
+alpha-base = { path = "../alpha-base", default-features = false }
+alpha-command-risk = { path = "../alpha-command-risk" }
+alpha-core = { path = "../alpha-core" }
+alpha-message-types = { path = "../alpha-message-types" }
+alpha-overnight-core = { path = "../alpha-overnight-core" }
+alpha-plan = { path = "../alpha-plan" }
+alpha-swarm-core = { path = "../alpha-swarm-core" }
+alpha-vision = { path = "../alpha-vision" }
+alpha-selfdev-types = { path = "../alpha-selfdev-types" }
+alpha-session-types = { path = "../alpha-session-types" }
+alpha-setup-hints = { path = "../alpha-setup-hints" }
+alpha-task-types = { path = "../alpha-task-types" }
+alpha-tool-core = { path = "../alpha-tool-core" }
+alpha-codemode = { path = "../alpha-codemode" }
+alpha-tool-types = { path = "../alpha-tool-types" }
+
+# Archive extraction (for auto-update)
+flate2 = "1"
+tar = "0.4"
+tempfile = "3"
+alpha-serverless = { path = "../alpha-serverless" }
+agentgrep = { path = "../../vendor/agentgrep" }
+
+[features]
+default = ["pdf", "bedrock"]
+# jemalloc allocator stats live in alpha-base (process_memory); forward there.
+jemalloc = ["alpha-base/jemalloc"]
+jemalloc-prof = ["alpha-base/jemalloc-prof"]
+# local embeddings live in alpha-base (embedding); forward there.
+embeddings = ["alpha-base/embeddings"]
+# live AWS Bedrock support lives in alpha-base (provider/bedrock); forward there.
+bedrock = ["alpha-base/bedrock"]
+# Used only by the CentOS 7 portable Linux release build.
+linux-compat-vendored-openssl = ["alpha-notify-email/linux-compat-vendored-openssl"]
+# PDF text extraction lives in this crate (tool/read.rs).
+pdf = ["dep:alpha-pdf"]
+# Compiles this crate's test-only helpers/accessors (e.g. the
+# ExternalAuthReviewCandidate read accessors) as `pub` and forwards
+# alpha-base's `test-support` so downstream crates' test targets can reach the
+# whole stack's helpers. Never enabled in normal (non-test) builds.
+test-support = ["alpha-base/test-support"]
+
+[dev-dependencies]
+alpha-provider-anthropic-runtime = { path = "../alpha-provider-anthropic-runtime" }
+alpha-provider-openai-runtime = { path = "../alpha-provider-openai-runtime" }
+alpha-alloc-counter = { path = "../alpha-alloc-counter" }
+# The application consumes a corpus registered by the executable. Only its
+# own documentation tests need to embed the real corpus directly.
+alpha-docs-data = { path = "../alpha-docs-data" }
+# Paused-time browser tests must compile when this package is tested alone,
+# without inheriting test-util from another workspace package's dev-dependencies.
+tokio = { version = "1", features = ["test-util"] }
+# Enables alpha-base's test-support helpers (storage::lock_test_env,
+# auth::test_sandbox, bus::reset_models_updated_publish_state_for_tests) for
+# *this* crate's own test target. Feature unification applies this only to
+# test/bench/example builds, not to a normal `cargo build`.
+alpha-base = { path = "../alpha-base", default-features = false, features = ["test-support"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.7"
+# Native desktop control for the `macos_computer_use` tool (synthetic mouse/keyboard
+# events, cursor positioning, display bounds). `highsierra` enables the
+# CGEventCreateScrollWheelEvent2 binding used for scroll.
+core-graphics = { version = "0.23", features = ["highsierra"] }
+
+[lints]
+workspace = true

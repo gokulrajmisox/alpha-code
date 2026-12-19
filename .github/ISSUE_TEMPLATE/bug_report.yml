@@ -1,0 +1,103 @@
+name: Bug report
+description: Report a reproducible bug or unexpected behavior in ALPHA CODE.
+title: "[bug]: "
+labels: ["type: bug", "status: needs-triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! **Never paste API keys, OAuth tokens, or private transcripts.**
+        For security vulnerabilities, stop here and follow `SECURITY.md` privately.
+
+  - type: input
+    id: version
+    attributes:
+      label: Alpha Code version
+      description: Output of `alpha --version` (or commit SHA if built from source).
+      placeholder: "alpha 1.10.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Linux (x86_64)
+        - Linux (aarch64)
+        - macOS (Apple Silicon / aarch64)
+        - macOS (Intel / x86_64)
+        - Windows (x86_64)
+        - Windows (aarch64)
+        - FreeBSD
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: Shell, terminal emulator, display server (X11/Wayland), provider, or build profile (release/selfdev/dev).
+      placeholder: "PowerShell 5.1 / Windows Terminal / win32-gdi-dwm / release"
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal numbered steps that trigger the issue.
+      placeholder: |
+        1. Run `...`
+        2. Press / configure `...`
+        3. Observe `...`
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What should have happened?
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What happened instead?
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error logs
+      description: Paste relevant **redacted** logs or stack traces (no secrets or tokens).
+      render: text
+
+  - type: textarea
+    id: screenshots
+    attributes:
+      label: Screenshots or recordings
+      description: Optional drag-and-drop screenshots or short recordings.
+
+  - type: dropdown
+    id: reproducibility
+    attributes:
+      label: Reproducibility
+      options:
+        - Always (100%)
+        - Often (more than half the time)
+        - Sometimes (intermittent)
+        - Once (not yet reproduced)
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Additional context
+      description: Any relevant config excerpts (redacted), MCP servers, workarounds, or related issues.

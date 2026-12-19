@@ -1,0 +1,57 @@
+name: Integration request
+description: Request support for a new model provider, MCP server pattern, OS backend, or external tool.
+title: "[integration]: "
+labels: ["type: enhancement", "status: needs-triage"]
+body:
+  - type: input
+    id: name
+    attributes:
+      label: Integration name
+      placeholder: "Example Provider / Backend / Protocol"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: category
+    attributes:
+      label: Integration category
+      options:
+        - Model / LLM provider
+        - Vision / computer-use backend
+        - MCP transport or server integration
+        - OS / desktop / terminal integration
+        - Auth / credential backend
+        - SDK / language binding
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: docs_url
+    attributes:
+      label: Documentation link
+      placeholder: "https://..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: auth
+    attributes:
+      label: Authentication requirements
+      description: API key, OAuth/PKCE, local loopback (no auth), IAM/cloud credentials, etc. **Never paste real credentials.**
+    validations:
+      required: true
+
+  - type: textarea
+    id: functionality
+    attributes:
+      label: Expected functionality
+      description: Required endpoints/tools, streaming support, model catalog discovery, tool calling, multimodal support, or platform capabilities.
+    validations:
+      required: true
+
+  - type: textarea
+    id: security
+    attributes:
+      label: Security considerations
+      description: Data egress, secret storage/ACLs, loopback restrictions, sandbox boundaries, or permission scopes.

@@ -1,0 +1,33 @@
+[package]
+name = "alpha-setup-hints"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "alpha_setup_hints"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+anyhow = "1"
+alpha-build-meta = { path = "../alpha-build-meta" }
+alpha-config-types = { path = "../alpha-config-types" }
+alpha-core = { path = "../alpha-core" }
+alpha-logging = { path = "../alpha-logging" }
+alpha-storage = { path = "../alpha-storage" }
+alpha-terminal-launch = { path = "../alpha-terminal-launch" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+alpha-sys = { path = "../alpha-sys" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.7"
+
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

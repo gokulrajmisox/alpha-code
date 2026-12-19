@@ -1,0 +1,34 @@
+# ALPHA CODE CODEOWNERS
+#
+# Replace @<MAINTAINER-HANDLE> with real GitHub username(s) or team slug(s)
+# (e.g. @org/maintainers) once the canonical GitHub repository is created.
+# GitHub ignores CODEOWNERS lines whose handles do not exist in the repository.
+
+# Default fallback
+# *                                     @<MAINTAINER-HANDLE>
+
+# Security-critical OS FFI & safety boundaries
+# /crates/alpha-sys/                    @<MAINTAINER-HANDLE>
+# /crates/alpha-vision/                 @<MAINTAINER-HANDLE>
+# /crates/alpha-codemode/               @<MAINTAINER-HANDLE>
+# /verification/                        @<MAINTAINER-HANDLE>
+# /SECURITY.md                          @<MAINTAINER-HANDLE>
+
+# Core runtime, orchestration & storage
+# /crates/alpha-swarm-core/             @<MAINTAINER-HANDLE>
+# /crates/alpha-plan/                   @<MAINTAINER-HANDLE>
+# /crates/alpha-agent-runtime/          @<MAINTAINER-HANDLE>
+# /crates/alpha-storage/                @<MAINTAINER-HANDLE>
+# /crates/alpha-app-core/src/server/    @<MAINTAINER-HANDLE>
+
+# Providers, MCP & SDK
+# /crates/alpha-provider-*/             @<MAINTAINER-HANDLE>
+# /crates/alpha-base/src/mcp/           @<MAINTAINER-HANDLE>
+# /sdk/                                 @<MAINTAINER-HANDLE>
+
+# Licensing, governance & CI
+# /LICENSE-MIT                          @<MAINTAINER-HANDLE>
+# /LICENSE-APACHE                       @<MAINTAINER-HANDLE>
+# /NOTICE                               @<MAINTAINER-HANDLE>
+# /THIRD_PARTY_LICENSES.md              @<MAINTAINER-HANDLE>
+# /.github/                             @<MAINTAINER-HANDLE>

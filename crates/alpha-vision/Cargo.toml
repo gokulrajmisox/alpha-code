@@ -1,0 +1,30 @@
+[package]
+name = "alpha-vision"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ALPHA VISION: native desktop perception, safety-gated control, MCP server, and multi-agent verification for ALPHA CODE"
+license = "MIT"
+
+[dependencies]
+alpha-sys = { path = "../alpha-sys" }
+alpha-env = { path = "../alpha-env" }
+alpha-config-types = { path = "../alpha-config-types" }
+alpha-swarm-core = { path = "../alpha-swarm-core" }
+alpha-plan = { path = "../alpha-plan" }
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "rustls-tls-native-roots"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["test-util", "macros"] }
+
+[lints]
+workspace = true

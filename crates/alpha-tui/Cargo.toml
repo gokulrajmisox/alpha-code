@@ -1,0 +1,137 @@
+[package]
+name = "alpha-tui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Presentation layer for alpha: the terminal UI (`tui`) and the offline replay
+# `video_export`, extracted out of the monolithic root `alpha` crate so they
+# compile as a separate rustc unit. This crate builds on top of the application
+# core (`alpha-app-core`) and re-exports it via `pub use alpha_app_core::*`, so
+# every existing `crate::<module>` path (e.g. `crate::config`, `crate::server`)
+# keeps resolving unchanged across the tui code that was moved here. The root
+# `alpha` crate (cli + bin) in turn re-exports this crate via
+# `pub use alpha_tui::*`.
+
+[lib]
+name = "alpha_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "replay_frames"
+path = "src/bin/replay_frames.rs"
+required-features = ["dev-bins"]
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-sys = { path = "../alpha-sys" }
+alpha-companion = { path = "../alpha-companion" }
+clap = { version = "4", features = ["derive"], optional = true }
+# Application core (server, agent, provider, auth, session, tool, config, ...).
+# Re-exported via `pub use alpha_app_core::*` in lib.rs. default-features=false
+# so this crate (and ultimately the root crate) controls app-core's features.
+alpha-app-core = { path = "../alpha-app-core", default-features = false }
+
+# Pure math kernels for the idle animations (3D samplers, glyph chooser,
+# HSV->RGB). Pinned to opt-level = 3 in all profiles via workspace Cargo.toml so
+# the hot trig loops stay optimized even in debug/selfdev builds.
+alpha-tui-anim = { path = "../alpha-tui-anim" }
+
+# Async runtime
+tokio = { version = "1", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+futures = "0.3"
+async-trait = "0.1"
+
+# Serialization
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+# Utilities
+anyhow = "1"
+libc = "0.2"
+chrono = { version = "0.4", features = ["serde"] }
+regex = "1"
+similar = "2"
+tempfile = "3"
+open = "5"
+
+# OAuth / hashing helpers used by the login + account UI
+base64 = "0.22"
+sha2 = "0.10"
+rand = "0.9.3"
+hex = "0.4"
+url = "2"
+urlencoding = "2"
+
+# TUI
+ratatui = "0.30"
+crossterm = { version = "0.29", features = ["event-stream"] }
+arboard = "3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+unicode-width = "0.2"
+unicode-segmentation = "1"
+
+# Presentation-layer workspace crates
+alpha-build-meta = { path = "../alpha-build-meta" }
+alpha-logging = { path = "../alpha-logging" }
+alpha-core = { path = "../alpha-core" }
+alpha-fuzzy = { path = "../alpha-fuzzy" }
+alpha-config-types = { path = "../alpha-config-types" }
+alpha-selfdev-types = { path = "../alpha-selfdev-types" }
+alpha-session-types = { path = "../alpha-session-types" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+alpha-tui-markdown = { path = "../alpha-tui-markdown" }
+alpha-tui-messages = { path = "../alpha-tui-messages" }
+alpha-tui-core = { path = "../alpha-tui-core" }
+alpha-tui-mermaid = { path = "../alpha-tui-mermaid" }
+alpha-tui-account-picker = { path = "../alpha-tui-account-picker" }
+alpha-tui-render = { path = "../alpha-tui-render" }
+alpha-tui-visual-debug = { path = "../alpha-tui-visual-debug" }
+alpha-tui-session-picker = { path = "../alpha-tui-session-picker", features = ["serde"] }
+alpha-tui-style = { path = "../alpha-tui-style" }
+terminal-colorsaurus = "1.0"
+alpha-tui-permissions = { path = "../alpha-tui-permissions" }
+alpha-tui-tool-display = { path = "../alpha-tui-tool-display" }
+alpha-tui-usage-overlay = { path = "../alpha-tui-usage-overlay" }
+alpha-terminal-image = { path = "../alpha-terminal-image", features = ["display"] }
+alpha-terminal-prompt = { path = "../alpha-terminal-prompt" }
+alpha-voice = { path = "../alpha-voice" }
+alpha-productivity-core = { path = "../alpha-productivity-core" }
+alpha-tui-workspace = { path = "../alpha-tui-workspace" }
+
+[features]
+default = ["pdf", "bedrock"]
+# Exposes bench-only debug helpers (e.g. debug_copy_selection_text_for_bench)
+# consumed by the dev `tui_bench` binary in the root crate.
+dev-bins = ["dep:clap"]
+# Forwarded to app-core (and onward to alpha-base) so the root crate's feature
+# set fully controls the optional stacks.
+jemalloc = ["alpha-app-core/jemalloc"]
+jemalloc-prof = ["alpha-app-core/jemalloc-prof"]
+embeddings = ["alpha-app-core/embeddings"]
+pdf = ["alpha-app-core/pdf"]
+bedrock = ["alpha-app-core/bedrock"]
+linux-compat-vendored-openssl = ["alpha-app-core/linux-compat-vendored-openssl"]
+mmdr-size-api = ["alpha-tui-mermaid/mmdr-size-api"]
+# Forwards the application core's `test-support` feature (and onward to
+# alpha-base) so downstream crates' test targets can reach the whole stack's
+# test helpers. Never enabled in normal (non-test) builds.
+test-support = ["alpha-app-core/test-support"]
+
+[dev-dependencies]
+# Enables the downstream test-support helpers for *this* crate's own test
+# target. Feature unification applies this only to test/bench/example builds.
+alpha-app-core = { path = "../alpha-app-core", default-features = false, features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey = "0.7"
+
+# Built-in voice input (/voice, Ctrl+Space). macOS and Windows capture natively
+# through CoreAudio / WASAPI (system frameworks, like ALPHA CODE Desktop). Linux uses
+# an external recorder (pw-record, parecord, arecord, ...) so release builds
+# need no ALSA development headers.
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+alpha-voice = { path = "../alpha-voice", features = ["voice-capture"] }
+
+[lints]
+workspace = true

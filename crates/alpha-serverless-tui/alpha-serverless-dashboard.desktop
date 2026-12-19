@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=ALPHA CODE Serverless Dashboard
+GenericName=ALPHA CODE serverless runtime monitor
+Comment=Terminal dashboard for ALPHA CODE Serverless Runtime: reverse exec-workers, live turns, latency, auth proxy
+Exec=/usr/bin/kitty --class alpha-serverless-tui --title "ALPHA CODE Serverless Dashboard" /home/jeremy/.local/bin/alpha-serverless-tui --gateway https://runtime.alpha.sh
+TryExec=/home/jeremy/.local/bin/alpha-serverless-tui
+Icon=alpha
+Terminal=false
+StartupWMClass=alpha-serverless-tui
+Categories=Development;Monitor;
+Keywords=alpha;serverless;runtime;gateway;workers;dashboard;terminal;tui;
+StartupNotify=false

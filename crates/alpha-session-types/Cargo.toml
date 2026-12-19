@@ -1,0 +1,20 @@
+[package]
+name = "alpha-session-types"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+alpha-message-types = { path = "../alpha-message-types" }
+memchr = "2"
+serde = { version = "1", features = ["derive", "rc"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+alpha-sys = { path = "../alpha-sys" }
+
+[dev-dependencies]
+alpha-alloc-counter = { path = "../alpha-alloc-counter" }
+
+[lints]
+workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "alpha-applet-types"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Versioned, validated wire types for ALPHA CODE applets: declarative custom UI hosted by ALPHA CODE Desktop"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true

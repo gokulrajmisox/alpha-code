@@ -1,0 +1,71 @@
+name: Security and Dependency Audit
+
+on:
+  pull_request:
+    branches: [main, master]
+  schedule:
+    # Weekly advisory check (Mondays 06:23 UTC)
+    - cron: "23 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: security-audit-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  secret-scan:
+    name: Secret & Script Preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run repository security preflight
+        run: bash scripts/security_preflight.sh
+
+  rust-advisories:
+    name: Rust Dependency Audit (cargo-audit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: security-audit-rust
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: Ensure Cargo.lock exists
+        run: |
+          if [ ! -f Cargo.lock ]; then
+            cargo generate-lockfile
+          fi
+
+      - name: Audit Cargo.lock against RustSec advisories
+        run: cargo audit
+
+  ts-sdk-audit:
+    name: TypeScript SDK npm Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: sdk/typescript
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: sdk/typescript/package-lock.json
+
+      - name: Verify lockfile & audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high

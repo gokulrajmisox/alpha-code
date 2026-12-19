@@ -1,0 +1,39 @@
+name: Security report (redirect)
+description: Security vulnerabilities must be reported privately — do NOT open a public issue.
+title: "[security]: (do not post details publicly)"
+labels: ["type: security", "area: security"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### Stop — Do Not Disclose Security Vulnerabilities Publicly
+
+        Public GitHub issues are visible to everyone immediately. If you believe
+        you found a security vulnerability in **ALPHA CODE**, please follow
+        `SECURITY.md` to report it **privately**:
+
+        1. Use **GitHub Private Vulnerability Reporting** under the repository's
+           **Security** tab once the public repository is live.
+        2. Or use the monitored security contact email published in `SECURITY.md`.
+
+        **Never post** exploit PoCs, tokens, API keys, private paths, or
+        credential-disclosure details in this form.
+
+        If you only want to discuss general security hardening or non-sensitive
+        documentation improvements, describe the topic briefly below without any
+        sensitive exploit details.
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Public-safety confirmation
+      options:
+        - label: I confirm this report contains NO active vulnerability details, exploits, secrets, or credentials.
+          required: true
+
+  - type: textarea
+    id: topic
+    attributes:
+      label: Non-sensitive hardening topic or question
+      validations:
+        required: true

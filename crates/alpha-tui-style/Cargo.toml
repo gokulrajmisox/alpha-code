@@ -1,0 +1,13 @@
+[package]
+name = "alpha-tui-style"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-logging = { path = "../alpha-logging" }
+ratatui = "0.30"
+
+[lints]
+workspace = true

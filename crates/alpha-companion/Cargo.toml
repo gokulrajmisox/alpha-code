@@ -1,0 +1,37 @@
+[package]
+name = "alpha-companion"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "ALPHA CODE companion: per-login helper for desktop-only effects (open, terminals, lid override, global voice, browser bridge updates)"
+
+# Runs in the user's graphical session. The harness server reaches it only
+# through alpha_base::companion_client and never links this crate.
+[lib]
+name = "alpha_companion"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+alpha-base = { path = "../alpha-base", default-features = false }
+alpha-build-support = { path = "../alpha-build-support" }
+alpha-desktop-open = { path = "../alpha-desktop-open" }
+alpha-transport = { path = "../alpha-transport" }
+alpha-voice = { path = "../alpha-voice" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+async-io = "2.6"
+
+[target.'cfg(windows)'.dependencies]
+alpha-sys = { path = "../alpha-sys" }
+
+[dev-dependencies]
+alpha-base = { path = "../alpha-base", default-features = false, features = ["test-support"] }
+tempfile = "3"
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "alpha-telemetry-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "alpha_telemetry_core"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-env = { path = "../alpha-env" }
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+alpha-build-meta = { path = "../alpha-build-meta" }
+alpha-core = { path = "../alpha-core" }
+alpha-logging = { path = "../alpha-logging" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+alpha-selfdev-types = { path = "../alpha-selfdev-types" }
+alpha-storage = { path = "../alpha-storage" }
+alpha-usage-types = { path = "../alpha-usage-types" }
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "charset", "http2", "system-proxy", "rustls-tls", "rustls-tls-native-roots"] }
+sha2 = "0.10"
+serde_json = "1"
+walkdir = "2"
+tokio = { version = "1", features = ["rt"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

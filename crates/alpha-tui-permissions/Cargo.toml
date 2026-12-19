@@ -1,0 +1,22 @@
+[package]
+name = "alpha-tui-permissions"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+name = "alpha_tui_permissions"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+crossterm = { version = "0.29", features = ["event-stream"] }
+alpha-base = { path = "../alpha-base", default-features = false }
+alpha-core = { path = "../alpha-core" }
+alpha-tui-style = { path = "../alpha-tui-style" }
+ratatui = "0.30"
+serde_json = "1"
+
+[lints]
+workspace = true

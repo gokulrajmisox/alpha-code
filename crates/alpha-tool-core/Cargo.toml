@@ -1,0 +1,20 @@
+[package]
+name = "alpha-tool-core"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "alpha_tool_core"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+alpha-agent-runtime = { path = "../alpha-agent-runtime" }
+alpha-message-types = { path = "../alpha-message-types" }
+alpha-tool-types = { path = "../alpha-tool-types" }
+serde_json = "1"
+tokio = { version = "1", features = ["sync"] }
+
+[lints]
+workspace = true

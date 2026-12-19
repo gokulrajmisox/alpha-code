@@ -1,0 +1,18 @@
+[package]
+name = "alpha-code"
+version = "0.0.1"
+edition = "2021"
+description = "ALPHA CODE autonomous coding agent. This crate reserves the name; build or install from https://github.com/alpha-code/alpha-code"
+license = "MIT"
+repository = "https://github.com/alpha-code/alpha-code"
+homepage = "https://alpha-code.dev"
+readme = "README.md"
+keywords = ["ai", "agent", "coding", "tui", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "alpha"
+path = "src/main.rs"
+
+# Standalone package, not part of the main alpha-code workspace.
+[workspace]
