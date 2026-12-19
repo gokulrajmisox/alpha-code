@@ -24,7 +24,7 @@ once configured for the public repository:
    vulnerability** button under the repository's **Security** tab.
 2. **Maintainer security email**: configure and publish a monitored address
    here before public release. *(Note: existing source code references
-   `support@alpha-code.dev`; verify mailbox ownership before listing it as the
+   `gokulrajmisox@gmail.com`; verify mailbox ownership before listing it as the
    canonical security contact.)*
 
 When submitting a report, please include:
