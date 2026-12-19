@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
 import { AgentGate, LatticeLoader } from "../components/react-bits";
-import { Button, EmptyState, PageHeader, StatusBadge } from "../components/ui";
+import { Button, EmptyState, Input, PageHeader, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
 import { friendlyVisionState } from "../lib/utils";
@@ -19,6 +19,28 @@ import { friendlyVisionState } from "../lib/utils";
 export default function VisionPage() {
   const { vision, refreshVision, pushToast } = useAppStore();
   const [busy, setBusy] = useState(false);
+  const [commandDraft, setCommandDraft] = useState("");
+
+  const handleDelegateCommand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!commandDraft.trim() || !vision?.reachable) return;
+    setBusy(true);
+    try {
+      await alphaIpc.visionDelegateCommand(commandDraft.trim(), false);
+      setCommandDraft("");
+      await refreshVision();
+      pushToast({
+        title: "Command submitted to SafetyController",
+        description: "Review Vision state or approval queue for verification.",
+        tone: "info",
+      });
+    } catch (err) {
+      pushToast({ title: "Vision command rejected", description: String(err), tone: "warning" });
+      await refreshVision();
+    } finally {
+      setBusy(false);
+    }
+  };
 
   useEffect(() => {
     const id = window.setInterval(() => {
@@ -280,6 +302,22 @@ export default function VisionPage() {
                 {vision?.unsupported_reasons.join(" · ")}
               </p>
             )}
+          </div>
+
+          <div className="border-t border-[var(--border-subtle)] pt-5">
+            <h2 className="type-eyebrow mb-2.5">Delegate command</h2>
+            <form onSubmit={handleDelegateCommand} className="space-y-2">
+              <Input
+                value={commandDraft}
+                onChange={(e) => setCommandDraft(e.target.value)}
+                placeholder={vision?.reachable ? "Gated by SafetyController…" : "Start session first…"}
+                disabled={!vision?.reachable || busy}
+                className="text-[12px]"
+              />
+              <Button type="submit" size="sm" variant="secondary" disabled={!vision?.reachable || busy || !commandDraft.trim()}>
+                Submit to Vision
+              </Button>
+            </form>
           </div>
 
           <div className="border-t border-[var(--border-subtle)] pt-5">

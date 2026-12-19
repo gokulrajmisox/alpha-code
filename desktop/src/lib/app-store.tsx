@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { alphaIpc, isTauriRuntime } from "./ipc";
 import { useTheme } from "./theme";
 import type {
@@ -350,6 +351,30 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }, 10_000);
     return () => window.clearInterval(id);
   }, [refreshAgents]);
+
+  // Live event-driven refresh from the Tauri Named Pipe daemon bridge (debounced).
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let timer: number | undefined;
+    let cancelled = false;
+    void listen("alpha://daemon-event", () => {
+      if (timer !== undefined) return;
+      timer = window.setTimeout(() => {
+        timer = undefined;
+        void refreshAgents();
+        void refreshActivity();
+      }, 600);
+    }).then((fn) => {
+      if (cancelled) fn();
+      else unlisten = fn;
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [refreshAgents, refreshActivity]);
 
   const openProject = useCallback(
     (projectId: string) => {

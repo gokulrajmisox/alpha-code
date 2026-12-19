@@ -4,12 +4,16 @@ use std::path::Path;
 
 const KEYRING_SERVICE: &str = "dev.alphacode.desktop";
 
-pub const SUPPORTED_PROVIDER_ENVS: [(&str, &str); 5] = [
+pub const SUPPORTED_PROVIDER_ENVS: [(&str, &str); 9] = [
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("openai", "OPENAI_API_KEY"),
     ("gemini", "GEMINI_API_KEY"),
     ("openrouter", "OPENROUTER_API_KEY"),
     ("deepseek", "DEEPSEEK_API_KEY"),
+    ("mistral", "MISTRAL_API_KEY"),
+    ("groq", "GROQ_API_KEY"),
+    ("together", "TOGETHER_API_KEY"),
+    ("fireworks", "FIREWORKS_API_KEY"),
 ];
 
 pub fn env_var_for_provider(provider_id: &str) -> Result<&'static str, String> {
@@ -18,6 +22,14 @@ pub fn env_var_for_provider(provider_id: &str) -> Result<&'static str, String> {
         .find(|(id, _)| *id == provider_id)
         .map(|(_, env)| *env)
         .ok_or_else(|| format!("Unsupported provider: {provider_id}"))
+}
+
+pub fn is_safe_env_var_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
 }
 
 pub fn validate_api_key(api_key: &str) -> Result<String, String> {

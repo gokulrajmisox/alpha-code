@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Bot,
   Cpu,
@@ -17,9 +17,9 @@ import {
 import { KeyReveal, SwipeRow } from "../components/react-bits";
 import { Button, Input, PageHeader, Select, StatusBadge, ToggleSwitch } from "../components/ui";
 import { useAppStore, type SettingsSection } from "../lib/app-store";
-import { alphaIpc } from "../lib/ipc";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useTheme } from "../lib/theme";
-import type { SaveSettingsInput, ThemeMode } from "../lib/types";
+import type { ProviderRegistryEntry, SaveSettingsInput, ThemeMode } from "../lib/types";
 import { cn } from "../lib/utils";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -51,6 +51,76 @@ export default function SettingsPage() {
   // Write-only API key draft (cleared immediately after save; stored keys are never read back).
   const [keyProvider, setKeyProvider] = useState("openai");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [registry, setRegistry] = useState<ProviderRegistryEntry[]>([]);
+  const [probingId, setProbingId] = useState<string | null>(null);
+  const [customId, setCustomId] = useState("");
+  const [customName, setCustomName] = useState("");
+  const [customUrl, setCustomUrl] = useState("");
+  const [customModel, setCustomModel] = useState("");
+
+  useEffect(() => {
+    if (section !== "providers" || !isTauriRuntime()) return;
+    let cancelled = false;
+    void alphaIpc
+      .listProvidersRegistry()
+      .then((list) => {
+        if (!cancelled) setRegistry(list);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [section, settings?.providers]);
+
+  const handleProbeProvider = async (id: string) => {
+    setProbingId(id);
+    try {
+      const res = await alphaIpc.probeProviderEndpoint(id);
+      pushToast({
+        title: res.reachable ? `Probe: ${id}` : `Unreachable: ${id}`,
+        description: res.message,
+        tone: res.reachable && (res.status_code ?? 500) < 400 ? "success" : "warning",
+      });
+    } catch (e) {
+      pushToast({ title: "Probe failed", description: String(e), tone: "error" });
+    } finally {
+      setProbingId(null);
+    }
+  };
+
+  const handleAddCustomProvider = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!customId.trim() || !customName.trim() || !customUrl.trim()) return;
+    setSaving(true);
+    try {
+      const list = await alphaIpc.saveCustomProvider({
+        id: customId.trim(),
+        name: customName.trim(),
+        base_url: customUrl.trim(),
+        protocol: "openai_compatible",
+        env_var: "",
+        default_model: customModel.trim() || "local-model",
+        streaming: true,
+        tool_calling: false,
+        vision: false,
+        structured_output: false,
+        context_window: 32768,
+        output_limit: 4096,
+        local: customUrl.includes("127.0.0.1") || customUrl.includes("localhost"),
+      });
+      setRegistry(list);
+      setCustomId("");
+      setCustomName("");
+      setCustomUrl("");
+      setCustomModel("");
+      await refreshSettings();
+      pushToast({ title: "Custom provider added", tone: "success" });
+    } catch (err) {
+      pushToast({ title: "Could not add custom provider", description: String(err), tone: "error" });
+    } finally {
+      setSaving(false);
+    }
+  };
 
   // Add MCP server inputs
   const [mcpName, setMcpName] = useState("");
@@ -255,21 +325,39 @@ export default function SettingsPage() {
                 </p>
               </div>
 
-              {(settings?.providers ?? []).length === 0 ? (
+              {registry.length === 0 && (settings?.providers ?? []).length === 0 ? (
                 <p className="border-y border-[var(--border-subtle)] py-4 text-[13px] text-[var(--text-tertiary)]">
                   Connect inside the Tauri desktop shell to detect configured providers.
                 </p>
               ) : (
                 <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
-                  {settings?.providers.map((p) => (
+                  {(registry.length > 0 ? registry : []).map((p) => (
                     <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
                       <div className="min-w-0">
                         <p className="text-[13.5px] font-medium text-[var(--text-primary)]">{p.name}</p>
                         <p className="text-[12px] text-[var(--text-secondary)]">{p.description}</p>
+                        <p className="mt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                          {p.protocol}
+                          {p.capabilities.streaming ? " · stream" : ""}
+                          {p.capabilities.tool_calling ? " · tools" : ""}
+                          {p.capabilities.vision ? " · vision" : ""}
+                          {p.capabilities.structured_output ? " · structured" : ""}
+                          {p.local ? " · local" : ""}
+                        </p>
                       </div>
-                      <StatusBadge tone={p.configured ? "success" : "neutral"}>
-                        {p.configured ? "Configured" : p.local ? "Local" : "Not configured"}
-                      </StatusBadge>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={probingId === p.id}
+                          onClick={() => void handleProbeProvider(p.id)}
+                        >
+                          {probingId === p.id ? "Testing…" : "Test"}
+                        </Button>
+                        <StatusBadge tone={p.configured ? "success" : "neutral"}>
+                          {p.configured ? "Configured" : p.local ? "Local" : "Not configured"}
+                        </StatusBadge>
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -285,8 +373,15 @@ export default function SettingsPage() {
                     <option value="anthropic">Anthropic</option>
                     <option value="openai">OpenAI</option>
                     <option value="gemini">Google Gemini</option>
-                    <option value="openrouter">OpenRouter</option>
                     <option value="deepseek">DeepSeek</option>
+                    <option value="mistral">Mistral AI</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="groq">Groq</option>
+                    <option value="together">Together AI</option>
+                    <option value="fireworks">Fireworks AI</option>
+                    {registry.filter((r) => r.custom).map((r) => (
+                      <option key={r.id} value={r.id}>{r.name}</option>
+                    ))}
                   </Select>
                   <Input
                     type="password"
@@ -316,6 +411,20 @@ export default function SettingsPage() {
                     </p>
                   </div>
                 )}
+              </form>
+
+              <form onSubmit={handleAddCustomProvider} className="space-y-2.5 border-t border-[var(--border-subtle)] pt-5">
+                <p className="text-[13px] font-medium text-[var(--text-primary)]">Add custom OpenAI-compatible provider</p>
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <Input value={customId} onChange={(e) => setCustomId(e.target.value)} placeholder="id (e.g. vllm-local)" />
+                  <Input value={customName} onChange={(e) => setCustomName(e.target.value)} placeholder="Display name" />
+                  <Input value={customUrl} onChange={(e) => setCustomUrl(e.target.value)} placeholder="http://127.0.0.1:8000/v1" />
+                  <Input value={customModel} onChange={(e) => setCustomModel(e.target.value)} placeholder="Default model id" />
+                </div>
+                <Button type="submit" size="sm" variant="secondary" disabled={saving || !customId.trim() || !customName.trim() || !customUrl.trim()}>
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Register custom provider
+                </Button>
               </form>
             </>
           )}

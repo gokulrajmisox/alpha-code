@@ -160,12 +160,66 @@ pub struct PlanTaskNode {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct SharedContextEntry {
+    pub key: String,
+    pub value: String,
+    pub from_session: String,
+    pub from_name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct DaemonPlanStatus {
+    pub swarm_id: Option<String>,
+    pub version: u64,
+    pub item_count: usize,
+    pub ready_ids: Vec<String>,
+    pub blocked_ids: Vec<String>,
+    pub active_ids: Vec<String>,
+    pub completed_ids: Vec<String>,
+    pub failed_ids: Vec<String>,
+    pub failed_reasons: std::collections::BTreeMap<String, String>,
+    pub cycle_ids: Vec<String>,
+    pub unresolved_dependency_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentToolCallSummary {
+    pub name: String,
+    pub summary: String,
+    pub status: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentDetailSnapshot {
+    pub session_id: String,
+    pub live: bool,
+    pub status: Option<String>,
+    pub detail: Option<String>,
+    pub role: Option<String>,
+    pub swarm_id: Option<String>,
+    pub provider_name: Option<String>,
+    pub provider_model: Option<String>,
+    pub status_age_secs: Option<u64>,
+    pub last_activity_age_secs: Option<u64>,
+    pub stalled_secs: Option<u64>,
+    pub files_touched: Vec<String>,
+    pub recent_tool_calls: Vec<AgentToolCallSummary>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct AgentsSnapshot {
     pub connection: String,
+    pub live_daemon: bool,
+    pub coordinator_session_id: Option<String>,
+    pub daemon_error: Option<String>,
     pub agents: Vec<AgentRecord>,
     pub tasks: Vec<PlanTaskNode>,
     pub swarms_loaded: usize,
     pub raw_events_count: usize,
+    pub traffic: Vec<crate::swarm_traffic::SwarmTrafficEntry>,
+    pub shared_context: Vec<SharedContextEntry>,
+    pub plan_status: Option<DaemonPlanStatus>,
 }
 
 #[derive(Clone, Debug, Serialize)]

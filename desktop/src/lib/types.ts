@@ -151,12 +151,123 @@ export interface PlanTaskNode {
   blocked_by: string[];
 }
 
+export type AgentControlAction =
+  | "start"
+  | "wake"
+  | "resume"
+  | "retry"
+  | "reassign"
+  | "replace"
+  | "salvage"
+  | "stop"
+  | "cancel"
+  | "pause";
+
+export interface SwarmTrafficEntry {
+  id: string;
+  timestamp_ms: number;
+  from: string;
+  to: string;
+  report: boolean;
+  estimated_tokens: number | null;
+  source: string;
+  status: string;
+  task_id: string | null;
+  summary: string | null;
+}
+
+export interface DesktopCommLogRecord {
+  id: string;
+  timestamp_ms: number;
+  from: string;
+  to: string;
+  kind: string;
+  delivery: string | null;
+  task_id: string | null;
+  summary: string | null;
+  status: string;
+  error: string | null;
+}
+
+export interface SwarmTrafficFeed {
+  daemon_traffic: SwarmTrafficEntry[];
+  desktop_comm_log: DesktopCommLogRecord[];
+  combined_edges: SwarmTrafficEntry[];
+}
+
+export interface SharedContextEntry {
+  key: string;
+  value: string;
+  from_session: string;
+  from_name: string | null;
+}
+
+export interface DaemonPlanStatus {
+  swarm_id: string | null;
+  version: number;
+  item_count: number;
+  ready_ids: string[];
+  blocked_ids: string[];
+  active_ids: string[];
+  completed_ids: string[];
+  failed_ids: string[];
+  failed_reasons: Record<string, string>;
+  cycle_ids: string[];
+  unresolved_dependency_ids: string[];
+}
+
+export interface AgentToolCallSummary {
+  name: string;
+  summary: string;
+  status: string | null;
+}
+
+export interface AgentDetailSnapshot {
+  session_id: string;
+  live: boolean;
+  status: string | null;
+  detail: string | null;
+  role: string | null;
+  swarm_id: string | null;
+  provider_name: string | null;
+  provider_model: string | null;
+  status_age_secs: number | null;
+  last_activity_age_secs: number | null;
+  stalled_secs: number | null;
+  files_touched: string[];
+  recent_tool_calls: AgentToolCallSummary[];
+  error: string | null;
+}
+
+export interface DaemonConnectionStatus {
+  connected: boolean;
+  daemon_alive: boolean;
+  server_name: string | null;
+  server_id: string | null;
+  server_version: string | null;
+  pid: number | null;
+  endpoint: string | null;
+  socket_path: string | null;
+  swarm_count: number;
+  coordinator_session_id: string | null;
+  supported_task_actions: string[];
+  unsupported_actions: string[];
+  last_error: string | null;
+  reconnect_attempts: number;
+}
+
 export interface AgentsSnapshot {
   connection: ConnectionState;
+  live_daemon: boolean;
+  coordinator_session_id: string | null;
+  daemon_error: string | null;
   agents: AgentRecord[];
   tasks: PlanTaskNode[];
   swarms_loaded: number;
   raw_events_count: number;
+  traffic: SwarmTrafficEntry[];
+  shared_context: SharedContextEntry[];
+  plan_status: DaemonPlanStatus | null;
 }
 
 export interface PromptSubmission {
@@ -253,6 +364,69 @@ export interface AttachmentMetadata {
   path: string;
   name: string;
   size: number;
+}
+
+export interface ProviderCapabilities {
+  streaming: boolean;
+  tool_calling: boolean;
+  vision: boolean;
+  structured_output: boolean;
+  context_window: number;
+  output_limit: number;
+}
+
+export interface ProviderRegistryEntry {
+  id: string;
+  name: string;
+  description: string;
+  protocol: string;
+  base_url: string;
+  env_var: string;
+  configured: boolean;
+  local: boolean;
+  custom: boolean;
+  default_model: string;
+  capabilities: ProviderCapabilities;
+}
+
+export interface CustomProviderConfig {
+  id: string;
+  name: string;
+  base_url: string;
+  protocol: string;
+  env_var: string;
+  default_model: string;
+  streaming: boolean;
+  tool_calling: boolean;
+  vision: boolean;
+  structured_output: boolean;
+  context_window: number;
+  output_limit: number;
+  local: boolean;
+}
+
+export interface ProviderProbeResult {
+  provider_id: string;
+  reachable: boolean;
+  status_code: number | null;
+  discovered_models: string[];
+  message: string;
+}
+
+export interface AgentRoleProfile {
+  id: string;
+  name: string;
+  role: string;
+  provider: string;
+  model: string;
+  api_key_ref: string | null;
+  temperature: number;
+  context_budget: number;
+  output_budget: number;
+  tool_permissions: string[];
+  mcp_permissions: string[];
+  max_retries: number;
+  fallback_models: string[];
 }
 
 export interface ProviderStatus {

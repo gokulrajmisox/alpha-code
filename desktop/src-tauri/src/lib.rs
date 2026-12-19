@@ -1,30 +1,44 @@
 #![forbid(unsafe_code)]
 
+mod agent_profiles;
+mod daemon_client;
 mod logger;
 mod mcp_config;
 mod models;
+mod provider_registry;
 mod secret_store;
+mod swarm_traffic;
 
+use agent_profiles::{
+    load_agent_profiles, remove_agent_profile_from, save_agent_profile_to, AgentRoleProfile,
+};
 use chrono::Utc;
+use daemon_client::{DaemonClientManager, DaemonConnectionStatus, DaemonError};
 use logger::{log_event, redact_secrets};
 use mcp_config::{
     add_mcp_server_to, read_mcp_summaries_from, remove_mcp_server_from, strip_utf8_bom,
     write_json_atomic,
 };
 use models::*;
+use provider_registry::{
+    build_provider_registry, probe_provider_endpoint as probe_provider_http,
+    remove_custom_provider_from, save_custom_provider_to, CustomProviderConfig,
+    ProviderProbeResult, ProviderRegistryEntry,
+};
 use secret_store::{
-    env_var_for_provider, keyring_has_secret, legacy_secret_keys, resolve_provider_env_for_spawn,
+    env_var_for_provider, is_safe_env_var_name, resolve_provider_env_for_spawn,
     save_secret_to_keyring, validate_api_key,
 };
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use swarm_traffic::{append_desktop_comm_log, load_traffic_feed, SwarmTrafficFeed};
 use sysinfo::{Pid, System};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use uuid::Uuid;
 
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
@@ -34,6 +48,7 @@ const BLOCKED_ATTACHMENT_EXTS: [&str; 7] = ["exe", "dll", "so", "dylib", "msi", 
 struct AppState {
     vision_sidecar: Mutex<Option<Child>>,
     running_tasks: Arc<Mutex<HashMap<String, Child>>>,
+    daemon: Arc<DaemonClientManager>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -66,6 +81,18 @@ fn legacy_secrets_path() -> PathBuf {
 
 fn mcp_config_path() -> PathBuf {
     alpha_home().join("mcp.json")
+}
+
+fn comm_log_path() -> PathBuf {
+    alpha_home().join("desktop-comm-log.json")
+}
+
+fn custom_providers_path() -> PathBuf {
+    alpha_home().join("desktop-providers.json")
+}
+
+fn agent_profiles_path() -> PathBuf {
+    alpha_home().join("desktop-agent-profiles.json")
 }
 
 fn task_logs_dir() -> PathBuf {
@@ -134,39 +161,16 @@ fn load_stored_settings() -> StoredDesktopSettings {
 }
 
 fn provider_statuses() -> Vec<ProviderStatus> {
-    let legacy_keys = legacy_secret_keys(&legacy_secrets_path());
-    let specs: [(&str, &str, &str, &str, bool, &str); 6] = [
-        ("anthropic", "Anthropic Claude", "Claude models via API key or CLI login", "ANTHROPIC_API_KEY", false, "claude-sonnet-4-5"),
-        ("openai", "OpenAI / Codex", "GPT & Codex models via API key or OAuth", "OPENAI_API_KEY", false, "gpt-5"),
-        ("gemini", "Google Gemini", "Gemini multimodal & coding models", "GEMINI_API_KEY", false, "gemini-2.5-pro"),
-        ("openrouter", "OpenRouter", "Multi-vendor model aggregator", "OPENROUTER_API_KEY", false, "openrouter/auto"),
-        ("deepseek", "DeepSeek", "DeepSeek chat & vision models", "DEEPSEEK_API_KEY", false, "deepseek-chat"),
-        ("ollama", "Ollama (Local)", "Run models locally with zero cloud egress", "OLLAMA_HOST", true, "qwen2.5-coder"),
-    ];
-    let has_auth_file = alpha_home().join("auth.json").is_file()
-        || alpha_home().join(".auth.json").is_file()
-        || alpha_home().join(".openai-auth.json").is_file();
-
-    specs
+    build_provider_registry(&alpha_home(), &legacy_secrets_path())
         .into_iter()
-        .map(|(id, name, desc, env_var, local, default_model)| {
-            let env_present = std::env::var(env_var)
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
-            let in_keyring = !local && keyring_has_secret(env_var);
-            let in_legacy = legacy_keys.contains(env_var);
-            ProviderStatus {
-                id: id.to_string(),
-                name: name.to_string(),
-                description: desc.to_string(),
-                env_var: env_var.to_string(),
-                configured: env_present
-                    || in_keyring
-                    || in_legacy
-                    || (has_auth_file && (id == "anthropic" || id == "openai")),
-                local,
-                default_model: default_model.to_string(),
-            }
+        .map(|entry| ProviderStatus {
+            id: entry.id,
+            name: entry.name,
+            description: entry.description,
+            env_var: entry.env_var,
+            configured: entry.configured,
+            local: entry.local,
+            default_model: entry.default_model,
         })
         .collect()
 }
@@ -1709,42 +1713,697 @@ fn parse_agents_snapshot_dir(swarm_dir: &Path, raw_events_count: usize) -> Agent
         "offline"
     };
 
+    let traffic = load_traffic_feed(&alpha_home()).combined_edges;
     AgentsSnapshot {
         connection: connection.to_string(),
+        live_daemon: false,
+        coordinator_session_id: None,
+        daemon_error: None,
         agents,
         tasks,
         swarms_loaded,
         raw_events_count,
+        traffic,
+        shared_context: Vec::new(),
+        plan_status: None,
     }
 }
 
-#[tauri::command]
-fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
-    let raw_events_count = read_json_vec::<ActivityEvent>(&activity_path()).len();
-    Ok(parse_agents_snapshot_dir(
-        &alpha_home().join("state/swarm"),
-        raw_events_count,
+fn parse_live_agent_info(swarm_id: &str, m: &Value) -> AgentRecord {
+    let id = m
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let label = m
+        .get("friendly_name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let role = m
+        .get("role")
+        .and_then(Value::as_str)
+        .unwrap_or("agent")
+        .to_string();
+    let raw_status = m.get("status").and_then(Value::as_str).unwrap_or("idle");
+    let provider = match (
+        m.get("provider_name").and_then(Value::as_str),
+        m.get("provider_model").and_then(Value::as_str),
+    ) {
+        (Some(p), Some(model)) => Some(format!("{p}:{model}")),
+        (Some(p), None) => Some(p.to_string()),
+        (None, Some(model)) => Some(model.to_string()),
+        (None, None) => None,
+    };
+    let output_tail = m
+        .get("latest_completion_report")
+        .or_else(|| m.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    AgentRecord {
+        id,
+        swarm_id: swarm_id.to_string(),
+        label,
+        role,
+        assigned_task: m.get("task_label").and_then(Value::as_str).map(str::to_string),
+        status: normalize_agent_status(raw_status).to_string(),
+        progress_pct: None,
+        provider,
+        context_tokens: m
+            .get("cumulative_total_tokens")
+            .or_else(|| m.get("recent_total_tokens"))
+            .and_then(Value::as_u64),
+        output_tokens: m.get("recent_output_tokens").and_then(Value::as_u64),
+        heartbeat_age_secs: m
+            .get("last_activity_age_secs")
+            .or_else(|| m.get("status_age_secs"))
+            .and_then(Value::as_u64),
+        blocked_by: Vec::new(),
+        output_tail,
+    }
+}
+
+fn str_vec(v: &Value, key: &str) -> Vec<String> {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_plan_status(v: &Value) -> DaemonPlanStatus {
+    let mut failed_reasons = BTreeMap::new();
+    if let Some(obj) = v.get("failed_reasons").and_then(Value::as_object) {
+        for (k, val) in obj {
+            if let Some(s) = val.as_str() {
+                failed_reasons.insert(k.clone(), s.to_string());
+            }
+        }
+    }
+    DaemonPlanStatus {
+        swarm_id: v.get("swarm_id").and_then(Value::as_str).map(str::to_string),
+        version: v.get("version").and_then(Value::as_u64).unwrap_or(0),
+        item_count: v.get("item_count").and_then(Value::as_u64).unwrap_or(0) as usize,
+        ready_ids: str_vec(v, "ready_ids"),
+        blocked_ids: str_vec(v, "blocked_ids"),
+        active_ids: str_vec(v, "active_ids"),
+        completed_ids: str_vec(v, "completed_ids"),
+        failed_ids: str_vec(v, "failed_ids"),
+        failed_reasons,
+        cycle_ids: str_vec(v, "cycle_ids"),
+        unresolved_dependency_ids: str_vec(v, "unresolved_dependency_ids"),
+    }
+}
+
+fn parse_shared_context(entries: &[Value]) -> Vec<SharedContextEntry> {
+    entries
+        .iter()
+        .filter_map(|e| {
+            let key = e.get("key").and_then(Value::as_str)?.to_string();
+            let value = e
+                .get("value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from_session = e
+                .get("from_session")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let from_name = e
+                .get("from_name")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some(SharedContextEntry {
+                key,
+                value,
+                from_session,
+                from_name,
+            })
+        })
+        .collect()
+}
+
+fn fallback_persisted_coordinator(home: &Path) -> Option<String> {
+    let rd = fs::read_dir(home.join("state/swarm")).ok()?;
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(val) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
+            continue;
+        };
+        if let Some(cid) = val
+            .get("coordinator_session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(cid.to_string());
+        }
+    }
+    None
+}
+
+async fn resolve_live_coordinator(
+    home: &Path,
+    daemon: &DaemonClientManager,
+) -> Result<(String, Option<String>), DaemonError> {
+    let swarms = daemon.comm_list_swarms(home, "").await?;
+    for sw in &swarms {
+        let swarm_id = sw
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(cid) = sw
+            .get("coordinator_session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok((cid.to_string(), swarm_id));
+        }
+    }
+    if let Some(cid) = fallback_persisted_coordinator(home) {
+        return Ok((cid, None));
+    }
+    Err(DaemonError::new(
+        "no_swarm",
+        "Connected to daemon, but no active swarm coordinator session was found.",
     ))
 }
 
 #[tauri::command]
-fn control_agent(
+async fn get_agents_snapshot(
+    state: tauri::State<'_, AppState>,
+) -> Result<AgentsSnapshot, String> {
+    let home = alpha_home();
+    let raw_events_count = read_json_vec::<ActivityEvent>(&activity_path()).len();
+    let mut persisted = parse_agents_snapshot_dir(&home.join("state/swarm"), raw_events_count);
+
+    match state.daemon.comm_list_swarms(&home, "").await {
+        Ok(swarms) => {
+            persisted.live_daemon = true;
+            persisted.connection = "connected".to_string();
+            let mut live_agents = Vec::new();
+            let mut seen_ids = std::collections::HashSet::new();
+            let mut first_coord: Option<String> = None;
+            let mut first_plan: Option<DaemonPlanStatus> = None;
+            let mut shared_context = Vec::new();
+
+            for sw in &swarms {
+                let swarm_id = sw
+                    .get("swarm_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default")
+                    .to_string();
+                let Some(coord) = sw
+                    .get("coordinator_session_id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if first_coord.is_none() {
+                    first_coord = Some(coord.clone());
+                }
+                if let Ok(members) = state.daemon.comm_list(&home, &coord).await {
+                    for m in &members {
+                        let rec = parse_live_agent_info(&swarm_id, m);
+                        seen_ids.insert(rec.id.clone());
+                        live_agents.push(rec);
+                    }
+                }
+                if first_plan.is_none() {
+                    if let Ok(plan) = state.daemon.comm_plan_status(&home, &coord).await {
+                        first_plan = Some(parse_plan_status(&plan));
+                    }
+                }
+                if shared_context.is_empty() {
+                    if let Ok(entries) = state.daemon.comm_read(&home, &coord, None).await {
+                        shared_context = parse_shared_context(&entries);
+                    }
+                }
+            }
+
+            // Preserve terminal/historical persisted records not present in the live list.
+            for p in persisted.agents.drain(..) {
+                if !seen_ids.contains(&p.id) {
+                    live_agents.push(p);
+                }
+            }
+            persisted.agents = live_agents;
+            persisted.swarms_loaded = persisted.swarms_loaded.max(swarms.len());
+            persisted.coordinator_session_id =
+                first_coord.or_else(|| fallback_persisted_coordinator(&home));
+            persisted.plan_status = first_plan;
+            persisted.shared_context = shared_context;
+            persisted.daemon_error = None;
+        }
+        Err(err) => {
+            persisted.live_daemon = false;
+            persisted.daemon_error = Some(err.message);
+            persisted.coordinator_session_id = fallback_persisted_coordinator(&home);
+        }
+    }
+
+    persisted.traffic = load_traffic_feed(&home).combined_edges;
+    Ok(persisted)
+}
+
+#[tauri::command]
+async fn daemon_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<DaemonConnectionStatus, String> {
+    Ok(state.daemon.inspect_status(&alpha_home(), false).await)
+}
+
+#[tauri::command]
+async fn daemon_reconnect(
+    state: tauri::State<'_, AppState>,
+) -> Result<DaemonConnectionStatus, String> {
+    Ok(state.daemon.inspect_status(&alpha_home(), true).await)
+}
+
+#[tauri::command]
+async fn get_agent_detail(
+    state: tauri::State<'_, AppState>,
+    agent_id: String,
+) -> Result<AgentDetailSnapshot, String> {
+    let home = alpha_home();
+    let (coord, _) = match resolve_live_coordinator(&home, &state.daemon).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            return Ok(AgentDetailSnapshot {
+                session_id: agent_id,
+                live: false,
+                status: None,
+                detail: None,
+                role: None,
+                swarm_id: None,
+                provider_name: None,
+                provider_model: None,
+                status_age_secs: None,
+                last_activity_age_secs: None,
+                stalled_secs: None,
+                files_touched: Vec::new(),
+                recent_tool_calls: Vec::new(),
+                error: Some(e.message),
+            });
+        }
+    };
+
+    let status_val = state
+        .daemon
+        .comm_status(&home, &coord, &agent_id)
+        .await
+        .map_err(|e| e.message)?;
+    let tool_calls = state
+        .daemon
+        .comm_summary(&home, &coord, &agent_id, 12)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|tc| AgentToolCallSummary {
+            name: tc
+                .get("tool_name")
+                .or_else(|| tc.get("name"))
+                .and_then(Value::as_str)
+                .unwrap_or("tool")
+                .to_string(),
+            summary: tc
+                .get("summary")
+                .or_else(|| tc.get("args_preview"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            status: tc.get("status").and_then(Value::as_str).map(str::to_string),
+        })
+        .collect();
+
+    Ok(AgentDetailSnapshot {
+        session_id: status_val
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or(&agent_id)
+            .to_string(),
+        live: true,
+        status: status_val
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        detail: status_val
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        role: status_val
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        swarm_id: status_val
+            .get("swarm_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        provider_name: status_val
+            .get("provider_name")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        provider_model: status_val
+            .get("provider_model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        status_age_secs: status_val.get("status_age_secs").and_then(Value::as_u64),
+        last_activity_age_secs: status_val
+            .get("last_activity_age_secs")
+            .and_then(Value::as_u64),
+        stalled_secs: status_val.get("stalled_secs").and_then(Value::as_u64),
+        files_touched: str_vec(&status_val, "files_touched"),
+        recent_tool_calls: tool_calls,
+        error: None,
+    })
+}
+
+#[tauri::command]
+async fn control_agent(
+    state: tauri::State<'_, AppState>,
     agent_id: String,
     action: String,
     note: Option<String>,
+    task_id: Option<String>,
+    force: Option<bool>,
 ) -> Result<ActionReply, String> {
+    let home = alpha_home();
+    let lower = action.trim().to_ascii_lowercase();
+    if lower == "pause" {
+        return Ok(ActionReply {
+            ok: false,
+            message: "Unsupported by daemon protocol: TaskControlAction has no 'pause' variant. Supported actions: start, wake, resume, retry, reassign, replace, salvage, and stop/cancel (comm_stop).".to_string(),
+        });
+    }
+
+    let (coord, _) = match resolve_live_coordinator(&home, &state.daemon).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            append_desktop_comm_log(
+                &comm_log_path(),
+                "desktop",
+                &agent_id,
+                &lower,
+                None,
+                task_id.as_deref(),
+                note.as_deref(),
+                "failed",
+                Some(&e.message),
+            );
+            return Ok(ActionReply {
+                ok: false,
+                message: e.message,
+            });
+        }
+    };
+
+    let res = if matches!(lower.as_str(), "stop" | "cancel") {
+        state
+            .daemon
+            .comm_stop(&home, &coord, &agent_id, force.unwrap_or(false))
+            .await
+    } else {
+        state
+            .daemon
+            .comm_task_control(
+                &home,
+                &coord,
+                &lower,
+                task_id.as_deref().unwrap_or(""),
+                Some(&agent_id),
+                note.as_deref(),
+            )
+            .await
+    };
+
+    match res {
+        Ok(resp) => {
+            let status_txt = resp
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("done");
+            let msg = format!("Daemon accepted '{lower}' for {agent_id} ({status_txt}).");
+            append_desktop_comm_log(
+                &comm_log_path(),
+                &coord,
+                &agent_id,
+                &lower,
+                None,
+                task_id.as_deref(),
+                note.as_deref(),
+                "delivered",
+                None,
+            );
+            append_activity(
+                "system",
+                format!("Agent control executed ({lower})"),
+                msg.clone(),
+                None,
+                Some(agent_id),
+                "success",
+            );
+            Ok(ActionReply {
+                ok: true,
+                message: msg,
+            })
+        }
+        Err(err) => {
+            append_desktop_comm_log(
+                &comm_log_path(),
+                &coord,
+                &agent_id,
+                &lower,
+                None,
+                task_id.as_deref(),
+                note.as_deref(),
+                "failed",
+                Some(&err.message),
+            );
+            append_activity(
+                "error",
+                format!("Agent control rejected ({lower})"),
+                err.message.clone(),
+                None,
+                Some(agent_id),
+                "warning",
+            );
+            Ok(ActionReply {
+                ok: false,
+                message: err.message,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+async fn send_agent_message(
+    state: tauri::State<'_, AppState>,
+    to_session: String,
+    message: String,
+    delivery: Option<String>,
+    tldr: Option<String>,
+    to_swarm: Option<String>,
+) -> Result<ActionReply, String> {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return Err("Message cannot be empty.".to_string());
+    }
+    let home = alpha_home();
+    let (coord, _) = match resolve_live_coordinator(&home, &state.daemon).await {
+        Ok(pair) => pair,
+        Err(e) => {
+            append_desktop_comm_log(
+                &comm_log_path(),
+                "desktop",
+                &to_session,
+                "message",
+                delivery.as_deref(),
+                None,
+                tldr.as_deref().or(Some(trimmed)),
+                "failed",
+                Some(&e.message),
+            );
+            return Ok(ActionReply {
+                ok: false,
+                message: e.message,
+            });
+        }
+    };
+
+    match state
+        .daemon
+        .comm_message(
+            &home,
+            &coord,
+            &to_session,
+            trimmed,
+            delivery.as_deref(),
+            tldr.as_deref(),
+            to_swarm.as_deref(),
+        )
+        .await
+    {
+        Ok(_) => {
+            append_desktop_comm_log(
+                &comm_log_path(),
+                &coord,
+                &to_session,
+                "message",
+                delivery.as_deref().or(Some("wake")),
+                None,
+                tldr.as_deref().or(Some(trimmed)),
+                "delivered",
+                None,
+            );
+            append_activity(
+                "system",
+                format!("Sent message to {to_session}"),
+                redact_secrets(tldr.as_deref().unwrap_or(trimmed)),
+                None,
+                Some(to_session),
+                "success",
+            );
+            Ok(ActionReply {
+                ok: true,
+                message: "Message delivered via daemon Named Pipe.".to_string(),
+            })
+        }
+        Err(err) => {
+            append_desktop_comm_log(
+                &comm_log_path(),
+                &coord,
+                &to_session,
+                "message",
+                delivery.as_deref(),
+                None,
+                tldr.as_deref().or(Some(trimmed)),
+                "failed",
+                Some(&err.message),
+            );
+            Ok(ActionReply {
+                ok: false,
+                message: err.message,
+            })
+        }
+    }
+}
+
+#[tauri::command]
+fn get_swarm_traffic() -> Result<SwarmTrafficFeed, String> {
+    Ok(load_traffic_feed(&alpha_home()))
+}
+
+#[tauri::command]
+async fn list_daemon_models(state: tauri::State<'_, AppState>) -> Result<Value, String> {
+    let home = alpha_home();
+    let (coord, _) = resolve_live_coordinator(&home, &state.daemon)
+        .await
+        .map_err(|e| e.message)?;
+    state
+        .daemon
+        .comm_list_models(&home, &coord)
+        .await
+        .map_err(|e| e.message)
+}
+
+#[tauri::command]
+fn list_providers_registry() -> Result<Vec<ProviderRegistryEntry>, String> {
+    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+}
+
+#[tauri::command]
+fn save_custom_provider(config: CustomProviderConfig) -> Result<Vec<ProviderRegistryEntry>, String> {
+    save_custom_provider_to(&custom_providers_path(), config)?;
+    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+}
+
+#[tauri::command]
+fn remove_custom_provider(provider_id: String) -> Result<Vec<ProviderRegistryEntry>, String> {
+    remove_custom_provider_from(&custom_providers_path(), &provider_id)?;
+    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+}
+
+#[tauri::command]
+async fn probe_provider_endpoint(provider_id: String) -> Result<ProviderProbeResult, String> {
+    let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let Some(entry) = entries.into_iter().find(|e| e.id == provider_id) else {
+        return Err(format!("Unknown provider '{provider_id}'."));
+    };
+    Ok(probe_provider_http(&entry).await)
+}
+
+#[tauri::command]
+fn list_agent_profiles() -> Result<Vec<AgentRoleProfile>, String> {
+    Ok(load_agent_profiles(&agent_profiles_path()))
+}
+
+#[tauri::command]
+fn save_agent_profile(profile: AgentRoleProfile) -> Result<Vec<AgentRoleProfile>, String> {
+    save_agent_profile_to(&agent_profiles_path(), profile)
+}
+
+#[tauri::command]
+fn remove_agent_profile(profile_id: String) -> Result<Vec<AgentRoleProfile>, String> {
+    remove_agent_profile_from(&agent_profiles_path(), &profile_id)
+}
+
+#[tauri::command]
+async fn vision_delegate_command(
+    state: tauri::State<'_, AppState>,
+    command_text: String,
+    destructive: Option<bool>,
+) -> Result<VisionStatus, String> {
+    let trimmed = command_text.trim();
+    if trimmed.is_empty() {
+        return Err("Command text cannot be empty.".to_string());
+    }
+    let bind = load_stored_settings().vision_bind_addr;
+    let client = build_http_client(Duration::from_secs(4))?;
+    let resp = client
+        .post(format!("http://{bind}/api/command"))
+        .json(&json!({
+            "text": trimmed,
+            "destructive": destructive.unwrap_or(false),
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        let err = extract_http_error("Vision SafetyController rejected command", resp).await;
+        append_activity(
+            "visual_verification",
+            "Delegated Vision command rejected",
+            err.clone(),
+            None,
+            Some("alpha-vision".to_string()),
+            "warning",
+        );
+        return Err(err);
+    }
     append_activity(
-        "system",
-        format!("Agent control requested ({action})"),
-        note.unwrap_or_else(|| format!("Target: {agent_id}")),
+        "visual_verification",
+        "Delegated Vision command submitted",
+        "Routed through SafetyController validation (Observe -> Plan -> Validate -> Act -> Verify).",
         None,
-        Some(agent_id),
-        "warning",
+        Some("alpha-vision".to_string()),
+        "info",
     );
-    Ok(ActionReply {
-        ok: false,
-        message: "Live daemon control IPC (Windows Named Pipe client) is not yet wired to this standalone desktop shell. Use `alpha` TUI or CLI to control running swarm members.".to_string(),
-    })
+    Ok(
+        fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3)).await,
+    )
 }
 
 #[tauri::command]
@@ -2044,9 +2703,21 @@ async fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> 
 
 #[tauri::command]
 fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply, String> {
-    let env_name = env_var_for_provider(&provider_id)?;
+    let env_name = match env_var_for_provider(&provider_id) {
+        Ok(env) => env.to_string(),
+        Err(_) => {
+            let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+            let Some(found) = entries.into_iter().find(|e| e.id == provider_id) else {
+                return Err(format!("Unsupported provider: {provider_id}"));
+            };
+            if !is_safe_env_var_name(&found.env_var) {
+                return Err(format!("Invalid credential reference name for '{provider_id}'."));
+            }
+            found.env_var
+        }
+    };
     let clean = validate_api_key(&api_key)?;
-    save_secret_to_keyring(env_name, &clean)?;
+    save_secret_to_keyring(&env_name, &clean)?;
     append_activity(
         "system",
         format!("Updated credential for {provider_id}"),
@@ -2178,6 +2849,18 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let daemon = Arc::clone(&app.state::<AppState>().daemon);
+            tauri::async_runtime::spawn(async move {
+                daemon
+                    .set_event_callback(Arc::new(move |ev| {
+                        let _ = handle.emit("alpha://daemon-event", ev);
+                    }))
+                    .await;
+            });
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             get_runtime_overview,
             list_projects,
@@ -2194,11 +2877,25 @@ pub fn run() {
             submit_prompt,
             stop_submitted_task,
             get_agents_snapshot,
+            daemon_status,
+            daemon_reconnect,
+            get_agent_detail,
             control_agent,
+            send_agent_message,
+            get_swarm_traffic,
+            list_daemon_models,
+            list_providers_registry,
+            save_custom_provider,
+            remove_custom_provider,
+            probe_provider_endpoint,
+            list_agent_profiles,
+            save_agent_profile,
+            remove_agent_profile,
             get_vision_status,
             vision_action,
             vision_confirm,
             vision_set_mic,
+            vision_delegate_command,
             list_activity,
             clear_activity,
             open_project_folder,
@@ -2215,8 +2912,12 @@ pub fn run() {
 
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
-            log_event("INFO", "Shutting down managed child processes");
+            log_event("INFO", "Shutting down daemon client and managed child processes");
             let state = handle.state::<AppState>();
+            let daemon = Arc::clone(&state.daemon);
+            tauri::async_runtime::block_on(async move {
+                daemon.disconnect().await;
+            });
             cleanup_children(&state);
         }
     });

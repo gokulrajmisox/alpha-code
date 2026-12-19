@@ -1,17 +1,25 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   ActivityEvent,
+  AgentControlAction,
+  AgentDetailSnapshot,
+  AgentRoleProfile,
   AgentsSnapshot,
   AppSettings,
   AttachmentMetadata,
   CreateProjectInput,
+  CustomProviderConfig,
+  DaemonConnectionStatus,
   FileEntry,
   FileReadResult,
   ProjectRecord,
   PromptSubmission,
   PromptSubmitResult,
+  ProviderProbeResult,
+  ProviderRegistryEntry,
   RuntimeOverview,
   SaveSettingsInput,
+  SwarmTrafficFeed,
   TestRunResult,
   VisionStatus,
   WorkspaceSnapshot,
@@ -141,26 +149,137 @@ export const alphaIpc = {
     if (!isTauriRuntime()) {
       return {
         connection: "offline",
+        live_daemon: false,
+        coordinator_session_id: null,
+        daemon_error: "Browser preview — launch inside Tauri desktop shell to connect to daemon Named Pipe.",
         agents: [],
         tasks: [],
         swarms_loaded: 0,
         raw_events_count: 0,
+        traffic: [],
+        shared_context: [],
+        plan_status: null,
       };
     }
     return invoke<AgentsSnapshot>("get_agents_snapshot");
   },
 
+  async daemonStatus(): Promise<DaemonConnectionStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        connected: false,
+        daemon_alive: false,
+        server_name: null,
+        server_id: null,
+        server_version: null,
+        pid: null,
+        endpoint: null,
+        socket_path: null,
+        swarm_count: 0,
+        coordinator_session_id: null,
+        supported_task_actions: ["start", "wake", "resume", "retry", "reassign", "replace", "salvage"],
+        unsupported_actions: ["pause"],
+        last_error: "Browser preview — desktop bridge offline.",
+        reconnect_attempts: 0,
+      };
+    }
+    return invoke<DaemonConnectionStatus>("daemon_status");
+  },
+
+  async daemonReconnect(): Promise<DaemonConnectionStatus> {
+    requireTauri();
+    return invoke<DaemonConnectionStatus>("daemon_reconnect");
+  },
+
+  async getAgentDetail(agentId: string): Promise<AgentDetailSnapshot> {
+    requireTauri();
+    return invoke<AgentDetailSnapshot>("get_agent_detail", { agentId });
+  },
+
   async controlAgent(
     agentId: string,
-    action: "pause" | "resume" | "cancel" | "retry" | "reassign",
-    note?: string
+    action: AgentControlAction,
+    note?: string,
+    taskId?: string,
+    force?: boolean
   ): Promise<{ ok: boolean; message: string }> {
     requireTauri();
     return invoke<{ ok: boolean; message: string }>("control_agent", {
       agentId,
       action,
       note: note ?? null,
+      taskId: taskId ?? null,
+      force: force ?? false,
     });
+  },
+
+  async sendAgentMessage(
+    toSession: string,
+    message: string,
+    delivery?: "notify" | "wake" | "interrupt",
+    tldr?: string,
+    toSwarm?: string
+  ): Promise<{ ok: boolean; message: string }> {
+    requireTauri();
+    return invoke<{ ok: boolean; message: string }>("send_agent_message", {
+      toSession,
+      message,
+      delivery: delivery ?? "wake",
+      tldr: tldr ?? null,
+      toSwarm: toSwarm ?? null,
+    });
+  },
+
+  async getSwarmTraffic(): Promise<SwarmTrafficFeed> {
+    if (!isTauriRuntime()) {
+      return { daemon_traffic: [], desktop_comm_log: [], combined_edges: [] };
+    }
+    return invoke<SwarmTrafficFeed>("get_swarm_traffic");
+  },
+
+  async listDaemonModels(): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke<Record<string, unknown>>("list_daemon_models");
+  },
+
+  async listProvidersRegistry(): Promise<ProviderRegistryEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<ProviderRegistryEntry[]>("list_providers_registry");
+  },
+
+  async saveCustomProvider(config: CustomProviderConfig): Promise<ProviderRegistryEntry[]> {
+    requireTauri();
+    return invoke<ProviderRegistryEntry[]>("save_custom_provider", { config });
+  },
+
+  async removeCustomProvider(providerId: string): Promise<ProviderRegistryEntry[]> {
+    requireTauri();
+    return invoke<ProviderRegistryEntry[]>("remove_custom_provider", { providerId });
+  },
+
+  async probeProviderEndpoint(providerId: string): Promise<ProviderProbeResult> {
+    requireTauri();
+    return invoke<ProviderProbeResult>("probe_provider_endpoint", { providerId });
+  },
+
+  async listAgentProfiles(): Promise<AgentRoleProfile[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke<AgentRoleProfile[]>("list_agent_profiles");
+  },
+
+  async saveAgentProfile(profile: AgentRoleProfile): Promise<AgentRoleProfile[]> {
+    requireTauri();
+    return invoke<AgentRoleProfile[]>("save_agent_profile", { profile });
+  },
+
+  async removeAgentProfile(profileId: string): Promise<AgentRoleProfile[]> {
+    requireTauri();
+    return invoke<AgentRoleProfile[]>("remove_agent_profile", { profileId });
+  },
+
+  async visionDelegateCommand(commandText: string, destructive = false): Promise<VisionStatus> {
+    requireTauri();
+    return invoke<VisionStatus>("vision_delegate_command", { commandText, destructive });
   },
 
   async getVisionStatus(): Promise<VisionStatus> {

@@ -1,11 +1,11 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Bot,
   ChevronDown,
   ChevronRight,
   GitFork,
-  Pause,
+  MessageSquare,
   Play,
   RefreshCw,
   RotateCcw,
@@ -25,8 +25,13 @@ import {
   ToggleSwitch,
 } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
-import { alphaIpc } from "../lib/ipc";
-import type { AgentRecord } from "../lib/types";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
+import type {
+  AgentControlAction,
+  AgentDetailSnapshot,
+  AgentRecord,
+  AgentRoleProfile,
+} from "../lib/types";
 import { cn, formatNumber, friendlyAgentStatus } from "../lib/utils";
 
 export default function AgentsPage() {
@@ -46,13 +51,54 @@ export default function AgentsPage() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [detail, setDetail] = useState<AgentDetailSnapshot | null>(null);
+  const [profiles, setProfiles] = useState<AgentRoleProfile[]>([]);
 
   const list = agents?.agents ?? [];
   const tasks = agents?.tasks ?? [];
+  const traffic = agents?.traffic ?? [];
+  const sharedContext = agents?.shared_context ?? [];
+  const planStatus = agents?.plan_status ?? null;
+  const liveDaemon = Boolean(agents?.live_daemon);
+
   const selected: AgentRecord | null = useMemo(
     () => list.find((a) => a.id === selectedId) ?? list[0] ?? null,
     [list, selectedId]
   );
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !selected?.id || !liveDaemon) {
+      setDetail(null);
+      return;
+    }
+    let cancelled = false;
+    void alphaIpc
+      .getAgentDetail(selected.id)
+      .then((snap) => {
+        if (!cancelled) setDetail(snap);
+      })
+      .catch(() => {
+        if (!cancelled) setDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selected?.id, liveDaemon]);
+
+  useEffect(() => {
+    if (!advanced || !isTauriRuntime()) return;
+    let cancelled = false;
+    void alphaIpc
+      .listAgentProfiles()
+      .then((p) => {
+        if (!cancelled) setProfiles(p);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [advanced]);
 
   const tokenItems = useMemo(() => {
     if (!selected) return [];
@@ -62,22 +108,61 @@ export default function AgentsPage() {
     return items;
   }, [selected]);
 
+  const handleReconnect = async () => {
+    if (!isTauriRuntime()) return;
+    setReconnecting(true);
+    try {
+      const st = await alphaIpc.daemonReconnect();
+      await refreshAgents();
+      pushToast({
+        title: st.connected ? "Connected to alpha daemon" : "Daemon unavailable",
+        description: st.connected
+          ? `${st.server_name ?? "daemon"} (pid ${st.pid ?? "?"}) · ${st.swarm_count} swarm(s)`
+          : st.last_error ?? "No live daemon responded on Named Pipe.",
+        tone: st.connected ? "success" : "warning",
+      });
+    } catch (e) {
+      pushToast({ title: "Reconnect failed", description: String(e), tone: "error" });
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
   const handleControl = async (
     agent: AgentRecord,
-    action: "pause" | "resume" | "cancel" | "retry" | "reassign",
-    note?: string
+    action: AgentControlAction,
+    note?: string,
+    taskId?: string,
+    force?: boolean
   ) => {
     setBusy(true);
     try {
-      const res = await alphaIpc.controlAgent(agent.id, action, note);
+      const res = await alphaIpc.controlAgent(agent.id, action, note, taskId, force);
       pushToast({
-        title: res.ok ? `Action sent: ${action}` : "Action not available",
+        title: res.ok ? `Action sent: ${action}` : "Action rejected",
         description: res.message,
         tone: res.ok ? "success" : "warning",
       });
       await refreshAgents();
     } catch (e) {
       pushToast({ title: "Could not control agent", description: String(e), tone: "error" });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSendMessage = async (agent: AgentRecord, body: string) => {
+    setBusy(true);
+    try {
+      const res = await alphaIpc.sendAgentMessage(agent.id, body, "wake", body.slice(0, 80));
+      pushToast({
+        title: res.ok ? "Message delivered" : "Message not delivered",
+        description: res.message,
+        tone: res.ok ? "success" : "warning",
+      });
+      await refreshAgents();
+    } catch (e) {
+      pushToast({ title: "Could not send message", description: String(e), tone: "error" });
     } finally {
       setBusy(false);
     }
@@ -91,9 +176,17 @@ export default function AgentsPage() {
         description="Structured execution timeline for orchestrator and worker sessions. Toggle Advanced view to inspect routing and dependencies."
         actions={
           <>
+            <StatusBadge tone={liveDaemon ? "success" : "neutral"}>
+              {liveDaemon ? "Live daemon" : "Snapshot / offline"}
+            </StatusBadge>
             <div className="flex items-center px-1">
               <ToggleSwitch checked={advanced} onChange={setAdvanced} label="Advanced" />
             </div>
+            {isTauriRuntime() && (
+              <Button variant="secondary" size="sm" disabled={reconnecting} onClick={() => void handleReconnect()}>
+                {reconnecting ? "Connecting…" : "Reconnect"}
+              </Button>
+            )}
             <Button variant="secondary" size="sm" onClick={() => void refreshAgents()}>
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Refresh
@@ -233,7 +326,7 @@ export default function AgentsPage() {
                     <Bot className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
                     Routing topology
                   </h2>
-                  <div className="max-w-xl space-y-2.5">
+                  <div className="max-w-xl space-y-3">
                     <AgentRelay
                       agents={list.map((a) => ({
                         id: a.id,
@@ -245,11 +338,88 @@ export default function AgentsPage() {
                       onChange={setSelectedId}
                       label="Orchestrator"
                     />
-                    <p className="text-[11.5px] leading-[1.45] text-[var(--text-tertiary)]">
-                      Displays active agent routing selection from local swarm state. Live inter-agent message edges are not exposed by the standalone desktop backend yet.
-                    </p>
+                    <div className="border-t border-[var(--border-subtle)] pt-3">
+                      <p className="mb-2 flex items-center gap-1.5 font-mono text-[11px] uppercase tracking-[0.08em] text-[var(--text-tertiary)]">
+                        <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                        Inter-agent traffic ({traffic.length})
+                      </p>
+                      {traffic.length === 0 ? (
+                        <p className="text-[11.5px] leading-[1.45] text-[var(--text-tertiary)]">
+                          No inter-agent communication records recorded in <code className="font-mono">swarm-traffic.json</code> or <code className="font-mono">desktop-comm-log.json</code> yet.
+                        </p>
+                      ) : (
+                        <ul className="max-h-48 divide-y divide-[var(--border-subtle)] overflow-y-auto border-y border-[var(--border-subtle)]">
+                          {traffic.slice(0, 30).map((edge) => (
+                            <li key={edge.id} className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-[11.5px]">
+                              <div className="min-w-0 font-mono text-[var(--text-primary)]">
+                                <span>{edge.from}</span>
+                                <span className="mx-1.5 text-[var(--text-tertiary)]">→</span>
+                                <span>{edge.to}</span>
+                                {edge.report && <span className="ml-2 text-[var(--text-tertiary)]">[report]</span>}
+                              </div>
+                              <div className="flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                                {edge.estimated_tokens != null && <span>{edge.estimated_tokens} tok</span>}
+                                <span>{edge.status}</span>
+                              </div>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   </div>
                 </div>
+
+                {planStatus && (
+                  <div className="space-y-2">
+                    <h2 className="type-section flex items-center gap-2">
+                      <GitFork className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+                      Plan graph status (v{planStatus.version})
+                    </h2>
+                    <div className="flex flex-wrap gap-4 font-mono text-[11px] text-[var(--text-secondary)]">
+                      <span>ready: {planStatus.ready_ids.length}</span>
+                      <span>active: {planStatus.active_ids.length}</span>
+                      <span>blocked: {planStatus.blocked_ids.length}</span>
+                      <span>completed: {planStatus.completed_ids.length}</span>
+                      <span>failed: {planStatus.failed_ids.length}</span>
+                      <span>cycles: {planStatus.cycle_ids.length}</span>
+                    </div>
+                  </div>
+                )}
+
+                {sharedContext.length > 0 && (
+                  <div>
+                    <h2 className="type-section mb-3">Shared swarm context ({sharedContext.length})</h2>
+                    <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                      {sharedContext.slice(0, 20).map((entry) => (
+                        <li key={`${entry.from_session}-${entry.key}`} className="py-2 text-[12px]">
+                          <p className="font-mono text-[11px] text-[var(--text-primary)]">
+                            {entry.key} <span className="text-[var(--text-tertiary)]">by {entry.from_name ?? entry.from_session}</span>
+                          </p>
+                          <p className="mt-0.5 line-clamp-2 text-[var(--text-secondary)]">{entry.value}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {profiles.length > 0 && (
+                  <div>
+                    <h2 className="type-section mb-3">Role profiles ({profiles.length})</h2>
+                    <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                      {profiles.map((prof) => (
+                        <li key={prof.id} className="flex flex-wrap items-baseline justify-between gap-2 py-2 text-[12px]">
+                          <div>
+                            <span className="font-medium text-[var(--text-primary)]">{prof.name}</span>
+                            <span className="ml-2 font-mono text-[10.5px] uppercase text-[var(--text-tertiary)]">{prof.role}</span>
+                          </div>
+                          <span className="font-mono text-[11px] text-[var(--text-secondary)]">
+                            {prof.provider}:{prof.model} · temp {prof.temperature} · retries {prof.max_retries}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 {tasks.length > 0 && (
                   <div>
@@ -313,36 +483,32 @@ export default function AgentsPage() {
                 </div>
 
                 <div className="flex flex-wrap gap-1.5">
-                  {selected.status === "paused" ? (
-                    <Button size="sm" variant="primary" disabled={busy} onClick={() => void handleControl(selected, "resume")}>
-                      <Play className="h-3 w-3" aria-hidden="true" />
-                      Resume
-                    </Button>
-                  ) : (
-                    <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "pause")}>
-                      <Pause className="h-3 w-3" aria-hidden="true" />
-                      Pause
-                    </Button>
-                  )}
-                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "retry")}>
+                  <Button size="sm" variant="primary" disabled={busy || !liveDaemon} onClick={() => void handleControl(selected, "wake")}>
+                    <Play className="h-3 w-3" aria-hidden="true" />
+                    Wake
+                  </Button>
+                  <Button size="sm" variant="secondary" disabled={busy || !liveDaemon} onClick={() => void handleControl(selected, "resume")}>
+                    Resume
+                  </Button>
+                  <Button size="sm" variant="secondary" disabled={busy || !liveDaemon} onClick={() => void handleControl(selected, "retry")}>
                     <RotateCcw className="h-3 w-3" aria-hidden="true" />
                     Retry
                   </Button>
-                  <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleControl(selected, "reassign")}>
+                  <Button size="sm" variant="secondary" disabled={busy || !liveDaemon} onClick={() => void handleControl(selected, "reassign")}>
                     <UserCheck className="h-3 w-3" aria-hidden="true" />
                     Reassign
                   </Button>
                   <Button
                     size="sm"
                     variant="danger"
-                    disabled={busy}
+                    disabled={busy || !liveDaemon}
                     onClick={() =>
                       askConfirm({
-                        title: `Cancel "${selected.label}"?`,
-                        description: "Any in-flight work for this agent will be interrupted.",
-                        confirmLabel: "Cancel agent",
+                        title: `Stop "${selected.label}"?`,
+                        description: "Sends comm_stop via the daemon Named Pipe (enforces coordinator ownership).",
+                        confirmLabel: "Stop agent",
                         danger: true,
-                        onConfirm: () => handleControl(selected, "cancel"),
+                        onConfirm: () => handleControl(selected, "stop"),
                       })
                     }
                   >
@@ -351,29 +517,44 @@ export default function AgentsPage() {
                   </Button>
                 </div>
                 <p className="text-[11px] leading-[1.45] text-[var(--text-tertiary)]">
-                  Standalone desktop logs control requests honestly; use the `alpha` TUI/CLI to interrupt live swarm workers directly.
+                  {liveDaemon
+                    ? "Connected to daemon Named Pipe. Note: TaskControlAction has no 'pause' variant; use Stop (comm_stop) or Wake/Resume/Retry/Reassign."
+                    : agents?.daemon_error ?? "Daemon offline. Start `alpha serve` and click Reconnect to control live agents."}
                 </p>
+
+                {detail && detail.live && detail.recent_tool_calls.length > 0 && (
+                  <div className="border-t border-[var(--border-subtle)] pt-4 space-y-1.5">
+                    <span className="type-eyebrow">Recent tool calls</span>
+                    <ul className="max-h-40 space-y-1 overflow-y-auto font-mono text-[11px] text-[var(--text-secondary)]">
+                      {detail.recent_tool_calls.map((tc, i) => (
+                        <li key={`${tc.name}-${i}`} className="truncate">
+                          <span className="text-[var(--text-primary)]">{tc.name}</span> {tc.summary}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
 
                 <div className="border-t border-[var(--border-subtle)] pt-4">
                   <label className="mb-1.5 block text-[12px] text-[var(--text-secondary)]">
-                    Send note
+                    Send message (comm_message)
                   </label>
                   <form
                     className="flex gap-1.5"
                     onSubmit={(e) => {
                       e.preventDefault();
                       if (!message.trim()) return;
-                      void handleControl(selected, "reassign", message.trim());
+                      void handleSendMessage(selected, message.trim());
                       setMessage("");
                     }}
                   >
                     <Input
                       value={message}
                       onChange={(e) => setMessage(e.target.value)}
-                      placeholder="Clarify instructions…"
+                      placeholder={liveDaemon ? "Send wake message…" : "Connect daemon first…"}
                       className="text-[12px]"
                     />
-                    <Button type="submit" size="sm" variant="secondary" disabled={!message.trim() || busy}>
+                    <Button type="submit" size="sm" variant="secondary" disabled={!message.trim() || busy || !liveDaemon}>
                       <Send className="h-3 w-3" aria-hidden="true" />
                     </Button>
                   </form>
