@@ -3,6 +3,7 @@
 pub mod chunker;
 pub mod context;
 pub mod embeddings;
+pub mod executions;
 pub mod graph;
 pub mod ingest;
 pub mod privacy;
@@ -17,6 +18,10 @@ pub use embeddings::{
     EmbeddingError, EmbeddingModelInfo, EmbeddingProvider, LexicalOnlyProvider,
     OllamaEmbeddingProvider, OpenAiCompatibleEmbeddingProvider, ReembedMigrationPlan,
     cosine_similarity, deserialize_f32_le, normalize_l2, serialize_f32_le, validate_vector,
+};
+pub use executions::{
+    ExecutionSessionSummary, PersistedExecutionAgent, PersistedExecutionEvent,
+    PersistedExecutionRun, TERMINAL_STATUSES, is_terminal_status,
 };
 pub use graph::{GraphQueryOptions, extract_file_graph};
 pub use ingest::{

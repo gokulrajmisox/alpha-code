@@ -2,11 +2,15 @@
 
 mod agent_profiles;
 mod daemon_client;
+mod execution_harness;
+mod execution_tools;
+mod execution_types;
 mod logger;
 mod mcp_config;
 mod memory_commands;
 mod models;
 mod product_commands;
+mod provider_adapter;
 mod provider_registry;
 mod secret_store;
 mod swarm_traffic;
@@ -17,6 +21,12 @@ use agent_profiles::{
 use alpha_memory::AlphaMemoryEngine;
 use chrono::Utc;
 use daemon_client::{DaemonClientManager, DaemonConnectionStatus, DaemonError};
+use execution_harness::{
+    ExecutionManager, HarnessRunConfig, build_default_multi_agent_nodes,
+};
+use execution_types::{
+    ExecutionDetail, ExecutionRecord, ExecutionRole, StartExecutionInput,
+};
 use logger::{log_event, redact_secrets};
 use mcp_config::{
     add_mcp_server_to, read_mcp_summaries_from, remove_mcp_server_from, strip_utf8_bom,
@@ -30,7 +40,8 @@ use provider_registry::{
 };
 use secret_store::{
     env_var_for_provider, is_safe_env_var_name, resolve_provider_env_for_spawn,
-    save_secret_to_keyring, validate_api_key,
+    resolve_provider_env_with_extra, resolve_secret_by_env_name, save_secret_to_keyring,
+    validate_api_key,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -55,6 +66,7 @@ struct AppState {
     daemon: Arc<DaemonClientManager>,
     memory_engine: Mutex<Option<Arc<AlphaMemoryEngine>>>,
     memory_cancel: Arc<AtomicBool>,
+    execution_manager: Mutex<Option<Arc<ExecutionManager>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -1369,191 +1381,464 @@ fn read_log_tail(path: &Path, max_bytes: u64) -> String {
     redact_secrets(&String::from_utf8_lossy(&bytes[start..])).trim().to_string()
 }
 
-#[tauri::command]
-fn submit_prompt(
-    state: tauri::State<'_, AppState>,
-    submission: PromptSubmission,
-) -> Result<PromptSubmitResult, String> {
-    if submission.prompt.trim().is_empty() {
+fn get_or_init_execution_manager(
+    state: &AppState,
+    app: Option<&tauri::AppHandle>,
+) -> Result<Arc<ExecutionManager>, String> {
+    if let Ok(guard) = state.execution_manager.lock() {
+        if let Some(existing) = guard.as_ref() {
+            return Ok(Arc::clone(existing));
+        }
+    }
+    let memory = memory_commands::open_memory_engine(state)?;
+    let mgr = ExecutionManager::new_shared(memory);
+    match mgr.reconcile_stale_on_startup() {
+        Ok(ids) if !ids.is_empty() => {
+            log_event(
+                "WARN",
+                &format!(
+                    "Startup reconciliation marked {} stale execution(s) as FAILED",
+                    ids.len()
+                ),
+            );
+            append_activity(
+                "recovery",
+                format!("Recovered {} interrupted execution(s)", ids.len()),
+                "Marked non-terminal runs from a previous session as failed; partial output preserved.",
+                None,
+                Some("alpha-harness".to_string()),
+                "warning",
+            );
+        }
+        Ok(_) => {}
+        Err(e) => log_event("WARN", &e),
+    }
+    if let Some(handle) = app.cloned() {
+        let mgr_clone = Arc::clone(&mgr);
+        tauri::async_runtime::spawn(async move {
+            mgr_clone
+                .set_event_sink(Arc::new(move |ev| {
+                    let _ = handle.emit("alpha://execution-event", &ev);
+                }))
+                .await;
+        });
+    }
+    let mut guard = state
+        .execution_manager
+        .lock()
+        .map_err(|_| "Execution manager lock poisoned.".to_string())?;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Arc::clone(existing));
+    }
+    *guard = Some(Arc::clone(&mgr));
+    Ok(mgr)
+}
+
+async fn dispatch_execution_internal(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    input: StartExecutionInput,
+    parent_execution_id: Option<String>,
+    prior_messages: Vec<provider_adapter::ChatMessage>,
+) -> Result<ExecutionRecord, String> {
+    let prompt = input.prompt.trim().to_string();
+    if prompt.is_empty() {
         return Err("Prompt cannot be empty.".to_string());
     }
-    let Some(alpha_bin) = find_alpha_binary() else {
-        return Ok(PromptSubmitResult {
-            accepted: false,
-            mode: submission.mode,
-            message: "No compiled `alpha` binary was found on PATH. Build it with `cargo build --release --bin alpha` or run `alpha` in a shell.".to_string(),
-            task_id: None,
-            exit_code: None,
-            output_preview: None,
-        });
-    };
+    let mgr = get_or_init_execution_manager(state, Some(app))?;
+    // Ensure event sink is attached before dispatching so fast executions never miss events.
+    let handle_emit = app.clone();
+    mgr.set_event_sink(Arc::new(move |ev| {
+        let _ = handle_emit.emit("alpha://execution-event", &ev);
+    }))
+    .await;
 
-    let final_prompt = format_prompt_with_mode_and_attachments(
-        &submission.prompt,
-        &submission.mode,
-        &submission.attachments,
-    )?;
+    let session_id = input
+        .session_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("sess-{}", Uuid::new_v4().simple()));
+    let mode = input
+        .mode
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| "assist".to_string());
+    let settings = load_stored_settings();
+    let registry = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let profiles = load_agent_profiles(&alpha_home().join("desktop-agent-profiles.json"));
 
-    let mut cmd = Command::new(alpha_bin);
-    cmd.args(["run", "--no-update"]);
-    if let Some(model) = submission.model.filter(|m| !m.trim().is_empty()) {
-        cmd.args(["--model", &model]);
-    }
-    for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
-        cmd.env(k, v);
-    }
-    let project_name = if let Some(pid) = submission.project_id.as_deref() {
+    let chosen_profile = input
+        .agent_profile_id
+        .as_deref()
+        .and_then(|id| profiles.iter().find(|p| p.id == id));
+
+    let chosen_provider = input
+        .provider_id
+        .as_deref()
+        .and_then(|id| registry.iter().find(|e| e.id == id))
+        .or_else(|| {
+            chosen_profile.and_then(|p| registry.iter().find(|e| e.id == p.provider))
+        })
+        .or_else(|| {
+            input.model.as_deref().filter(|m| !m.trim().is_empty()).and_then(|m| {
+                registry
+                    .iter()
+                    .find(|e| e.default_model == m || e.id == m)
+            })
+        })
+        .or_else(|| registry.iter().find(|e| e.id == settings.default_provider))
+        .or_else(|| registry.iter().find(|e| e.configured && !e.local))
+        .or_else(|| registry.first());
+
+    let (workspace_root, project_name) = if let Some(pid) = input.project_id.as_deref() {
         if let Ok(p) = find_project(pid) {
-            cmd.current_dir(&p.path);
-            Some(p.name)
+            (Some(PathBuf::from(&p.path)), Some(p.name))
         } else {
-            None
+            (None, None)
         }
     } else {
-        None
+        (None, None)
     };
 
-    let log_dir = task_logs_dir();
-    let _ = fs::create_dir_all(&log_dir);
-    let temp_id = Uuid::new_v4().simple().to_string();
-    let log_path = log_dir.join(format!("task-{temp_id}.log"));
-    let stdout_file = fs::File::create(&log_path)
-        .map_err(|e| format!("Could not create task output log: {e}"))?;
-    let stderr_file = stdout_file
-        .try_clone()
-        .map_err(|e| format!("Could not clone task output log: {e}"))?;
-    cmd.stdout(Stdio::from(stdout_file))
-        .stderr(Stdio::from(stderr_file))
-        .arg(&final_prompt);
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    let mut budget = input.budget_override.unwrap_or_default().sanitized();
+    if settings.swarm_max_concurrent_agents > 0 {
+        budget.max_parallel_agents = settings.swarm_max_concurrent_agents.clamp(1, 16) as usize;
+    }
+    if settings.swarm_max_delegation_depth > 0 {
+        budget.max_delegation_depth = settings.swarm_max_delegation_depth.clamp(1, 5);
     }
 
-    match cmd.spawn() {
-        Ok(child) => {
-            let pid = child.id();
-            let task_id = format!("pid-{pid}");
-            log_event(
-                "INFO",
-                &format!("Spawned alpha run ({task_id}, mode={})", submission.mode),
-            );
-            {
-                let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
-                tasks.insert(task_id.clone(), child);
-            }
-            append_activity(
-                "task_assigned",
-                "Submitted prompt to ALPHA CODE",
-                submission.prompt.chars().take(120).collect::<String>(),
-                project_name.clone(),
-                Some("alpha-cli".to_string()),
-                "info",
-            );
+    let formatted_prompt = format_prompt_with_mode_and_attachments(&prompt, &mode, &input.attachments)?;
 
-            // Lightweight exit watcher so completed/failed runs update Activity automatically.
-            let tasks_arc = Arc::clone(&state.running_tasks);
-            let watch_id = task_id.clone();
-            let watch_log = log_path.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let status = {
-                    let Ok(mut map) = tasks_arc.lock() else {
-                        return;
-                    };
-                    let Some(child) = map.get_mut(&watch_id) else {
-                        return;
-                    };
-                    match child.try_wait() {
-                        Ok(Some(st)) => {
-                            map.remove(&watch_id);
-                            Some(Ok(st))
-                        }
-                        Ok(None) => None,
-                        Err(e) => {
-                            map.remove(&watch_id);
-                            Some(Err(e))
-                        }
-                    }
-                };
-                if let Some(done) = status {
-                    let tail = read_log_tail(&watch_log, 1024);
-                    match done {
-                        Ok(st) if st.success() => {
-                            append_activity(
-                                "task_completed",
-                                format!("Task {watch_id} completed"),
-                                if tail.is_empty() {
-                                    "Exited with status 0.".to_string()
-                                } else {
-                                    tail
-                                },
-                                project_name,
-                                Some("alpha-cli".to_string()),
-                                "success",
-                            );
-                        }
-                        Ok(st) => {
-                            append_activity(
-                                "error",
-                                format!("Task {watch_id} failed ({st})"),
-                                if tail.is_empty() {
-                                    format!("See {}", watch_log.display())
-                                } else {
-                                    tail
-                                },
-                                project_name,
-                                Some("alpha-cli".to_string()),
-                                "error",
-                            );
-                        }
-                        Err(e) => {
-                            log_event("ERROR", &format!("Watcher error for {watch_id}: {e}"));
-                        }
-                    }
-                    return;
-                }
-            });
+    let provider_id = chosen_provider.map(|p| p.id.clone()).unwrap_or_else(|| "auto".to_string());
+    let model_id = input
+        .model
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .or_else(|| chosen_profile.map(|p| p.model.clone()).filter(|m| !m.trim().is_empty()))
+        .or_else(|| chosen_provider.map(|p| p.default_model.clone()))
+        .unwrap_or_else(|| "default".to_string());
 
-            Ok(PromptSubmitResult {
-                accepted: true,
-                mode: submission.mode,
-                message: format!(
-                    "Started local task ({task_id}). Logs: {}.",
-                    log_path.display()
-                ),
-                task_id: Some(task_id),
-                exit_code: None,
-                output_preview: None,
-            })
+    let agent_role = chosen_profile
+        .map(|p| ExecutionRole::from_str_lossy(&p.role))
+        .unwrap_or(ExecutionRole::Executor);
+    let agent_id = chosen_profile
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "root".to_string());
+    let allowed_tools = chosen_profile
+        .map(|p| p.tool_permissions.clone())
+        .unwrap_or_default();
+
+    let multi_agent = input.multi_agent.unwrap_or(false);
+    let mut cfg = HarnessRunConfig {
+        session_id,
+        prompt: prompt.clone(),
+        project_id: input.project_id.clone(),
+        workspace_root,
+        mode: mode.clone(),
+        provider_id: provider_id.clone(),
+        model_id: model_id.clone(),
+        agent_id,
+        agent_role,
+        allowed_tools,
+        system_prompt: None,
+        temperature: chosen_profile.map(|p| p.temperature),
+        max_output_tokens: chosen_profile.map(|p| p.output_budget),
+        budget,
+        parent_execution_id,
+        multi_agent_nodes: None,
+        prior_messages,
+        client_request_id: input.client_request_id,
+    };
+
+    // Route 1: Direct HTTP adapter when credentials exist (or explicit local endpoint).
+    let explicit_local = chosen_provider.is_some_and(|p| p.local)
+        && (input.provider_id.is_some() || find_alpha_binary().is_none());
+    let direct_key = chosen_provider.and_then(|p| {
+        if p.local {
+            None
+        } else {
+            resolve_secret_by_env_name(&p.env_var, &legacy_secrets_path())
         }
-        Err(e) => Err(format!("Failed to launch `alpha run`: {e}")),
+    });
+
+    if multi_agent {
+        match build_default_multi_agent_nodes(&formatted_prompt, &profiles, &registry, &legacy_secrets_path()) {
+            Ok(nodes) => {
+                if let Some(first_adapter) = nodes.first().map(|n| Arc::clone(&n.provider)) {
+                    cfg.multi_agent_nodes = Some(nodes);
+                    let rec = mgr.start_with_adapter(cfg, first_adapter).await?;
+                    append_activity(
+                        "task_assigned",
+                        "Started multi-agent execution",
+                        prompt.chars().take(120).collect::<String>(),
+                        project_name,
+                        Some("alpha-harness".to_string()),
+                        "info",
+                    );
+                    return Ok(rec);
+                }
+            }
+            Err(e) => return mgr.fail_before_running(&cfg, &e).await,
+        }
     }
+
+    if let Some(entry) = chosen_provider {
+        if direct_key.is_some() || explicit_local {
+            match provider_adapter::build_http_adapter(entry, direct_key) {
+                Ok(adapter) => {
+                    cfg.prompt = formatted_prompt;
+                    let rec = mgr.start_with_adapter(cfg, adapter).await?;
+                    append_activity(
+                        "task_assigned",
+                        format!("Started task via {}", entry.name),
+                        prompt.chars().take(120).collect::<String>(),
+                        project_name,
+                        Some(entry.id.clone()),
+                        "info",
+                    );
+                    return Ok(rec);
+                }
+                Err(e) => {
+                    return mgr.fail_before_running(&cfg, &e.message()).await;
+                }
+            }
+        }
+    }
+
+    // Route 2: Wrapped local `alpha run --no-update` inside the exact same deterministic harness.
+    if let Some(alpha_bin) = find_alpha_binary() {
+        let extra_envs: Vec<String> = registry.iter().map(|r| r.env_var.clone()).collect();
+        let env_pairs = resolve_provider_env_with_extra(&legacy_secrets_path(), &extra_envs);
+        let rec = mgr
+            .start_cli_fallback(cfg, alpha_bin, env_pairs, formatted_prompt)
+            .await?;
+        append_activity(
+            "task_assigned",
+            "Submitted prompt to ALPHA CODE",
+            prompt.chars().take(120).collect::<String>(),
+            project_name,
+            Some("alpha-cli".to_string()),
+            "info",
+        );
+        return Ok(rec);
+    }
+
+    // Route 3: Honest immediate initialization failure (never enter RUNNING).
+    let msg = "No configured API key, local model endpoint, or compiled `alpha` binary was found. Configure a provider in Settings -> Providers (or start Ollama / build `alpha`).";
+    mgr.fail_before_running(&cfg, msg).await
 }
 
 #[tauri::command]
-fn stop_submitted_task(
+async fn start_execution(
     state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    input: StartExecutionInput,
+) -> Result<ExecutionRecord, String> {
+    dispatch_execution_internal(&state, &app, input, None, Vec::new()).await
+}
+
+#[tauri::command]
+async fn cancel_execution(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    execution_id: String,
+) -> Result<ExecutionRecord, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    mgr.cancel_execution(execution_id.trim()).await
+}
+
+#[tauri::command]
+async fn retry_execution(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    execution_id: String,
+) -> Result<ExecutionRecord, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    let prev = mgr
+        .get_execution_record(execution_id.trim())
+        .await
+        .ok_or_else(|| format!("Execution '{execution_id}' not found."))?;
+    let input = StartExecutionInput {
+        session_id: Some(prev.session_id),
+        prompt: prev.prompt,
+        project_id: prev.project_id,
+        provider_id: prev.provider_id,
+        model: prev.model_id,
+        mode: Some(prev.mode),
+        agent_profile_id: prev.agent_id.filter(|id| id != "root"),
+        multi_agent: Some(false),
+        attachments: Vec::new(),
+        budget_override: Some(prev.budget),
+        client_request_id: Some(format!("retry-{}", Uuid::new_v4().simple())),
+    };
+    dispatch_execution_internal(&state, &app, input, Some(prev.id), Vec::new()).await
+}
+
+#[tauri::command]
+async fn continue_execution(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    execution_id: String,
+    follow_up: Option<String>,
+) -> Result<ExecutionRecord, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    let prev = mgr
+        .get_execution_record(execution_id.trim())
+        .await
+        .ok_or_else(|| format!("Execution '{execution_id}' not found."))?;
+    let mut prior = Vec::new();
+    prior.push(provider_adapter::ChatMessage {
+        role: "user".to_string(),
+        content: prev.prompt.clone(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        tool_name: None,
+    });
+    if !prev.output_text.trim().is_empty() {
+        prior.push(provider_adapter::ChatMessage {
+            role: "assistant".to_string(),
+            content: prev.output_text.clone(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        });
+    }
+    let next_prompt = follow_up
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            "Continue from where the previous output stopped without repeating completed text. Finish the remaining objective concisely.".to_string()
+        });
+    let input = StartExecutionInput {
+        session_id: Some(prev.session_id),
+        prompt: next_prompt,
+        project_id: prev.project_id,
+        provider_id: prev.provider_id,
+        model: prev.model_id,
+        mode: Some(prev.mode),
+        agent_profile_id: prev.agent_id.filter(|id| id != "root"),
+        multi_agent: Some(false),
+        attachments: Vec::new(),
+        budget_override: Some(prev.budget),
+        client_request_id: Some(format!("cont-{}", Uuid::new_v4().simple())),
+    };
+    dispatch_execution_internal(&state, &app, input, Some(prev.id), prior).await
+}
+
+#[tauri::command]
+async fn list_executions(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    session_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<ExecutionRecord>, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    mgr.list_executions(session_id.as_deref(), limit.unwrap_or(100))
+        .await
+}
+
+#[tauri::command]
+async fn get_execution_detail(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    execution_id: String,
+) -> Result<ExecutionDetail, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    mgr.get_execution_detail(execution_id.trim()).await
+}
+
+#[tauri::command]
+async fn list_execution_sessions(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    limit: Option<usize>,
+) -> Result<Vec<alpha_memory::ExecutionSessionSummary>, String> {
+    let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+    mgr.list_sessions(limit.unwrap_or(50))
+}
+
+#[tauri::command]
+async fn submit_prompt(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    submission: PromptSubmission,
+) -> Result<PromptSubmitResult, String> {
+    let rec = dispatch_execution_internal(
+        &state,
+        &app,
+        StartExecutionInput {
+            session_id: None,
+            prompt: submission.prompt,
+            project_id: submission.project_id,
+            provider_id: None,
+            model: submission.model,
+            mode: Some(submission.mode.clone()),
+            agent_profile_id: None,
+            multi_agent: Some(false),
+            attachments: submission.attachments,
+            budget_override: None,
+            client_request_id: None,
+        },
+        None,
+        Vec::new(),
+    )
+    .await?;
+    let failed = rec.status == execution_types::ExecutionStatus::Failed;
+    Ok(PromptSubmitResult {
+        accepted: !failed,
+        mode: submission.mode,
+        message: if failed {
+            rec.error_message
+                .clone()
+                .unwrap_or_else(|| "Execution failed during initialization.".to_string())
+        } else {
+            format!("Started execution {}.", rec.id)
+        },
+        task_id: Some(rec.id),
+        exit_code: None,
+        output_preview: if rec.output_text.is_empty() {
+            None
+        } else {
+            Some(rec.output_text)
+        },
+    })
+}
+
+#[tauri::command]
+async fn stop_submitted_task(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
     task_id: String,
 ) -> Result<ActionReply, String> {
-    let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut child) = tasks.remove(task_id.trim()) else {
+    let trimmed = task_id.trim();
+    if trimmed.starts_with("exec-") {
+        let mgr = get_or_init_execution_manager(&state, Some(&app))?;
+        let rec = mgr.cancel_execution(trimmed).await?;
+        let cancelled = rec.status == execution_types::ExecutionStatus::Cancelled;
         return Ok(ActionReply {
-            ok: false,
-            message: format!("Task {task_id} is not running or was not started in this desktop session."),
+            ok: true,
+            message: if cancelled {
+                format!("Cancelled execution {}.", rec.id)
+            } else {
+                format!("Execution {} already finished ({}).", rec.id, rec.status.as_str())
+            },
+        });
+    }
+    let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(mut child) = tasks.remove(trimmed) else {
+        return Ok(ActionReply {
+            ok: true,
+            message: format!("Task {task_id} is no longer running."),
         });
     };
     match child.try_wait() {
         Ok(Some(status)) => Ok(ActionReply {
-            ok: false,
+            ok: true,
             message: format!("Task {task_id} already exited (status: {status})."),
         }),
         Ok(None) => {
-            child
-                .kill()
-                .map_err(|e| format!("Failed to stop task {task_id}: {e}"))?;
+            execution_tools::kill_process_tree(child.id());
+            let _ = child.kill();
             let _ = child.wait();
             append_activity(
                 "recovery",
@@ -2963,6 +3248,11 @@ pub fn run() {
                     }))
                     .await;
             });
+            // Initialize authoritative execution manager & reconcile stale runs from prior crash/close.
+            let state = app.state::<AppState>();
+            if let Err(e) = get_or_init_execution_manager(&state, Some(app.handle())) {
+                log_event("WARN", &format!("Could not initialize execution manager on startup: {e}"));
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2980,6 +3270,13 @@ pub fn run() {
             run_workspace_command,
             submit_prompt,
             stop_submitted_task,
+            start_execution,
+            cancel_execution,
+            retry_execution,
+            continue_execution,
+            list_executions,
+            get_execution_detail,
+            list_execution_sessions,
             get_agents_snapshot,
             daemon_status,
             daemon_reconnect,
@@ -3054,16 +3351,23 @@ pub fn run() {
 
     app.run(|handle, event| {
         if matches!(event, tauri::RunEvent::Exit) {
-            log_event("INFO", "Shutting down daemon client and managed child processes");
+            log_event("INFO", "Shutting down execution harness, daemon client, and managed child processes");
             let state = handle.state::<AppState>();
+            let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let daemon = Arc::clone(&state.daemon);
             tauri::async_runtime::block_on(async move {
+                if let Some(mgr) = exec_mgr {
+                    mgr.shutdown_all().await;
+                }
                 daemon.disconnect().await;
             });
             cleanup_children(&state);
         }
     });
 }
+
+#[cfg(test)]
+mod execution_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@ use rusqlite::{Connection, params};
 use std::fs;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub fn configure_connection(conn: &Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -222,6 +222,76 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?1, ?2, ?3)",
             params![2, Utc::now().to_rfc3339(), "Knowledge graph nodes/edges and recoverable indexing jobs"],
+        )?;
+        tx.commit()?;
+    }
+
+    if current < 3 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS execution_runs (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                parent_execution_id TEXT,
+                project_id TEXT,
+                agent_id TEXT,
+                agent_role TEXT,
+                provider_id TEXT,
+                model_id TEXT,
+                mode TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                status TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                updated_at TEXT NOT NULL,
+                output_text TEXT NOT NULL DEFAULT '',
+                error_message TEXT,
+                stop_reason TEXT,
+                budget_json TEXT NOT NULL,
+                metrics_json TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_runs_session ON execution_runs(session_id, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_execution_runs_status ON execution_runs(status, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS execution_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                execution_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+                session_id TEXT NOT NULL,
+                agent_id TEXT,
+                event_type TEXT NOT NULL,
+                sequence_number INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                UNIQUE(execution_id, sequence_number)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_events_exec ON execution_events(execution_id, sequence_number ASC);
+            CREATE INDEX IF NOT EXISTS idx_execution_events_session ON execution_events(session_id, id DESC);
+
+            CREATE TABLE IF NOT EXISTS execution_agents (
+                id TEXT PRIMARY KEY,
+                execution_id TEXT NOT NULL REFERENCES execution_runs(id) ON DELETE CASCADE,
+                parent_agent_id TEXT,
+                role TEXT NOT NULL,
+                provider_id TEXT NOT NULL,
+                model_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT,
+                completed_at TEXT,
+                output_text TEXT NOT NULL DEFAULT '',
+                error_message TEXT,
+                metrics_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_execution_agents_exec ON execution_agents(execution_id, id ASC);",
+        )
+        .context("failed applying ALPHA MEMORY schema v3 (agent harness executions)")?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?1, ?2, ?3)",
+            params![3, Utc::now().to_rfc3339(), "Deterministic agent harness execution runs, events, and child agents"],
         )?;
         tx.commit()?;
     }

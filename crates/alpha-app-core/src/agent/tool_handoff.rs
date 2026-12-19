@@ -108,6 +108,13 @@ async fn execute_with_background_budget(
     )
     .ok_or_else(|| anyhow::anyhow!("Session transfer in progress; tool not accepted"))?;
     let mut work = tokio_util::task::AbortOnDropHandle::new(work);
+    let hard_timeout = Duration::from_secs(
+        alpha_env::var("ALPHA_TOOL_TIMEOUT_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(if foreground { 300 } else { 60 }),
+    );
     let reason = tokio::select! {
         biased;
         result = &mut work => return joined_tool(result),
@@ -118,6 +125,13 @@ async fn execute_with_background_budget(
             PROMPT_REASON.to_string()
         }
         _ = tokio::time::sleep(budget), if auto_background && !budget.is_zero() => automatic_handoff_reason(budget),
+        _ = tokio::time::sleep(hard_timeout), if !auto_background || budget.is_zero() => {
+            work.abort();
+            return Err(anyhow::anyhow!(
+                "Tool '{name}' exceeded hard timeout of {}s and was cancelled",
+                hard_timeout.as_secs()
+            ));
+        }
     };
     let info = crate::background::global()
         .adopt_with_options(&name, display_name, &session_id, true, false, work.detach())

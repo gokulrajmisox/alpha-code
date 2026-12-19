@@ -94,7 +94,7 @@ struct BuiltinProviderSpec {
     output_limit: usize,
 }
 
-const BUILTIN_PROVIDERS: [BuiltinProviderSpec; 11] = [
+const BUILTIN_PROVIDERS: [BuiltinProviderSpec; 14] = [
     BuiltinProviderSpec {
         id: "openai",
         name: "OpenAI / Codex",
@@ -271,6 +271,54 @@ const BUILTIN_PROVIDERS: [BuiltinProviderSpec; 11] = [
         context_window: 128_000,
         output_limit: 8_192,
     },
+    BuiltinProviderSpec {
+        id: "huggingface",
+        name: "Hugging Face Inference",
+        description: "OpenAI-compatible Hugging Face Inference Providers router",
+        protocol: "openai_compatible",
+        base_url: "https://router.huggingface.co/v1",
+        env_var: "HF_TOKEN",
+        local: false,
+        default_model: "meta-llama/Llama-3.3-70B-Instruct",
+        streaming: true,
+        tool_calling: false,
+        vision: false,
+        structured_output: false,
+        context_window: 128_000,
+        output_limit: 8_192,
+    },
+    BuiltinProviderSpec {
+        id: "zai",
+        name: "Z.AI GLM",
+        description: "Z.AI GLM coding & reasoning models (OpenAI-compatible)",
+        protocol: "openai_compatible",
+        base_url: "https://api.z.ai/api/paas/v4",
+        env_var: "ZAI_API_KEY",
+        local: false,
+        default_model: "glm-4.7",
+        streaming: true,
+        tool_calling: true,
+        vision: false,
+        structured_output: false,
+        context_window: 200_000,
+        output_limit: 16_384,
+    },
+    BuiltinProviderSpec {
+        id: "nararouter",
+        name: "NaraRouter",
+        description: "Configurable NaraRouter OpenAI-compatible gateway",
+        protocol: "openai_compatible",
+        base_url: "https://api.nararouter.com/v1",
+        env_var: "NARAROUTER_API_KEY",
+        local: false,
+        default_model: "auto",
+        streaming: true,
+        tool_calling: false,
+        vision: false,
+        structured_output: false,
+        context_window: 128_000,
+        output_limit: 8_192,
+    },
 ];
 
 pub fn load_custom_providers(path: &Path) -> Vec<CustomProviderConfig> {
@@ -336,12 +384,30 @@ pub fn build_provider_registry(alpha_home: &Path, legacy_secrets_path: &Path) ->
             || in_keyring
             || in_legacy
             || (has_auth_file && (spec.id == "anthropic" || spec.id == "openai"));
+        let base_url = match spec.id {
+            "ollama" => std::env::var("OLLAMA_HOST")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                .unwrap_or_else(|| spec.base_url.to_string()),
+            "lm_studio" => std::env::var("LM_STUDIO_BASE_URL")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                .unwrap_or_else(|| spec.base_url.to_string()),
+            "nararouter" => std::env::var("NARAROUTER_BASE_URL")
+                .ok()
+                .map(|v| v.trim().trim_end_matches('/').to_string())
+                .filter(|v| v.starts_with("http://") || v.starts_with("https://"))
+                .unwrap_or_else(|| spec.base_url.to_string()),
+            _ => spec.base_url.to_string(),
+        };
         entries.push(ProviderRegistryEntry {
             id: spec.id.to_string(),
             name: spec.name.to_string(),
             description: spec.description.to_string(),
             protocol: spec.protocol.to_string(),
-            base_url: spec.base_url.to_string(),
+            base_url,
             env_var: spec.env_var.to_string(),
             configured,
             local: spec.local,
@@ -540,7 +606,8 @@ mod tests {
         let entries = build_provider_registry(&dir, &dir.join("desktop-secrets.env"));
         for required in [
             "openai", "anthropic", "gemini", "deepseek", "mistral", "openrouter",
-            "ollama", "lm_studio", "groq", "together", "fireworks", "vllm-local",
+            "ollama", "lm_studio", "groq", "together", "fireworks",
+            "huggingface", "zai", "nararouter", "vllm-local",
         ] {
             assert!(entries.iter().any(|e| e.id == required), "missing {required}");
         }

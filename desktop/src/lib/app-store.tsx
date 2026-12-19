@@ -7,11 +7,15 @@ import type {
   AgentsSnapshot,
   AppRoute,
   AppSettings,
+  ExecutionEvent,
+  ExecutionRecord,
+  ExecutionSessionSummary,
   ProjectRecord,
   RuntimeOverview,
   ToastMessage,
   VisionStatus,
 } from "./types";
+import { isTerminalExecutionStatus } from "./types";
 
 export type SettingsSection =
   | "general"
@@ -50,6 +54,17 @@ interface AppStoreValue {
   setComposerPrefill: (value: string) => void;
   activeTaskId: string | null;
   setActiveTaskId: (id: string | null) => void;
+  activeSessionId: string;
+  setActiveSessionId: (id: string) => void;
+  newExecutionSession: () => string;
+  executions: ExecutionRecord[];
+  executionSessions: ExecutionSessionSummary[];
+  executionEvents: Record<string, ExecutionEvent[]>;
+  activeExecution: ExecutionRecord | null;
+  upsertExecution: (rec: ExecutionRecord) => void;
+  refreshExecutions: () => Promise<void>;
+  selectedExecutionId: string | null;
+  setSelectedExecutionId: (id: string | null) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
   onboardingOpen: boolean;
@@ -86,7 +101,25 @@ const AppStoreContext = createContext<AppStoreValue | null>(null);
 const ONBOARDING_KEY = "alpha-desktop-onboarding-dismissed";
 const READ_IDS_KEY = "alpha-desktop-read-activity-ids";
 const LAST_PROJECT_KEY = "alpha-desktop-last-project-id";
+const ACTIVE_SESSION_KEY = "alpha-desktop-active-session-id";
+const MAX_BUFFERED_EVENTS_PER_EXEC = 300;
 const VALID_ROUTES: AppRoute[] = ["home", "projects", "workspace", "agents", "vision", "memory", "product", "activity", "settings"];
+
+function createSessionId(): string {
+  return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function loadOrCreateSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(ACTIVE_SESSION_KEY);
+    if (existing && existing.trim()) return existing;
+    const created = createSessionId();
+    window.localStorage.setItem(ACTIVE_SESSION_KEY, created);
+    return created;
+  } catch {
+    return createSessionId();
+  }
+}
 
 function routeFromLocation(): AppRoute {
   try {
@@ -124,6 +157,11 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [projectsModalRequest, setProjectsModalRequest] = useState<"create" | "import" | null>(null);
   const [composerPrefill, setComposerPrefill] = useState("");
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionIdState] = useState<string>(loadOrCreateSessionId);
+  const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
+  const [executionSessions, setExecutionSessions] = useState<ExecutionSessionSummary[]>([]);
+  const [executionEvents, setExecutionEvents] = useState<Record<string, ExecutionEvent[]>>({});
+  const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
 
@@ -279,6 +317,63 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [persistReadIds, pushToast]);
 
+  const setActiveSessionId = useCallback((id: string) => {
+    setActiveSessionIdState(id);
+    try {
+      window.localStorage.setItem(ACTIVE_SESSION_KEY, id);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const newExecutionSession = useCallback(() => {
+    const id = createSessionId();
+    setActiveSessionId(id);
+    return id;
+  }, [setActiveSessionId]);
+
+  const upsertExecution = useCallback((rec: ExecutionRecord) => {
+    setExecutions((prev) => {
+      const idx = prev.findIndex((item) => item.id === rec.id);
+      if (idx === -1) return [rec, ...prev].slice(0, 200);
+      const existing = prev[idx];
+      // Enforce immutable terminal state on frontend mirror too.
+      if (isTerminalExecutionStatus(existing.status) && !isTerminalExecutionStatus(rec.status)) {
+        return prev;
+      }
+      const next = prev.slice();
+      next[idx] = rec;
+      return next;
+    });
+  }, []);
+
+  const refreshExecutions = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const [list, sessions] = await Promise.all([
+        alphaIpc.listExecutions(null, 150),
+        alphaIpc.listExecutionSessions(50),
+      ]);
+      setExecutions(list);
+      setExecutionSessions(sessions);
+    } catch {
+      // keep existing state cleanly
+    }
+  }, []);
+
+  const activeExecution = useMemo(() => {
+    return (
+      executions.find(
+        (e) => e.session_id === activeSessionId && !isTerminalExecutionStatus(e.status)
+      ) ?? null
+    );
+  }, [executions, activeSessionId]);
+
+  // Keep legacy activeTaskId strictly synchronized with authoritative backend state.
+  useEffect(() => {
+    setActiveTaskId(activeExecution?.id ?? null);
+  }, [activeExecution]);
+
   const refreshSettings = useCallback(async () => {
     try {
       const s = await alphaIpc.getSettings();
@@ -298,11 +393,15 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         alphaIpc.getAgentsSnapshot(),
         alphaIpc.listActivity(250),
         alphaIpc.getSettings(),
-      ]).then(([proj, ag, act, set]) => {
+        isTauriRuntime() ? alphaIpc.listExecutions(null, 150) : Promise.resolve([]),
+        isTauriRuntime() ? alphaIpc.listExecutionSessions(50) : Promise.resolve([]),
+      ]).then(([proj, ag, act, set, execs, execSessions]) => {
         setProjects(proj);
         setAgents(ag);
         setActivity(act);
         setSettings(set);
+        setExecutions(execs);
+        setExecutionSessions(execSessions);
         if (isTauriRuntime() && !themeSyncedRef.current && set.theme) {
           themeSyncedRef.current = true;
           setThemeMode(set.theme);
@@ -376,6 +475,86 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     };
   }, [refreshAgents, refreshActivity]);
 
+  // Authoritative event-driven execution updates (zero polling, bounded buffer).
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen<ExecutionEvent>("alpha://execution-event", (msg) => {
+      const ev = msg.payload;
+      if (!ev || !ev.execution_id) return;
+      setExecutionEvents((prev) => {
+        const list = prev[ev.execution_id] ?? [];
+        if (list.some((item) => item.sequence_number === ev.sequence_number)) {
+          return prev;
+        }
+        const nextList = [...list, ev].slice(-MAX_BUFFERED_EVENTS_PER_EXEC);
+        return { ...prev, [ev.execution_id]: nextList };
+      });
+
+      const stage = typeof ev.payload?.stage === "string" ? ev.payload.stage : undefined;
+      const delta = typeof ev.payload?.delta === "string" ? ev.payload.delta : undefined;
+      const outOverride =
+        typeof ev.payload?.output_text === "string" ? ev.payload.output_text : undefined;
+      const errMsg = typeof ev.payload?.error === "string" ? ev.payload.error : undefined;
+      const stopReason =
+        typeof ev.payload?.stop_reason === "string" ? ev.payload.stop_reason : undefined;
+      const warningsArr = Array.isArray(ev.payload?.warnings)
+        ? ev.payload.warnings.filter((w): w is string => typeof w === "string")
+        : undefined;
+      const metricsRaw = ev.payload?.metrics as ExecutionRecord["metrics"] | undefined;
+
+      setExecutions((prev) => {
+        const idx = prev.findIndex((item) => item.id === ev.execution_id);
+        if (idx === -1) {
+          // Fetch full record once when we observe an event for an unknown execution.
+          void refreshExecutions();
+          return prev;
+        }
+        const curr = prev[idx];
+        // Terminal states are strictly immutable.
+        if (isTerminalExecutionStatus(curr.status) && !isTerminalExecutionStatus(ev.status)) {
+          return prev;
+        }
+        const next = prev.slice();
+        next[idx] = {
+          ...curr,
+          status: isTerminalExecutionStatus(curr.status) ? curr.status : ev.status,
+          stage_label: stage ?? curr.stage_label,
+          updated_at: ev.timestamp,
+          completed_at: isTerminalExecutionStatus(ev.status)
+            ? curr.completed_at ?? ev.timestamp
+            : curr.completed_at,
+          output_text:
+            outOverride !== undefined
+              ? outOverride
+              : delta !== undefined
+                ? curr.output_text + delta
+                : curr.output_text,
+          error_message: errMsg ?? curr.error_message,
+          stop_reason: stopReason ?? curr.stop_reason,
+          warnings: warningsArr && warningsArr.length > 0 ? warningsArr : curr.warnings,
+          metrics: metricsRaw ?? curr.metrics,
+        };
+        return next;
+      });
+
+      if (isTerminalExecutionStatus(ev.status)) {
+        void refreshExecutions();
+        void refreshActivity();
+      }
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [refreshExecutions, refreshActivity]);
+
   const openProject = useCallback(
     (projectId: string) => {
       setActiveProjectId(projectId);
@@ -429,6 +608,17 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setComposerPrefill,
       activeTaskId,
       setActiveTaskId,
+      activeSessionId,
+      setActiveSessionId,
+      newExecutionSession,
+      executions,
+      executionSessions,
+      executionEvents,
+      activeExecution,
+      upsertExecution,
+      refreshExecutions,
+      selectedExecutionId,
+      setSelectedExecutionId,
       commandPaletteOpen,
       setCommandPaletteOpen,
       onboardingOpen,
@@ -472,6 +662,16 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       requestProjectsModal,
       composerPrefill,
       activeTaskId,
+      activeSessionId,
+      setActiveSessionId,
+      newExecutionSession,
+      executions,
+      executionSessions,
+      executionEvents,
+      activeExecution,
+      upsertExecution,
+      refreshExecutions,
+      selectedExecutionId,
       commandPaletteOpen,
       onboardingOpen,
       handleSetOnboardingOpen,

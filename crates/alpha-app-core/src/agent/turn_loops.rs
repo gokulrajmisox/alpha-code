@@ -56,6 +56,32 @@ impl Agent {
         let mut consecutive_malformed_tool_rounds = 0u32;
         let mut receipts = super::streaming::ToolReceipts::default();
         let mut network_recovery = crate::network_retry::NetworkRecoveryTracker::new();
+        let turn_started = Instant::now();
+        let mut loop_iterations = 0usize;
+        let max_iterations = alpha_env::var("ALPHA_MAX_ITERATIONS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(20);
+        let max_tool_calls = alpha_env::var("ALPHA_MAX_TOOL_CALLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(40);
+        let max_identical_tool_calls = alpha_env::var("ALPHA_MAX_IDENTICAL_TOOL_CALLS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|v| *v > 0)
+            .unwrap_or(3);
+        let max_execution_duration = Duration::from_secs(
+            alpha_env::var("ALPHA_EXECUTION_TIMEOUT_SECS")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|v| *v > 0)
+                .unwrap_or(15 * 60),
+        );
+        let mut last_tool_signature: Option<(String, String)> = None;
+        let mut identical_tool_streak = 0u32;
 
         'turn_loop: loop {
             self.ensure_creation_policy_provider()?;
@@ -65,6 +91,18 @@ impl Agent {
             if self.is_graceful_shutdown() {
                 logging::info("Cancel observed at turn-loop head - not starting another request");
                 break;
+            }
+            if turn_started.elapsed() >= max_execution_duration {
+                anyhow::bail!(
+                    "Execution timed out after {}s (budget ALPHA_EXECUTION_TIMEOUT_SECS)",
+                    max_execution_duration.as_secs()
+                );
+            }
+            loop_iterations += 1;
+            if loop_iterations > max_iterations {
+                anyhow::bail!(
+                    "Execution exceeded maximum agent iterations ({max_iterations}; ALPHA_MAX_ITERATIONS)"
+                );
             }
             if let Some(block) = self.session.migration_lease_block() {
                 logging::info(&format!(
@@ -1143,6 +1181,11 @@ impl Agent {
             ));
 
             turn_tool_calls += tool_calls.len();
+            if turn_tool_calls > max_tool_calls {
+                anyhow::bail!(
+                    "Execution exceeded maximum tool calls ({max_tool_calls}; ALPHA_MAX_TOOL_CALLS)"
+                );
+            }
             let used_batch = tool_calls.iter().any(|tc| tc.name == "batch");
             sequential_single_tool_rounds = Self::update_sequential_tool_rounds(
                 sequential_single_tool_rounds,
@@ -1215,6 +1258,30 @@ impl Agent {
                 // bound in handle_malformed_tool_round below.
                 executed_valid_call = true;
                 self.validate_tool_allowed(&tc.name)?;
+                let sig = (
+                    tc.name.clone(),
+                    serde_json::to_string(&tc.input).unwrap_or_default(),
+                );
+                if last_tool_signature.as_ref() == Some(&sig) {
+                    identical_tool_streak = identical_tool_streak.saturating_add(1);
+                } else {
+                    last_tool_signature = Some(sig);
+                    identical_tool_streak = 1;
+                }
+                if identical_tool_streak >= max_identical_tool_calls {
+                    anyhow::bail!(
+                        "Loop protection triggered: tool '{}' was called {} consecutive times with identical arguments",
+                        tc.name,
+                        identical_tool_streak
+                    );
+                }
+                if turn_started.elapsed() >= max_execution_duration {
+                    anyhow::bail!(
+                        "Execution timed out after {}s before tool '{}'",
+                        max_execution_duration.as_secs(),
+                        tc.name
+                    );
+                }
 
                 // SDK didn't execute this tool, run it locally
                 if print_output {

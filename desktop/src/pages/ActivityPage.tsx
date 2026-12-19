@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   Activity,
@@ -13,7 +13,8 @@ import {
 } from "lucide-react";
 import { Button, EmptyState, PageHeader, Select, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
-import type { ActivityEventType } from "../lib/types";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
+import type { ActivityEventType, ExecutionDetail } from "../lib/types";
 import { formatRelativeTime } from "../lib/utils";
 
 function iconForEvent(type: ActivityEventType) {
@@ -39,11 +40,38 @@ function iconForEvent(type: ActivityEventType) {
 }
 
 export default function ActivityPage() {
-  const { activity, refreshActivity } = useAppStore();
+  const {
+    activity,
+    refreshActivity,
+    executions,
+    refreshExecutions,
+    selectedExecutionId,
+    setSelectedExecutionId,
+  } = useAppStore();
   const [projectFilter, setProjectFilter] = useState("all");
   const [agentFilter, setAgentFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
+  const [selectedDetail, setSelectedDetail] = useState<ExecutionDetail | null>(null);
   const parentRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!selectedExecutionId || !isTauriRuntime()) {
+      setSelectedDetail(null);
+      return;
+    }
+    let cancelled = false;
+    void alphaIpc
+      .getExecutionDetail(selectedExecutionId)
+      .then((d) => {
+        if (!cancelled) setSelectedDetail(d);
+      })
+      .catch(() => {
+        if (!cancelled) setSelectedDetail(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedExecutionId]);
 
   const projectNames = useMemo(
     () => Array.from(new Set(activity.map((a) => a.project_name).filter(Boolean) as string[])),
@@ -77,12 +105,89 @@ export default function ActivityPage() {
         title="Activity"
         description="Chronological log of workspace actions, agent assignments, checks, and recovery events."
         actions={
-          <Button variant="secondary" size="sm" onClick={() => void refreshActivity()}>
+          <Button
+            variant="secondary"
+            size="sm"
+            onClick={() => {
+              void refreshActivity();
+              void refreshExecutions();
+            }}
+          >
             <RefreshCw className="h-3 w-3" aria-hidden="true" />
             Refresh
           </Button>
         }
       />
+
+      {/* Persisted Execution Runs Timeline */}
+      {executions.length > 0 && (
+        <section className="mb-8 border-t border-[var(--border)] pt-4" aria-label="Execution history">
+          <div className="mb-3 flex items-center justify-between">
+            <span className="type-eyebrow">Executions ({executions.length})</span>
+            {selectedExecutionId && (
+              <button
+                type="button"
+                onClick={() => setSelectedExecutionId(null)}
+                className="font-mono text-[11px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Clear filter
+              </button>
+            )}
+          </div>
+          <div className="max-h-56 divide-y divide-[var(--border-subtle)] overflow-y-auto border-y border-[var(--border-subtle)]">
+            {executions.slice(0, 25).map((ex) => {
+              const active = ex.id === selectedExecutionId;
+              const tone =
+                ex.status === "COMPLETED"
+                  ? "success"
+                  : ex.status === "FAILED" || ex.status === "TIMED_OUT"
+                    ? "error"
+                    : ex.status === "CANCELLED" || ex.status === "BUDGET_EXCEEDED"
+                      ? "warning"
+                      : "neutral";
+              return (
+                <button
+                  key={ex.id}
+                  type="button"
+                  onClick={() => setSelectedExecutionId(active ? null : ex.id)}
+                  className={`flex w-full items-center justify-between gap-4 px-2 py-2 text-left transition-colors cursor-pointer ${
+                    active ? "bg-[var(--bg-elevated)]" : "hover:bg-[var(--bg-surface)]"
+                  }`}
+                >
+                  <div className="min-w-0">
+                    <p className="truncate text-[13px] text-[var(--text-primary)]">{ex.prompt}</p>
+                    <p className="font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                      {ex.id} · {ex.provider_id ?? "—"} / {ex.model_id ?? "—"} · {ex.metrics.iterations} iter · {ex.metrics.tool_calls} tools
+                    </p>
+                  </div>
+                  <StatusBadge tone={tone} dot>{ex.status}</StatusBadge>
+                </button>
+              );
+            })}
+          </div>
+          {selectedDetail && (
+            <div className="mt-3 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 font-mono text-[11px]">
+              <div className="mb-2 flex items-center justify-between text-[var(--text-primary)]">
+                <span>Events for {selectedDetail.execution.id}</span>
+                <span className="text-[var(--text-tertiary)]">{selectedDetail.events.length} persisted</span>
+              </div>
+              <div className="max-h-48 space-y-1 overflow-y-auto text-[var(--text-secondary)]">
+                {selectedDetail.events.map((ev) => (
+                  <div key={`${ev.execution_id}-${ev.sequence_number}`} className="flex items-baseline justify-between gap-3">
+                    <span className="truncate">
+                      #{ev.sequence_number} {ev.event_type}
+                      {ev.agent_id ? ` [${ev.agent_id}]` : ""}
+                    </span>
+                    <span className="shrink-0 text-[var(--text-tertiary)]">
+                      {new Date(ev.timestamp).toLocaleTimeString()}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Minimal Inline Filter Bar */}
       <div className="mb-6 flex flex-wrap gap-2">

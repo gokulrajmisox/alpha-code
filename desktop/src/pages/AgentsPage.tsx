@@ -38,8 +38,10 @@ export default function AgentsPage() {
   const {
     agents,
     settings,
+    executions,
     selectedAgentId: selectedId,
     setSelectedAgentId: setSelectedId,
+    setSelectedExecutionId,
     refreshAgents,
     pushToast,
     askConfirm,
@@ -196,24 +198,69 @@ export default function AgentsPage() {
       />
 
       {list.length === 0 ? (
-        <EmptyState
-          icon={<Bot className="h-4 w-4" aria-hidden="true" />}
-          title={
-            agents?.connection === "offline"
-              ? "Runtime disconnected"
-              : "No active agent sessions"
-          }
-          description={
-            agents?.connection === "offline"
-              ? "Launch inside the Tauri desktop shell to stream live swarm state from ~/.alpha/state/swarm/."
-              : "Start a task from Home to dispatch an orchestrator and worker agents here."
-          }
-          action={
-            <Button variant="primary" onClick={() => setRoute("home")}>
-              Go to Home
-            </Button>
-          }
-        />
+        <div className="space-y-6">
+          <EmptyState
+            icon={<Bot className="h-4 w-4" aria-hidden="true" />}
+            title={
+              agents?.connection === "offline"
+                ? "Runtime disconnected"
+                : "No active agent sessions"
+            }
+            description={
+              agents?.connection === "offline"
+                ? "Launch inside the Tauri desktop shell to stream live swarm state from ~/.alpha/state/swarm/."
+                : "Start a task from Home to dispatch an orchestrator and worker agents here."
+            }
+            action={
+              <Button variant="primary" onClick={() => setRoute("home")}>
+                Go to Home
+              </Button>
+            }
+          />
+          {executions.length > 0 && (
+            <section className="border-t border-[var(--border)] pt-4" aria-label="Harness executions">
+              <div className="mb-3 flex items-center justify-between">
+                <span className="type-eyebrow">Recent harness executions ({executions.length})</span>
+              </div>
+              <div className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                {executions.slice(0, 8).map((ex) => (
+                  <button
+                    key={ex.id}
+                    type="button"
+                    onClick={() => {
+                      setSelectedExecutionId(ex.id);
+                      setRoute("activity");
+                    }}
+                    className="flex w-full items-center justify-between gap-4 px-2 py-2.5 text-left hover:bg-[var(--bg-surface)] cursor-pointer transition-colors"
+                  >
+                    <span className="min-w-0">
+                      <span className="block truncate text-[13px] font-medium text-[var(--text-primary)]">
+                        {ex.prompt}
+                      </span>
+                      <span className="block truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                        {ex.agent_role ?? "executor"} · {ex.provider_id ?? "—"} / {ex.model_id ?? "—"} · {ex.stage_label}
+                      </span>
+                    </span>
+                    <StatusBadge
+                      tone={
+                        ex.status === "COMPLETED"
+                          ? "success"
+                          : ex.status === "FAILED" || ex.status === "TIMED_OUT"
+                            ? "error"
+                            : ex.status === "CANCELLED" || ex.status === "BUDGET_EXCEEDED"
+                              ? "warning"
+                              : "neutral"
+                      }
+                      dot
+                    >
+                      {ex.status}
+                    </StatusBadge>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+        </div>
       ) : (
         <AnimatedContent className="grid grid-cols-1 gap-8 lg:grid-cols-[minmax(0,1fr)_316px]">
           {/* Engineering Execution Timeline (no nested card soup) */}

@@ -289,6 +289,140 @@ export interface PromptSubmitResult {
   output_preview: string | null;
 }
 
+// =====================================================================
+// DETERMINISTIC AGENT HARNESS EXECUTION TYPES
+// =====================================================================
+
+export type ExecutionStatus =
+  | "CREATED"
+  | "QUEUED"
+  | "INITIALIZING"
+  | "RUNNING"
+  | "THINKING"
+  | "TOOL_CALLING"
+  | "WAITING_FOR_TOOL"
+  | "FINALIZING"
+  | "COMPLETED"
+  | "FAILED"
+  | "CANCELLED"
+  | "TIMED_OUT"
+  | "BUDGET_EXCEEDED";
+
+export function isTerminalExecutionStatus(status: ExecutionStatus): boolean {
+  return (
+    status === "COMPLETED" ||
+    status === "FAILED" ||
+    status === "CANCELLED" ||
+    status === "TIMED_OUT" ||
+    status === "BUDGET_EXCEEDED"
+  );
+}
+
+export interface ExecutionBudget {
+  max_iterations: number;
+  max_tool_calls: number;
+  max_parallel_agents: number;
+  tool_timeout_secs: number;
+  model_timeout_secs: number;
+  total_timeout_secs: number;
+  max_retries: number;
+  max_consecutive_identical_tool_calls: number;
+  max_no_progress_rounds: number;
+  max_delegation_depth: number;
+}
+
+export interface ExecutionMetrics {
+  iterations: number;
+  tool_calls: number;
+  retries: number;
+  input_tokens: number;
+  output_tokens: number;
+  elapsed_ms: number;
+  agents_spawned: number;
+  identical_tool_streak: number;
+}
+
+export interface ExecutionRecord {
+  id: string;
+  session_id: string;
+  parent_execution_id: string | null;
+  project_id: string | null;
+  agent_id: string | null;
+  agent_role: string | null;
+  provider_id: string | null;
+  model_id: string | null;
+  mode: string;
+  prompt: string;
+  status: ExecutionStatus;
+  stage_label: string;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+  output_text: string;
+  error_message: string | null;
+  stop_reason: string | null;
+  budget: ExecutionBudget;
+  metrics: ExecutionMetrics;
+  warnings: string[];
+  deduplicated: boolean;
+}
+
+export interface ExecutionEvent {
+  execution_id: string;
+  session_id: string;
+  agent_id: string | null;
+  event_type: string;
+  sequence_number: number;
+  timestamp: string;
+  status: ExecutionStatus;
+  payload: Record<string, unknown>;
+}
+
+export interface ExecutionAgentRecord {
+  id: string;
+  execution_id: string;
+  parent_agent_id: string | null;
+  role: string;
+  provider_id: string;
+  model_id: string;
+  status: ExecutionStatus;
+  started_at: string | null;
+  completed_at: string | null;
+  output_text: string;
+  error_message: string | null;
+  metrics: ExecutionMetrics;
+}
+
+export interface ExecutionDetail {
+  execution: ExecutionRecord;
+  events: ExecutionEvent[];
+  agents: ExecutionAgentRecord[];
+}
+
+export interface ExecutionSessionSummary {
+  session_id: string;
+  last_prompt: string;
+  last_status: string;
+  last_updated_at: string;
+  execution_count: number;
+  active_count: number;
+}
+
+export interface StartExecutionInput {
+  session_id?: string | null;
+  prompt: string;
+  project_id?: string | null;
+  provider_id?: string | null;
+  model?: string | null;
+  mode?: string | null;
+  agent_profile_id?: string | null;
+  multi_agent?: boolean;
+  attachments?: string[];
+  budget_override?: Partial<ExecutionBudget> | null;
+  client_request_id?: string | null;
+}
+
 export interface VisionApprovalPrompt {
   ticket_id: number;
   action_summary: string;

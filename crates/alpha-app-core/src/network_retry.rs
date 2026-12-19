@@ -16,6 +16,18 @@ pub const WAITING_FOR_NETWORK_PHASE_PREFIX: &str = "waiting for network";
 /// pooled socket, or a provider-specific outage). Offline waits do not consume
 /// this budget and reset it once connectivity returns.
 pub const MAX_ONLINE_NETWORK_RETRIES: u32 = 3;
+/// Maximum wall-clock duration to pause waiting for offline connectivity before
+/// surfacing an explicit failure instead of stalling indefinitely.
+pub const DEFAULT_MAX_OFFLINE_WAIT_SECS: u64 = 120;
+
+fn max_offline_wait_duration() -> Duration {
+    alpha_env::var("ALPHA_MAX_OFFLINE_WAIT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
+        .unwrap_or_else(|| Duration::from_secs(DEFAULT_MAX_OFFLINE_WAIT_SECS))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NetworkWaitPlan {
@@ -445,9 +457,17 @@ impl NetworkRecoveryTracker {
             );
             keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+            let offline_deadline = tokio::time::Instant::now() + max_offline_wait_duration();
             let mut changes = NetworkChanges::new();
             loop {
-                let wait_fut = changes.wait(delay);
+                let now = tokio::time::Instant::now();
+                if now >= offline_deadline {
+                    return NetworkRecoveryOutcome::OnlineRetryBudgetExhausted {
+                        max: MAX_ONLINE_NETWORK_RETRIES,
+                    };
+                }
+                let remaining = offline_deadline.saturating_duration_since(now);
+                let wait_fut = changes.wait(delay.min(remaining));
                 tokio::pin!(wait_fut);
                 let changed_early = loop {
                     tokio::select! {

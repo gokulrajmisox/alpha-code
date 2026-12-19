@@ -145,6 +145,51 @@ export const alphaIpc = {
     return invoke<{ ok: boolean; message: string }>("stop_submitted_task", { taskId });
   },
 
+  async startExecution(
+    input: import("./types").StartExecutionInput
+  ): Promise<import("./types").ExecutionRecord> {
+    requireTauri();
+    return invoke("start_execution", { input });
+  },
+
+  async cancelExecution(executionId: string): Promise<import("./types").ExecutionRecord> {
+    requireTauri();
+    return invoke("cancel_execution", { executionId });
+  },
+
+  async retryExecution(executionId: string): Promise<import("./types").ExecutionRecord> {
+    requireTauri();
+    return invoke("retry_execution", { executionId });
+  },
+
+  async continueExecution(
+    executionId: string,
+    followUp?: string
+  ): Promise<import("./types").ExecutionRecord> {
+    requireTauri();
+    return invoke("continue_execution", { executionId, followUp: followUp ?? null });
+  },
+
+  async listExecutions(
+    sessionId?: string | null,
+    limit = 100
+  ): Promise<import("./types").ExecutionRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_executions", { sessionId: sessionId ?? null, limit });
+  },
+
+  async getExecutionDetail(executionId: string): Promise<import("./types").ExecutionDetail> {
+    requireTauri();
+    return invoke("get_execution_detail", { executionId });
+  },
+
+  async listExecutionSessions(
+    limit = 50
+  ): Promise<import("./types").ExecutionSessionSummary[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_execution_sessions", { limit });
+  },
+
   async getAgentsSnapshot(): Promise<AgentsSnapshot> {
     if (!isTauriRuntime()) {
       return {

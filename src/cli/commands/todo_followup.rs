@@ -10,18 +10,25 @@ pub(super) fn run_command_auto_poke_enabled() -> bool {
     !matches!(value.as_str(), "0" | "false" | "off" | "no")
 }
 
+pub(super) const DEFAULT_RUN_AUTO_POKE_MAX_TURNS: usize = 20;
+
 pub(super) fn run_command_auto_poke_max_turns() -> Option<usize> {
     let Ok(value) = alpha_env::var("ALPHA_RUN_AUTO_POKE_MAX_TURNS") else {
-        return None;
+        return Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS);
     };
     match value.trim().parse::<usize>() {
-        Ok(0) => None,
+        Ok(0) => {
+            crate::logging::warn(&format!(
+                "ALPHA_RUN_AUTO_POKE_MAX_TURNS=0 would allow unbounded loops; clamping to default {DEFAULT_RUN_AUTO_POKE_MAX_TURNS}"
+            ));
+            Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS)
+        }
         Ok(limit) => Some(limit),
         Err(error) => {
             crate::logging::warn(&format!(
-                "Ignoring invalid ALPHA_RUN_AUTO_POKE_MAX_TURNS: {error}"
+                "Ignoring invalid ALPHA_RUN_AUTO_POKE_MAX_TURNS: {error}; defaulting to {DEFAULT_RUN_AUTO_POKE_MAX_TURNS}"
             ));
-            None
+            Some(DEFAULT_RUN_AUTO_POKE_MAX_TURNS)
         }
     }
 }

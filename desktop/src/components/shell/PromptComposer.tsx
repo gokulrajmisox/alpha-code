@@ -318,13 +318,14 @@ export function PromptComposer({
   const agentLabel = selectedAgent ? selectedAgent.label : "Auto";
 
   const activeMode = MODE_OPTIONS.find((m) => m.id === mode) ?? MODE_OPTIONS[0];
-  const runtimeReady = isTauriRuntime() && Boolean(overview?.alpha_binary_path);
+  const hasAnyProvider = (settings?.providers ?? []).some((p) => p.configured || p.local);
+  const runtimeReady = isTauriRuntime() && (Boolean(overview?.alpha_binary_path) || hasAnyProvider);
   const canSubmit = Boolean(prompt.trim()) && runtimeReady && !submitting;
 
   const disabledReason = !isTauriRuntime()
     ? "Desktop bridge offline — launch via Tauri to dispatch tasks."
-    : !overview?.alpha_binary_path
-      ? "`alpha` binary not detected on PATH — build it from source to dispatch tasks."
+    : !runtimeReady
+      ? "Configure a provider key in Settings, start Ollama, or build `alpha` to dispatch tasks."
       : null;
 
   const handlePickAttachments = async () => {

@@ -1,12 +1,14 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, FolderGit2, FolderPlus, Plus } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
 import { AlphaMark } from "../components/brand/AlphaMark";
 import { LatticeLoader } from "../components/react-bits";
+import { ExecutionPanel } from "../components/shell/ExecutionPanel";
 import { PromptComposer, type ComposerAttachment } from "../components/shell/PromptComposer";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
 import type { ExecutionMode } from "../lib/types";
+import { isTerminalExecutionStatus } from "../lib/types";
 import { formatRelativeTime } from "../lib/utils";
 
 const DRAFT_KEY = "alpha-desktop-prompt-draft";
@@ -66,7 +68,16 @@ export default function HomePage() {
     setComposerPrefill,
     activeTaskId,
     setActiveTaskId,
-    refreshAll,
+    activeSessionId,
+    setActiveSessionId,
+    newExecutionSession,
+    executions,
+    executionSessions,
+    activeExecution,
+    upsertExecution,
+    refreshExecutions,
+    setSelectedExecutionId,
+    refreshActivity,
     pushToast,
   } = useAppStore();
 
@@ -120,6 +131,11 @@ export default function HomePage() {
   const runningAgents =
     agents?.agents.filter((a) => a.status === "working" || a.status === "waiting_approval") ?? [];
 
+  const sessionExecutions = useMemo(
+    () => executions.filter((e) => e.session_id === activeSessionId),
+    [executions, activeSessionId]
+  );
+
   const handleSuggestionClick = (qa: (typeof SUGGESTED_ACTIONS)[number]) => {
     setPrompt(qa.prompt);
     textareaRef.current?.focus();
@@ -147,24 +163,42 @@ export default function HomePage() {
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
-      const res = await alphaIpc.submitPrompt({
+      const matchedProvider = (settings?.providers ?? []).find(
+        (p) => p.default_model === selectedModel || p.id === selectedModel
+      );
+      const rec = await alphaIpc.startExecution({
+        session_id: activeSessionId,
         prompt: trimmed,
         project_id: selectedProjectId || null,
+        provider_id: matchedProvider?.id ?? (settings?.default_provider || null),
         model: selectedModel || null,
         mode,
         attachments: attachments.map((a) => a.path ?? a.name),
       });
-      if (res.accepted) {
-        setPrompt("");
-        setAttachments([]);
-        if (res.task_id) setActiveTaskId(res.task_id);
-        pushToast({ title: "Task started", description: res.message, tone: "success" });
-        await refreshAll();
-        if (selectedProjectId) openProject(selectedProjectId);
-        else setRoute("agents");
+      upsertExecution(rec);
+      setPrompt("");
+      setAttachments([]);
+      if (rec.deduplicated) {
+        pushToast({
+          title: "Duplicate submission suppressed",
+          description: `Tracking existing execution ${rec.id}.`,
+          tone: "info",
+        });
+      } else if (rec.status === "FAILED") {
+        setActiveTaskId(null);
+        pushToast({
+          title: "Execution could not start",
+          description: rec.error_message ?? "Initialization failed.",
+          tone: "error",
+        });
       } else {
-        pushToast({ title: "Could not start task", description: res.message, tone: "warning" });
+        pushToast({
+          title: "Execution started",
+          description: `${rec.id} · ${rec.stage_label}`,
+          tone: "success",
+        });
       }
+      void refreshActivity();
     } catch (err) {
       pushToast({ title: "Could not submit prompt", description: String(err), tone: "error" });
     } finally {
@@ -172,23 +206,57 @@ export default function HomePage() {
     }
   };
 
-  const handleStop = async () => {
-    if (!activeTaskId) {
+  const handleStop = async (targetId?: string) => {
+    const execId = targetId ?? activeExecution?.id ?? activeTaskId;
+    if (!execId) {
       setSubmitting(false);
+      setActiveTaskId(null);
       return;
     }
     try {
-      const res = await alphaIpc.stopSubmittedTask(activeTaskId);
-      if (res.ok) setActiveTaskId(null);
+      const rec = await alphaIpc.cancelExecution(execId);
+      upsertExecution(rec);
+      if (isTerminalExecutionStatus(rec.status)) {
+        setActiveTaskId(null);
+      }
       pushToast({
-        title: res.ok ? "Task stopped" : "Stop unavailable",
-        description: res.message,
-        tone: res.ok ? "info" : "warning",
+        title: rec.status === "CANCELLED" ? "Execution cancelled" : `Execution ${rec.status}`,
+        description: rec.error_message ?? rec.stage_label,
+        tone: rec.status === "CANCELLED" ? "info" : "warning",
       });
-      await refreshAll();
+      await refreshExecutions();
+      void refreshActivity();
     } catch (err) {
-      pushToast({ title: "Failed to stop task", description: String(err), tone: "error" });
+      // Never trap the Stop button on a stale/missing ID: resync with backend truth.
+      setActiveTaskId(null);
+      await refreshExecutions();
+      pushToast({ title: "Failed to stop execution", description: String(err), tone: "error" });
     }
+  };
+
+  const handleRetry = async (execId: string) => {
+    try {
+      const rec = await alphaIpc.retryExecution(execId);
+      upsertExecution(rec);
+      pushToast({ title: "Retrying prompt", description: rec.id, tone: "info" });
+    } catch (err) {
+      pushToast({ title: "Retry failed", description: String(err), tone: "error" });
+    }
+  };
+
+  const handleContinue = async (execId: string) => {
+    try {
+      const rec = await alphaIpc.continueExecution(execId);
+      upsertExecution(rec);
+      pushToast({ title: "Continuing execution", description: rec.id, tone: "info" });
+    } catch (err) {
+      pushToast({ title: "Continue failed", description: String(err), tone: "error" });
+    }
+  };
+
+  const handleViewActivity = (execId: string) => {
+    setSelectedExecutionId(execId);
+    setRoute("activity");
   };
 
   return (
@@ -229,6 +297,48 @@ export default function HomePage() {
               />
             </div>
           )}
+        </AnimatedContent>
+
+        {/* Conversation Executions Stream (real backend state & events) */}
+        <AnimatedContent delay={0.03}>
+          {(executionSessions.length > 0 || sessionExecutions.length > 0) && (
+            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {executionSessions.slice(0, 4).map((sess) => {
+                  const selected = sess.session_id === activeSessionId;
+                  return (
+                    <button
+                      key={sess.session_id}
+                      type="button"
+                      onClick={() => setActiveSessionId(sess.session_id)}
+                      className={`rounded-[var(--radius-sm)] border px-2 py-0.5 font-mono text-[10.5px] cursor-pointer transition-colors ${
+                        selected
+                          ? "border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                          : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {sess.last_prompt.slice(0, 22)}{sess.active_count > 0 ? " · live" : ""}
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                onClick={() => newExecutionSession()}
+                className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Plus className="h-3 w-3" aria-hidden="true" />
+                New conversation
+              </button>
+            </div>
+          )}
+          <ExecutionPanel
+            executions={sessionExecutions}
+            onStop={(id) => void handleStop(id)}
+            onRetry={(id) => void handleRetry(id)}
+            onContinue={(id) => void handleContinue(id)}
+            onViewActivity={handleViewActivity}
+          />
         </AnimatedContent>
 
         {/* Minimal Suggested Actions */}
@@ -344,7 +454,7 @@ export default function HomePage() {
         attachments={attachments}
         onAttachmentsChange={setAttachments}
         submitting={submitting}
-        activeTaskId={activeTaskId}
+        activeTaskId={activeExecution?.id ?? null}
         onSubmit={() => void handleSubmit()}
         onStop={() => void handleStop()}
         textareaRef={textareaRef}

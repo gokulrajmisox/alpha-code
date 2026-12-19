@@ -4,7 +4,7 @@ use std::path::Path;
 
 const KEYRING_SERVICE: &str = "dev.alphacode.desktop";
 
-pub const SUPPORTED_PROVIDER_ENVS: [(&str, &str); 9] = [
+pub const SUPPORTED_PROVIDER_ENVS: [(&str, &str); 12] = [
     ("anthropic", "ANTHROPIC_API_KEY"),
     ("openai", "OPENAI_API_KEY"),
     ("gemini", "GEMINI_API_KEY"),
@@ -14,6 +14,9 @@ pub const SUPPORTED_PROVIDER_ENVS: [(&str, &str); 9] = [
     ("groq", "GROQ_API_KEY"),
     ("together", "TOGETHER_API_KEY"),
     ("fireworks", "FIREWORKS_API_KEY"),
+    ("huggingface", "HF_TOKEN"),
+    ("zai", "ZAI_API_KEY"),
+    ("nararouter", "NARAROUTER_API_KEY"),
 ];
 
 pub fn env_var_for_provider(provider_id: &str) -> Result<&'static str, String> {
@@ -84,13 +87,40 @@ pub fn keyring_has_secret(env_name: &str) -> bool {
     get_secret_from_keyring(env_name).is_some()
 }
 
+pub fn resolve_secret_by_env_name(env_name: &str, legacy_path: &Path) -> Option<String> {
+    if !is_safe_env_var_name(env_name) {
+        return None;
+    }
+    if let Ok(val) = std::env::var(env_name) {
+        if !val.trim().is_empty() {
+            return Some(val);
+        }
+    }
+    if let Some(secret) = get_secret_from_keyring(env_name) {
+        return Some(secret);
+    }
+    let legacy = read_legacy_env_map(legacy_path);
+    legacy.get(env_name).cloned().filter(|v| !v.trim().is_empty())
+}
+
 /// Resolve all stored provider secrets (OS credential vault first, then read-only legacy fallback)
 /// for injection into spawned `alpha` child processes via environment variables.
 /// Values are never logged, persisted to disk, or returned to the frontend.
 pub fn resolve_provider_env_for_spawn(legacy_path: &Path) -> Vec<(String, String)> {
+    resolve_provider_env_with_extra(legacy_path, &[])
+}
+
+pub fn resolve_provider_env_with_extra(
+    legacy_path: &Path,
+    extra_env_names: &[String],
+) -> Vec<(String, String)> {
     let legacy = read_legacy_env_map(legacy_path);
     let mut pairs = Vec::new();
+    let mut seen = HashSet::new();
     for (_, env_name) in SUPPORTED_PROVIDER_ENVS {
+        if !seen.insert(env_name.to_string()) {
+            continue;
+        }
         // Respect explicit process env if already provided by the user.
         if std::env::var(env_name)
             .map(|v| !v.trim().is_empty())
@@ -102,6 +132,23 @@ pub fn resolve_provider_env_for_spawn(legacy_path: &Path) -> Vec<(String, String
             pairs.push((env_name.to_string(), secret));
         } else if let Some(secret) = legacy.get(env_name) {
             pairs.push((env_name.to_string(), secret.clone()));
+        }
+    }
+    for env_name in extra_env_names {
+        let trimmed = env_name.trim();
+        if !is_safe_env_var_name(trimmed) || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        if std::env::var(trimmed)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        if let Some(secret) = get_secret_from_keyring(trimmed) {
+            pairs.push((trimmed.to_string(), secret));
+        } else if let Some(secret) = legacy.get(trimmed) {
+            pairs.push((trimmed.to_string(), secret.clone()));
         }
     }
     pairs
