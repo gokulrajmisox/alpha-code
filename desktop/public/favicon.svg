@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" role="img" aria-label="ALPHA CODE">
+  <rect width="32" height="32" rx="7" fill="#0B0C0E"/>
+  <g transform="translate(3.2,2.9) scale(0.2)">
+    <path d="M53 22H60V50L32 106H12Z" fill="#F5F2EB"/>
+    <path d="M68 22H75L116 106H96L68 50Z" fill="#F5F2EB"/>
+    <path d="M50 78H78L86 95H42Z" fill="#C2A878"/>
+  </g>
+</svg>
