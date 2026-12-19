@@ -20,8 +20,8 @@ use computer_use::{
 };
 use config::{AlphaVisionConfig, VisionProviderKind};
 use perception::{
-    DesktopObservation, FrameHistoryEntry, FrameHistoryRing, PlatformAccessibilityInspector,
-    TesseractCliOcrEngine,
+    AutoOcrEngine, DesktopObservation, FrameHistoryEntry, FrameHistoryRing,
+    PlatformAccessibilityInspector,
 };
 use platform::{
     CaptureTarget, DesktopAction, DesktopBackend, MonitorInfo, PlatformCapabilities, Rect,
@@ -196,7 +196,7 @@ impl AlphaVisionRuntime {
     }
 
     pub fn observe_perception(&self, actor: &str, target: CaptureTarget) -> Result<DesktopObservation> {
-        let ocr = TesseractCliOcrEngine::default();
+        let ocr = AutoOcrEngine::default();
         let a11y = PlatformAccessibilityInspector;
         let (obs, _) = ObservePlanActVerifyEngine::build_observation(self, actor, target, &ocr, &a11y)?;
         Ok(obs)
@@ -204,7 +204,7 @@ impl AlphaVisionRuntime {
 
     pub fn run_verified_task(&self, req: &VisionTaskRequest) -> VisionTaskResult {
         let profile = self.permission_profile();
-        let ocr = TesseractCliOcrEngine::default();
+        let ocr = AutoOcrEngine::default();
         let a11y = PlatformAccessibilityInspector;
         ObservePlanActVerifyEngine::run_task(self, req, profile, &ocr, &a11y)
     }

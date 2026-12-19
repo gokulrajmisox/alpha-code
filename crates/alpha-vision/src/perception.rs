@@ -190,6 +190,496 @@ impl OcrEngine for TesseractCliOcrEngine {
     }
 }
 
+fn find_executable_on_path(binary: &str) -> Option<std::path::PathBuf> {
+    let trimmed = binary.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = std::path::PathBuf::from(trimmed);
+    if direct.components().count() > 1 || direct.is_absolute() {
+        return direct.is_file().then_some(direct);
+    }
+    let path_var = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    let exts: Vec<String> = std::env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(trimmed);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        {
+            if candidate.extension().is_none() {
+                for ext in &exts {
+                    let with_ext = dir.join(format!("{trimmed}{ext}"));
+                    if with_ext.is_file() {
+                        return Some(with_ext);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rect_from_poly(poly: &serde_json::Value) -> Option<Rect> {
+    let pts = poly.as_array()?;
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for pt in pts {
+        let coords = pt.as_array()?;
+        if coords.len() < 2 {
+            continue;
+        }
+        let x = coords[0].as_f64()?;
+        let y = coords[1].as_f64()?;
+        if x.is_finite() && y.is_finite() {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return None;
+    }
+    let rx = min_x.round() as i32;
+    let ry = min_y.round() as i32;
+    let rw = (max_x - min_x).round().max(0.0) as i32;
+    let rh = (max_y - min_y).round().max(0.0) as i32;
+    Some(Rect {
+        x: rx,
+        y: ry,
+        width: rw,
+        height: rh,
+    })
+}
+
+fn rect_from_xyxy(box_val: &serde_json::Value) -> Option<Rect> {
+    let coords = box_val.as_array()?;
+    if coords.len() < 4 {
+        return None;
+    }
+    let x1 = coords[0].as_f64()?;
+    let y1 = coords[1].as_f64()?;
+    let x2 = coords[2].as_f64()?;
+    let y2 = coords[3].as_f64()?;
+    if !(x1.is_finite() && y1.is_finite() && x2.is_finite() && y2.is_finite()) {
+        return None;
+    }
+    Some(Rect {
+        x: x1.round() as i32,
+        y: y1.round() as i32,
+        width: (x2 - x1).round().max(0.0) as i32,
+        height: (y2 - y1).round().max(0.0) as i32,
+    })
+}
+
+fn push_paddle_line(
+    blocks: &mut Vec<OcrTextBlock>,
+    lines: &mut Vec<String>,
+    text: &str,
+    score: f32,
+    bbox: Rect,
+) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let line_group = lines.len();
+    lines.push(trimmed.to_string());
+    blocks.push(OcrTextBlock {
+        text: trimmed.to_string(),
+        bbox,
+        confidence: if score.is_finite() {
+            score.clamp(0.0, 1.0)
+        } else {
+            0.0
+        },
+        line_group,
+        language_hint: None,
+    });
+}
+
+fn parse_paddle_v2_items(
+    items: &[serde_json::Value],
+    blocks: &mut Vec<OcrTextBlock>,
+    lines: &mut Vec<String>,
+) -> bool {
+    let mut matched_any = false;
+    for item in items {
+        let Some(pair) = item.as_array() else {
+            continue;
+        };
+        if pair.len() != 2 {
+            continue;
+        }
+        let Some(bbox) = rect_from_poly(&pair[0]) else {
+            continue;
+        };
+        let Some(text_pair) = pair[1].as_array() else {
+            continue;
+        };
+        let Some(text) = text_pair.first().and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let score = text_pair
+            .get(1)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        push_paddle_line(blocks, lines, text, score, bbox);
+        matched_any = true;
+    }
+    matched_any
+}
+
+/// Real PaddleOCR (`https://github.com/PaddlePaddle/PaddleOCR`) CLI adapter.
+///
+/// Supports PaddleOCR 3.x CLI (`paddleocr ocr -i <png> --save_path <dir>`) and parses:
+/// - 3.x wrapped JSON (`{ "res": { "rec_texts", "rec_scores", "rec_polys" | "rec_boxes" } }`)
+/// - 3.x unwrapped JSON (`{ "rec_texts", "rec_scores", "rec_polys" | "rec_boxes" }`)
+/// - 2.x legacy list JSON (`[[[[x,y],...], ["text", score]], ...]`)
+///
+/// Honestly reports `available: false` when `paddleocr` is not installed locally.
+pub struct PaddleOcrCliEngine {
+    binary: String,
+    lang: Option<String>,
+    device: Option<String>,
+}
+
+impl Default for PaddleOcrCliEngine {
+    fn default() -> Self {
+        let binary = std::env::var("ALPHA_VISION_PADDLEOCR_BIN")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "paddleocr".to_string());
+        let lang = std::env::var("ALPHA_VISION_PADDLEOCR_LANG")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let device = std::env::var("ALPHA_VISION_PADDLEOCR_DEVICE")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        Self {
+            binary,
+            lang,
+            device,
+        }
+    }
+}
+
+impl PaddleOcrCliEngine {
+    pub fn new(binary: impl Into<String>) -> Self {
+        Self {
+            binary: binary.into(),
+            lang: None,
+            device: None,
+        }
+    }
+
+    pub fn with_options(
+        binary: impl Into<String>,
+        lang: Option<String>,
+        device: Option<String>,
+    ) -> Self {
+        Self {
+            binary: binary.into(),
+            lang: lang.filter(|s| !s.trim().is_empty()),
+            device: device.filter(|s| !s.trim().is_empty()),
+        }
+    }
+
+    pub fn resolved_binary(&self) -> Option<std::path::PathBuf> {
+        find_executable_on_path(&self.binary)
+    }
+
+    pub fn is_installed(&self) -> bool {
+        self.resolved_binary().is_some()
+    }
+
+    /// Parse PaddleOCR 3.x (wrapped or unwrapped) or 2.x JSON output into `OcrTextBlock`s.
+    pub fn parse_paddleocr_json(raw: &str) -> Result<(Vec<OcrTextBlock>, String), String> {
+        let trimmed = raw.trim().trim_start_matches('\u{feff}');
+        let val: serde_json::Value = serde_json::from_str(trimmed)
+            .map_err(|e| format!("Invalid PaddleOCR JSON: {e}"))?;
+
+        let mut blocks = Vec::new();
+        let mut lines = Vec::new();
+
+        let obj = if let Some(inner) = val.get("res").and_then(|v| v.as_object()) {
+            Some(inner)
+        } else {
+            val.as_object()
+        };
+
+        if let Some(map) = obj {
+            let texts = map
+                .get("rec_texts")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| "PaddleOCR JSON object missing 'rec_texts' array.".to_string())?;
+            let scores = map.get("rec_scores").and_then(|v| v.as_array());
+            let polys = map.get("rec_polys").and_then(|v| v.as_array());
+            let boxes = map.get("rec_boxes").and_then(|v| v.as_array());
+
+            for (idx, text_val) in texts.iter().enumerate() {
+                let Some(text) = text_val.as_str() else {
+                    continue;
+                };
+                let score = scores
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                let bbox = polys
+                    .and_then(|arr| arr.get(idx))
+                    .and_then(rect_from_poly)
+                    .or_else(|| boxes.and_then(|arr| arr.get(idx)).and_then(rect_from_xyxy))
+                    .unwrap_or(Rect {
+                        x: 0,
+                        y: 0,
+                        width: 0,
+                        height: 0,
+                    });
+                push_paddle_line(&mut blocks, &mut lines, text, score, bbox);
+            }
+            return Ok((blocks, lines.join("\n")));
+        }
+
+        if let Some(arr) = val.as_array() {
+            if arr.is_empty() {
+                return Ok((blocks, String::new()));
+            }
+            if parse_paddle_v2_items(arr, &mut blocks, &mut lines) {
+                return Ok((blocks, lines.join("\n")));
+            }
+            // Handle 2.x multi-page outer array: [ [ [poly, [text, score]], ... ] ]
+            let mut matched = false;
+            for page in arr {
+                if let Some(page_items) = page.as_array() {
+                    if parse_paddle_v2_items(page_items, &mut blocks, &mut lines) {
+                        matched = true;
+                    }
+                }
+            }
+            if matched {
+                return Ok((blocks, lines.join("\n")));
+            }
+            return Err("PaddleOCR JSON array did not match 2.x OCR item schema.".to_string());
+        }
+
+        Err("Unsupported PaddleOCR JSON root value.".to_string())
+    }
+}
+
+impl OcrEngine for PaddleOcrCliEngine {
+    fn name(&self) -> &str {
+        "paddleocr-cli"
+    }
+
+    fn recognize_png(&self, png_bytes: &[u8]) -> OcrResult {
+        if png_bytes.is_empty() {
+            return OcrResult::unavailable(self.name(), "No frame bytes available for OCR.");
+        }
+        let Some(bin_path) = self.resolved_binary() else {
+            return OcrResult::unavailable(
+                self.name(),
+                "PaddleOCR binary (`paddleocr`) not found on PATH; install PaddlePaddle/PaddleOCR (`pip install paddlepaddle paddleocr`) or set ALPHA_VISION_PADDLEOCR_BIN.",
+            );
+        };
+
+        let start = Instant::now();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "alpha-vision-paddle-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let out_dir = tmp_dir.join("out");
+        let img_path = tmp_dir.join("frame.png");
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return OcrResult::unavailable(self.name(), format!("Failed creating OCR temp dir: {e}"));
+        }
+        if let Err(e) = std::fs::write(&img_path, png_bytes) {
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+            return OcrResult::unavailable(self.name(), format!("Failed staging OCR frame: {e}"));
+        }
+
+        let mut cmd = std::process::Command::new(bin_path);
+        cmd.arg("ocr")
+            .arg("-i")
+            .arg(&img_path)
+            .arg("--save_path")
+            .arg(&out_dir)
+            .arg("--use_doc_orientation_classify")
+            .arg("false")
+            .arg("--use_doc_unwarping")
+            .arg("false")
+            .arg("--use_textline_orientation")
+            .arg("false");
+        if let Some(ref lang) = self.lang {
+            cmd.arg("--lang").arg(lang);
+        }
+        let effective_device = self.device.as_deref().unwrap_or("cpu");
+        cmd.arg("--device").arg(effective_device);
+        // PaddlePaddle 3.3.x CPU oneDNN PIR executor throws NotImplementedError on Windows
+        // (`ConvertPirAttribute2RuntimeAttribute`). Default `--enable_mkldnn false` on CPU
+        // unless the caller opts back in via ALPHA_VISION_PADDLEOCR_ENABLE_MKLDNN=true.
+        if effective_device.eq_ignore_ascii_case("cpu") {
+            let enable_mkldnn = std::env::var("ALPHA_VISION_PADDLEOCR_ENABLE_MKLDNN")
+                .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+                .unwrap_or(false);
+            cmd.arg("--enable_mkldnn")
+                .arg(if enable_mkldnn { "true" } else { "false" });
+        }
+        if std::env::var_os("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK").is_none() {
+            cmd.env("PADDLE_PDX_DISABLE_MODEL_SOURCE_CHECK", "True");
+        }
+        let output = cmd.output();
+
+        let result = match output {
+            Ok(out) if out.status.success() => {
+                let json_file = std::fs::read_dir(&out_dir)
+                    .ok()
+                    .and_then(|rd| {
+                        let mut candidates: Vec<std::path::PathBuf> = rd
+                            .filter_map(Result::ok)
+                            .map(|e| e.path())
+                            .filter(|p| {
+                                p.is_file()
+                                    && p.extension()
+                                        .and_then(|ext| ext.to_str())
+                                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                            })
+                            .collect();
+                        candidates.sort_by_key(|p| {
+                            let name = p
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("")
+                                .to_ascii_lowercase();
+                            (!name.ends_with("_res.json"), name)
+                        });
+                        candidates.into_iter().next()
+                    });
+
+                let parsed = if let Some(path) = json_file {
+                    std::fs::read_to_string(&path)
+                        .map_err(|e| format!("Failed reading PaddleOCR JSON output: {e}"))
+                        .and_then(|s| Self::parse_paddleocr_json(&s))
+                } else {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    Self::parse_paddleocr_json(&stdout).map_err(|e| {
+                        format!(
+                            "PaddleOCR produced no JSON file in output dir and stdout was not parseable: {e}"
+                        )
+                    })
+                };
+
+                match parsed {
+                    Ok((blocks, full_text)) => OcrResult {
+                        engine: self.name().to_string(),
+                        available: true,
+                        status_message: format!("Extracted {} line block(s).", blocks.len()),
+                        blocks,
+                        full_text,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                    },
+                    Err(e) => OcrResult::unavailable(self.name(), e),
+                }
+            }
+            Ok(out) => OcrResult::unavailable(
+                self.name(),
+                format!(
+                    "PaddleOCR exited with {}: {}",
+                    out.status,
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+            ),
+            Err(e) => OcrResult::unavailable(self.name(), format!("Failed invoking PaddleOCR: {e}")),
+        };
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        result
+    }
+}
+
+/// Auto-selecting OCR engine that prefers PaddleOCR (`paddleocr`) when installed,
+/// falls back to Tesseract (`tesseract`), and honors `ALPHA_VISION_OCR_ENGINE`.
+pub struct AutoOcrEngine {
+    paddle: Box<dyn OcrEngine>,
+    tesseract: Box<dyn OcrEngine>,
+    mode: String,
+}
+
+impl Default for AutoOcrEngine {
+    fn default() -> Self {
+        let mode = std::env::var("ALPHA_VISION_OCR_ENGINE")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "auto".to_string());
+        Self {
+            paddle: Box::new(PaddleOcrCliEngine::default()),
+            tesseract: Box::new(TesseractCliOcrEngine::default()),
+            mode,
+        }
+    }
+}
+
+impl AutoOcrEngine {
+    pub fn with_engines(
+        paddle: Box<dyn OcrEngine>,
+        tesseract: Box<dyn OcrEngine>,
+        mode: impl Into<String>,
+    ) -> Self {
+        Self {
+            paddle,
+            tesseract,
+            mode: mode.into().trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+impl OcrEngine for AutoOcrEngine {
+    fn name(&self) -> &str {
+        match self.mode.as_str() {
+            "paddleocr" | "paddle" => "paddleocr-cli",
+            "tesseract" => "tesseract-cli",
+            _ => "auto-ocr",
+        }
+    }
+
+    fn recognize_png(&self, png_bytes: &[u8]) -> OcrResult {
+        match self.mode.as_str() {
+            "paddleocr" | "paddle" => self.paddle.recognize_png(png_bytes),
+            "tesseract" => self.tesseract.recognize_png(png_bytes),
+            _ => {
+                let p_res = self.paddle.recognize_png(png_bytes);
+                if p_res.available {
+                    return p_res;
+                }
+                let t_res = self.tesseract.recognize_png(png_bytes);
+                if t_res.available {
+                    return t_res;
+                }
+                OcrResult::unavailable(
+                    self.name(),
+                    format!(
+                        "No local OCR engine available. PaddleOCR: {} | Tesseract: {}",
+                        p_res.status_message, t_res.status_message
+                    ),
+                )
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccessibilityNode {
     pub id: String,
