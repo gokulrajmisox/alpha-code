@@ -92,6 +92,7 @@ export default function HomePage() {
     }
   });
   const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
   const [selectedModel, setSelectedModel] = useState("");
   const [mode, setMode] = useState<ExecutionMode>("assist");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
@@ -124,7 +125,10 @@ export default function HomePage() {
     if (!selectedModel && settings?.default_model) {
       setSelectedModel(settings.default_model);
     }
-  }, [settings, selectedModel]);
+    if (!selectedProviderId && settings?.default_provider) {
+      setSelectedProviderId(settings.default_provider);
+    }
+  }, [settings, selectedModel, selectedProviderId]);
 
   const recentProjects = projects
     .filter((p) => !p.archived)
@@ -157,14 +161,16 @@ export default function HomePage() {
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
-      const matchedProvider = (settings?.providers ?? []).find(
-        (p) => p.default_model === selectedModel || p.id === selectedModel
+      const matchedProvider = (settings?.providers ?? []).find((p) =>
+        selectedProviderId
+          ? p.id === selectedProviderId
+          : p.default_model === selectedModel || p.id === selectedModel
       );
       const rec = await alphaIpc.startExecution({
         session_id: activeSessionId,
         prompt: trimmed,
         project_id: selectedProjectId || null,
-        provider_id: matchedProvider?.id ?? (settings?.default_provider || null),
+        provider_id: selectedProviderId ?? matchedProvider?.id ?? (settings?.default_provider || null),
         model: selectedModel || null,
         mode,
         attachments: attachments.map((a) => a.path ?? a.name),
@@ -441,8 +447,12 @@ export default function HomePage() {
         onPromptChange={setPrompt}
         selectedProjectId={selectedProjectId}
         onProjectChange={setSelectedProjectId}
+        selectedProviderId={selectedProviderId}
         selectedModel={selectedModel}
-        onModelChange={setSelectedModel}
+        onModelChange={(model, providerId) => {
+          setSelectedModel(model);
+          setSelectedProviderId(providerId ?? null);
+        }}
         mode={mode}
         onModeChange={setMode}
         attachments={attachments}

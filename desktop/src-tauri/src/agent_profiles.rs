@@ -141,8 +141,12 @@ pub fn save_agent_profile_to(path: &Path, mut profile: AgentRoleProfile) -> Resu
         return Err("Temperature must be between 0.0 and 2.0.".to_string());
     }
     if let Some(ref key_ref) = profile.api_key_ref {
-        if key_ref.contains("sk-") || key_ref.len() > 64 {
-            return Err("api_key_ref must be an environment variable name (e.g. OPENAI_API_KEY), never a secret value.".to_string());
+        let trimmed = key_ref.trim();
+        if !trimmed.is_empty() && !crate::secret_store::is_safe_env_var_name(trimmed) {
+            return Err(
+                "api_key_ref must be an uppercase environment variable name (e.g. OPENAI_API_KEY), never a secret value."
+                    .to_string(),
+            );
         }
     }
     let mut list = load_agent_profiles(path);
@@ -177,6 +181,14 @@ mod tests {
         let mut bad = default_agent_profiles()[0].clone();
         bad.api_key_ref = Some("sk-not-allowed-secret".to_string());
         assert!(save_agent_profile_to(&path, bad).is_err());
+
+        let mut bad_hf = default_agent_profiles()[0].clone();
+        bad_hf.api_key_ref = Some("hf_notAllowedSecret".to_string());
+        assert!(save_agent_profile_to(&path, bad_hf).is_err());
+
+        let mut bad_gsk = default_agent_profiles()[0].clone();
+        bad_gsk.api_key_ref = Some("gsk_notAllowedSecret".to_string());
+        assert!(save_agent_profile_to(&path, bad_gsk).is_err());
 
         let mut custom = default_agent_profiles()[3].clone();
         custom.provider = "anthropic".to_string();

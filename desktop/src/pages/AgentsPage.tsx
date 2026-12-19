@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
 import { AgentRelay, ContextMeter } from "../components/react-bits";
+import { AgentComposer } from "../components/studio";
 import {
   Button,
   EmptyState,
@@ -622,6 +623,8 @@ export default function AgentsPage() {
           </aside>
         </AnimatedContent>
       )}
+
+      <AgentComposer onToast={pushToast} className="mt-10" />
     </div>
   );
 }

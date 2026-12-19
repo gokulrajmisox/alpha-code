@@ -255,7 +255,7 @@ const BUILTIN_PROVIDERS: [BuiltinProviderSpec; 14] = [
         base_url: "https://api.groq.com/openai/v1",
         env_var: "GROQ_API_KEY",
         local: false,
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         streaming: true,
         tool_calling: true,
         vision: false,
@@ -332,10 +332,10 @@ const BUILTIN_PROVIDERS: [BuiltinProviderSpec; 14] = [
         name: "NaraRouter",
         description: "Configurable NaraRouter OpenAI-compatible gateway",
         protocol: "openai_compatible",
-        base_url: "https://api.nararouter.com/v1",
+        base_url: "https://router.bynara.id/v1",
         env_var: "NARAROUTER_API_KEY",
         local: false,
-        default_model: "auto",
+        default_model: "deepseek-v4.1-flash",
         streaming: true,
         tool_calling: false,
         vision: false,
@@ -510,8 +510,10 @@ pub async fn probe_provider_endpoint(entry: &ProviderRegistryEntry) -> ProviderP
 
     let mut req = client.get(&url);
     if !entry.local {
-        if let Some(key) = crate::secret_store::get_secret_from_keyring(&entry.env_var)
-            .or_else(|| std::env::var(&entry.env_var).ok().filter(|v| !v.trim().is_empty()))
+        if let Some(key) = std::env::var(&entry.env_var)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
         {
             if entry.protocol == "anthropic_messages" {
                 req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
@@ -531,7 +533,7 @@ pub async fn probe_provider_endpoint(entry: &ProviderRegistryEntry) -> ProviderP
                 reachable: false,
                 status_code: None,
                 discovered_models: Vec::new(),
-                message: format!("Endpoint unreachable: {e}"),
+                message: format!("Endpoint unreachable: {}", crate::logger::redact_secrets(&e.to_string())),
             };
         }
     };
@@ -736,8 +738,10 @@ pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDis
 
     let mut req = client.get(&url);
     if !entry.local {
-        if let Some(key) = crate::secret_store::get_secret_from_keyring(&entry.env_var)
-            .or_else(|| std::env::var(&entry.env_var).ok().filter(|v| !v.trim().is_empty()))
+        if let Some(key) = std::env::var(&entry.env_var)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
         {
             if entry.protocol == "anthropic_messages" {
                 req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
@@ -758,7 +762,7 @@ pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDis
                 reachable: false,
                 status_code: None,
                 models: Vec::new(),
-                message: format!("Could not reach provider endpoint: {e}"),
+                message: format!("Could not reach provider endpoint: {}", crate::logger::redact_secrets(&e.to_string())),
             };
         }
     };

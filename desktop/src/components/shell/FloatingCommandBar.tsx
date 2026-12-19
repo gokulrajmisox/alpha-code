@@ -106,21 +106,27 @@ export function FloatingCommandBar({
     }
   }, [mode]);
 
+  const keyActionRef = useRef<{ running: boolean; stop: () => Promise<void>; dismiss: () => Promise<void> }>({
+    running: false,
+    stop: async () => {},
+    dismiss: async () => {},
+  });
+
   useEffect(() => {
     if (!open && !standalone) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
-        if (running) {
-          void handleStop();
+        if (keyActionRef.current.running) {
+          void keyActionRef.current.stop();
         } else {
-          void handleDismiss();
+          void keyActionRef.current.dismiss();
         }
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  });
+  }, [open, standalone]);
 
   const handleDismiss = async () => {
     speechRef.current?.stop();
@@ -151,6 +157,8 @@ export function FloatingCommandBar({
       setActivityText("Desktop bridge offline — no action running.");
     }
   };
+
+  keyActionRef.current = { running, stop: handleStop, dismiss: handleDismiss };
 
   const handleExpand = async () => {
     if (standalone && isTauriRuntime()) {

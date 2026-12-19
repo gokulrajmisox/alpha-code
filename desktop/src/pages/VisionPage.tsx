@@ -21,7 +21,8 @@ import {
 import { AnimatedContent } from "../components/alpha-motion";
 import { AlphaVisionWordmark } from "../components/brand/AlphaMark";
 import { AgentGate, LatticeLoader } from "../components/react-bits";
-import { Button, StatusBadge } from "../components/ui";
+import { VisionModeSelector } from "../components/studio";
+import { Button, Select, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import type {
@@ -210,6 +211,18 @@ export default function VisionPage() {
     return () => window.clearInterval(id);
   }, [autoObserve, refreshFrame]);
 
+  useEffect(() => {
+    if (!expanded) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setExpanded(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [expanded]);
+
   const safetyState = status?.safety?.state ?? (isTauriRuntime() ? "IDLE" : "OFFLINE");
   const pendingApproval = status?.safety?.pending_confirmation ?? null;
   const auditTail = (status?.safety?.audit_tail ?? []).slice().reverse();
@@ -360,7 +373,7 @@ export default function VisionPage() {
             <div className="mb-2 text-[var(--text-primary)]">
               <AlphaVisionWordmark />
             </div>
-            <h1 className="type-page-title">Desktop</h1>
+            <h1 className="type-page">Desktop</h1>
             <p className="mt-1.5 max-w-[60ch] text-[13.5px] text-[var(--text-secondary)]">
               Let ALPHA see your screen, explain what is happening, plan a dry run, or act with safety confirmations. Press <kbd className="font-mono text-[11px] rounded border border-[var(--border)] px-1">Esc</kbd> anytime to stop.
             </p>
@@ -460,11 +473,10 @@ export default function VisionPage() {
               <label htmlFor="monitor-select" className="text-[12px] text-[var(--text-secondary)]">
                 Display
               </label>
-              <select
+              <Select
                 id="monitor-select"
                 value={selectedMonitorId}
                 onChange={(e) => setSelectedMonitorId(e.target.value)}
-                className="h-8 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-primary)]"
               >
                 <option value="primary">Primary display</option>
                 {monitors.map((m) => (
@@ -473,7 +485,7 @@ export default function VisionPage() {
                   </option>
                 ))}
                 <option value="virtual">All displays (virtual desktop)</option>
-              </select>
+              </Select>
             </div>
             <div className="flex items-center gap-1.5">
               <Button variant="secondary" size="sm" disabled={!isTauriRuntime()} onClick={() => void refreshFrame(true)}>
@@ -557,43 +569,8 @@ export default function VisionPage() {
         {/* 4-Mode Control Column */}
         <section className="space-y-4 lg:col-span-5" aria-label="Desktop modes and task runner">
           <div>
-            <span className="type-eyebrow mb-2 block">Execution mode</span>
-            <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="ALPHA VISION mode">
-              {MODES.map((m) => {
-                const active = mode === m.id;
-                return (
-                  <button
-                    key={m.id}
-                    type="button"
-                    role="radio"
-                    aria-checked={active}
-                    onClick={() => setMode(m.id)}
-                    className={cn(
-                      "rounded-[var(--radius-sm)] border px-3 py-2.5 text-left transition-colors cursor-pointer",
-                      active
-                        ? "border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-secondary)] hover:border-[var(--border)] hover:text-[var(--text-primary)]"
-                    )}
-                  >
-                    <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                      {m.label}
-                    </span>
-                    <span className="mt-0.5 block text-[11px] leading-[1.35] text-[var(--text-secondary)]">
-                      {m.id === "guide"
-                        ? "Read & annotate"
-                        : m.id === "dry_run"
-                          ? "Plan without acting"
-                          : m.id === "act"
-                            ? "Operate safely"
-                            : "Isolated check"}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-2 text-[12px] leading-[1.45] text-[var(--text-secondary)]">
-              {MODES.find((m) => m.id === mode)?.summary}
-            </p>
+            <span className="type-eyebrow mb-2 block">Operating mode</span>
+            <VisionModeSelector mode={mode} onChange={setMode} />
           </div>
 
           <div className="space-y-2">

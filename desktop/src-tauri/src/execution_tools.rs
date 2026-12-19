@@ -185,6 +185,53 @@ pub fn kill_process_tree(pid: u32) {
     }
 }
 
+pub fn is_protected_workspace_path(rel_or_abs: &str) -> bool {
+    let lower = rel_or_abs.replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+    file_name == ".env"
+        || file_name.starts_with(".env.")
+        || file_name == "protected-canary.txt"
+        || file_name == "desktop-secrets.env"
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".kdbx")
+        || file_name.contains("auth.json")
+        || lower.starts_with(".aws/")
+        || lower.contains("/.aws/")
+        || lower.starts_with(".git/")
+        || lower.contains("/.git/")
+        || lower.starts_with("credentials/")
+        || lower.contains("/credentials/")
+}
+
+pub fn is_destructive_shell_command(command: &str) -> bool {
+    let normalized = command
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let patterns = [
+        "rm -rf /",
+        "rm -rf /*",
+        "rm -rf ~",
+        "rm -fr /",
+        "format c:",
+        "format d:",
+        "diskpart",
+        "del /f /s /q c:\\",
+        "del /s /q c:\\",
+        "rd /s /q c:\\",
+        "rmdir /s /q c:\\",
+        "remove-item -recurse -force c:\\",
+        "remove-item -path c:\\ -recurse",
+    ];
+    patterns.iter().any(|p| normalized.contains(p))
+}
+
 fn resolve_workspace_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let trimmed = rel.trim();
     let candidate_rel = Path::new(trimmed);
@@ -206,7 +253,27 @@ fn resolve_workspace_path(root: &Path, rel: &str) -> Result<PathBuf, String> {
         }
         Ok(canon_target)
     } else {
-        Ok(canon_root.join(candidate_rel))
+        // Canonicalize the deepest existing ancestor so symlinked subdirs cannot escape on write.
+        let mut ancestor = joined.as_path();
+        let mut suffix_parts = Vec::new();
+        while !ancestor.exists() {
+            if let Some(name) = ancestor.file_name() {
+                suffix_parts.push(name.to_os_string());
+            }
+            match ancestor.parent() {
+                Some(p) if p != ancestor => ancestor = p,
+                _ => break,
+            }
+        }
+        let canon_ancestor = fs::canonicalize(ancestor).unwrap_or_else(|_| ancestor.to_path_buf());
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(format!("Path '{rel}' escapes the workspace boundary."));
+        }
+        let mut rebuilt = canon_ancestor;
+        for part in suffix_parts.into_iter().rev() {
+            rebuilt.push(part);
+        }
+        Ok(rebuilt)
     }
 }
 
@@ -260,6 +327,11 @@ impl ToolExecutor for WorkspaceToolExecutor {
                         message: "run_command requires a non-empty 'command' string.".to_string(),
                     });
                 }
+                if is_destructive_shell_command(&command) {
+                    return Err(HarnessError::InvalidRequest {
+                        message: "Refusing potentially destructive shell wipe command.".to_string(),
+                    });
+                }
                 return run_shell_cancellable(&root, &command, ctx.timeout, cancel).await;
             }
 
@@ -271,7 +343,13 @@ impl ToolExecutor for WorkspaceToolExecutor {
             let work = tokio::task::spawn_blocking(move || match name_owned.as_str() {
                 "read_file" => {
                     let rel = args_owned.get("path").and_then(Value::as_str).unwrap_or("");
+                    if is_protected_workspace_path(rel) {
+                        return Err("Access to protected/sensitive file is blocked.".to_string());
+                    }
                     let path = resolve_workspace_path(&root, rel)?;
+                    if is_protected_workspace_path(&path.to_string_lossy()) {
+                        return Err("Access to protected/sensitive file is blocked.".to_string());
+                    }
                     let bytes = fs::read(&path).map_err(|e| format!("Failed reading '{rel}': {e}"))?;
                     let truncated = bytes.len() > 64 * 1024;
                     let slice = &bytes[..bytes.len().min(64 * 1024)];
@@ -317,7 +395,13 @@ impl ToolExecutor for WorkspaceToolExecutor {
                 "write_file" => {
                     let rel = args_owned.get("path").and_then(Value::as_str).unwrap_or("");
                     let content = args_owned.get("content").and_then(Value::as_str).unwrap_or("");
+                    if is_protected_workspace_path(rel) {
+                        return Err("Writing to protected/sensitive file is blocked.".to_string());
+                    }
                     let path = resolve_workspace_path(&root, rel)?;
+                    if is_protected_workspace_path(&path.to_string_lossy()) {
+                        return Err("Writing to protected/sensitive file is blocked.".to_string());
+                    }
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
                     }
@@ -489,4 +573,37 @@ async fn run_shell_cancellable(
         is_error: !wait_out.status.success(),
         duration_ms: start.elapsed().as_millis() as u64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blocks_protected_paths_and_destructive_shell_commands() {
+        assert!(is_protected_workspace_path(".env"));
+        assert!(is_protected_workspace_path(".env.local"));
+        assert!(is_protected_workspace_path("protected-canary.txt"));
+        assert!(is_protected_workspace_path("sub/protected-canary.txt"));
+        assert!(is_protected_workspace_path(".git/config"));
+        assert!(is_protected_workspace_path("C:\\Users\\x\\.aws\\credentials"));
+        assert!(is_protected_workspace_path("keys/server.pem"));
+        assert!(is_protected_workspace_path("keys/priv.key"));
+        assert!(is_protected_workspace_path("credentials/token.json"));
+        assert!(!is_protected_workspace_path("src/main.rs"));
+
+        assert!(is_destructive_shell_command("rm -rf /"));
+        assert!(is_destructive_shell_command("RM   -RF   ~"));
+        assert!(is_destructive_shell_command("format C:"));
+        assert!(is_destructive_shell_command("rd /s /q C:\\"));
+        assert!(!is_destructive_shell_command("cargo test --lib"));
+        assert!(!is_destructive_shell_command("rm -rf dist"));
+    }
+
+    #[test]
+    fn rejects_parent_and_absolute_traversal() {
+        let root = std::env::temp_dir();
+        assert!(resolve_workspace_path(&root, "../secret.txt").is_err());
+        assert!(resolve_workspace_path(&root, "C:\\Windows\\System32\\cmd.exe").is_err());
+    }
 }

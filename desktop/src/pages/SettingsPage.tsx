@@ -68,6 +68,7 @@ export default function SettingsPage() {
   const [probingId, setProbingId] = useState<string | null>(null);
   const [discoveringId, setDiscoveringId] = useState<string | null>(null);
   const [discovered, setDiscovered] = useState<Record<string, ModelDiscoveryResult>>({});
+  const [modelFilter, setModelFilter] = useState<Record<string, string>>({});
   const [customId, setCustomId] = useState("");
   const [customName, setCustomName] = useState("");
   const [customUrl, setCustomUrl] = useState("");
@@ -360,7 +361,7 @@ export default function SettingsPage() {
               <div>
                 <h2 className="type-section">Appearance</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-                  Strictly monochromatic themes with electric blue reserved for interaction.
+                  Strict monochrome dark and light themes crafted with Geist Sans and Geist Mono.
                 </p>
               </div>
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -464,26 +465,44 @@ export default function SettingsPage() {
                             <span className="font-mono text-[10px] text-[var(--text-tertiary)] truncate">{disc.endpoint}</span>
                           </div>
                           {disc.models.length > 0 && (
-                            <ul className="max-h-48 divide-y divide-[var(--border-subtle)] overflow-y-auto">
-                              {disc.models.map((m) => (
-                                <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11.5px]">
-                                  <div className="min-w-0">
-                                    <span className="font-mono text-[var(--text-primary)] break-all">{m.id}</span>
-                                    <span className="ml-2 font-mono text-[10px] text-[var(--text-tertiary)]">
-                                      {m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : ""}
-                                      {m.supports_vision ? " · vision" : ""}
-                                      {m.supports_tools ? " · tools" : ""}
-                                      {m.supports_streaming ? " · stream" : ""}
-                                      {m.pricing_input_per_m != null ? ` · $${m.pricing_input_per_m}/M in` : ""}
-                                      {m.inference_providers.length > 0 ? ` · ${m.inference_providers.slice(0, 3).join(",")}` : ""}
-                                    </span>
-                                  </div>
-                                  <Button size="sm" variant="ghost" onClick={() => void handleUseDiscoveredModel(p.id, m.id)}>
-                                    Use model
-                                  </Button>
-                                </li>
-                              ))}
-                            </ul>
+                            <>
+                              {disc.models.length > 10 && (
+                                <Input
+                                  value={modelFilter[p.id] ?? ""}
+                                  onChange={(e) =>
+                                    setModelFilter((prev) => ({ ...prev, [p.id]: e.target.value }))
+                                  }
+                                  placeholder={`Filter ${disc.models.length} discovered models…`}
+                                  aria-label={`Filter discovered models for ${p.name}`}
+                                  className="h-7 text-[11.5px]"
+                                />
+                              )}
+                              <ul className="max-h-48 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                                {disc.models
+                                  .filter((m) => {
+                                    const q = (modelFilter[p.id] ?? "").trim().toLowerCase();
+                                    return !q || m.id.toLowerCase().includes(q) || m.name.toLowerCase().includes(q);
+                                  })
+                                  .map((m) => (
+                                    <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11.5px]">
+                                      <div className="min-w-0">
+                                        <span className="font-mono text-[var(--text-primary)] break-all">{m.id}</span>
+                                        <span className="ml-2 font-mono text-[10px] text-[var(--text-tertiary)]">
+                                          {m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : ""}
+                                          {m.supports_vision ? " · vision" : ""}
+                                          {m.supports_tools ? " · tools" : ""}
+                                          {m.supports_streaming ? " · stream" : ""}
+                                          {m.pricing_input_per_m != null ? ` · $${m.pricing_input_per_m}/M in` : ""}
+                                          {m.inference_providers.length > 0 ? ` · ${m.inference_providers.slice(0, 3).join(",")}` : ""}
+                                        </span>
+                                      </div>
+                                      <Button size="sm" variant="ghost" onClick={() => void handleUseDiscoveredModel(p.id, m.id)}>
+                                        Use model
+                                      </Button>
+                                    </li>
+                                  ))}
+                              </ul>
+                            </>
                           )}
                         </div>
                       )}

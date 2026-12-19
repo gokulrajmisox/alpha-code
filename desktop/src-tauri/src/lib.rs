@@ -204,13 +204,20 @@ fn is_sensitive_path(rel: &str) -> bool {
     let file_name = lower.rsplit('/').next().unwrap_or(&lower);
     file_name == ".env"
         || file_name.starts_with(".env.")
+        || file_name == "protected-canary.txt"
+        || file_name == "desktop-secrets.env"
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
         || file_name.ends_with(".pem")
         || file_name.ends_with(".key")
         || file_name.ends_with(".pfx")
+        || file_name.ends_with(".kdbx")
         || file_name.contains("auth.json")
         || lower.contains("credentials/")
         || lower.starts_with(".aws/")
-        || file_name == "desktop-secrets.env"
+        || lower.contains("/.aws/")
+        || lower.starts_with(".git/")
+        || lower.contains("/.git/")
 }
 
 fn run_git(dir: &Path, args: &[&str]) -> Option<String> {
@@ -1168,7 +1175,14 @@ fn read_workspace_file(project_id: String, relative_path: String) -> Result<File
         .map_err(|e| format!("Workspace unavailable: {e}"))?;
 
     let rel = Path::new(&relative_path);
-    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+    if rel.is_absolute()
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::Prefix(_) | Component::RootDir
+            )
+        })
+    {
         return Err("Access outside workspace is blocked.".to_string());
     }
 
@@ -1188,6 +1202,15 @@ fn read_workspace_file(project_id: String, relative_path: String) -> Result<File
         .map_err(|e| format!("File not found: {e}"))?;
     if !target.starts_with(&root) {
         return Err("Access outside workspace is blocked.".to_string());
+    }
+    if is_sensitive_path(&target.to_string_lossy()) {
+        return Ok(FileReadResult {
+            path: relative_path,
+            content: "[Redacted: sensitive file contents are never displayed in the desktop UI.]"
+                .to_string(),
+            truncated: false,
+            redacted: true,
+        });
     }
 
     let bytes = fs::read(&target).map_err(|e| format!("Could not read file: {e}"))?;
@@ -1273,38 +1296,74 @@ fn stat_attachment_files(paths: Vec<String>) -> Result<Vec<AttachmentMetadata>, 
 }
 
 fn run_shell_in_dir(dir: &Path, command_str: &str) -> Result<TestRunResult, String> {
+    if execution_tools::is_destructive_shell_command(command_str) {
+        return Err("Refusing potentially destructive shell wipe command.".to_string());
+    }
     let start = Instant::now();
     let mut cmd = if cfg!(windows) {
         let mut c = Command::new("powershell");
-        c.args(["-NoProfile", "-Command", command_str]);
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command_str]);
         c
     } else {
         let mut c = Command::new("sh");
         c.args(["-c", command_str]);
         c
     };
-    cmd.current_dir(dir);
+    cmd.current_dir(dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .map_err(|e| format!("Failed to start command: {e}"))?;
+    let pid = child.id();
+    let timeout = Duration::from_secs(120);
+    let timed_out = loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break false,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    execution_tools::kill_process_tree(pid);
+                    let _ = child.kill();
+                    break true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(e) => return Err(format!("Failed waiting for command: {e}")),
+        }
+    };
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("Failed reading command output: {e}"))?;
     let duration_ms = start.elapsed().as_millis() as u64;
-    let exit_code = out.status.code().unwrap_or(-1);
+    let exit_code = if timed_out {
+        -1
+    } else {
+        out.status.code().unwrap_or(-1)
+    };
     let clamp = |b: &[u8]| -> String {
         let s = String::from_utf8_lossy(b);
         redact_secrets(&s.chars().take(24_000).collect::<String>())
     };
+    let mut stderr = clamp(&out.stderr);
+    if timed_out {
+        if !stderr.is_empty() {
+            stderr.push('\n');
+        }
+        stderr.push_str("Command exceeded 120s timeout and was terminated.");
+    }
     Ok(TestRunResult {
         command: command_str.to_string(),
         exit_code,
-        passed: exit_code == 0,
+        passed: !timed_out && exit_code == 0,
         duration_ms,
         stdout: clamp(&out.stdout),
-        stderr: clamp(&out.stderr),
+        stderr,
     })
 }
 

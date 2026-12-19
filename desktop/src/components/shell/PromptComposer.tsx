@@ -1,8 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
-import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   ArrowUp,
   ArrowUpRight,
@@ -17,7 +15,6 @@ import {
   MicOff,
   Paperclip,
   Plus,
-  Search,
   ShieldAlert,
   SlidersHorizontal,
   Square,
@@ -27,6 +24,7 @@ import { useAppStore } from "../../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
 import type { ExecutionMode } from "../../lib/types";
 import { cn, formatBytes } from "../../lib/utils";
+import { ContextualPopover, ModelSelector } from "../studio";
 import { Input, Kbd } from "../ui";
 import "./PromptComposer.css";
 
@@ -86,139 +84,14 @@ const MODE_OPTIONS: {
   },
 ];
 
-interface PortalPopoverProps {
-  open: boolean;
-  anchorRef: React.RefObject<HTMLElement | null>;
-  width: number;
-  align?: "left" | "right";
-  label: string;
-  onClose: (restoreFocus?: boolean) => void;
-  children: React.ReactNode;
-}
-
-function ComposerPopover({
-  open,
-  anchorRef,
-  width,
-  align = "left",
-  label,
-  onClose,
-  children,
-}: PortalPopoverProps) {
-  const reduced = useReducedMotion();
-  const panelRef = useRef<HTMLDivElement | null>(null);
-  const [coords, setCoords] = useState<{ left: number; bottom: number; maxHeight: number }>({
-    left: 16,
-    bottom: 80,
-    maxHeight: 360,
-  });
-
-  const reposition = useCallback(() => {
-    const el = anchorRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pad = 12;
-    const effectiveWidth = Math.min(width, window.innerWidth - pad * 2);
-    let left = align === "right" ? rect.right - effectiveWidth : rect.left;
-    left = Math.max(pad, Math.min(left, window.innerWidth - effectiveWidth - pad));
-    const spaceAbove = rect.top - 64; // leave top header clear
-    const bottom = Math.max(pad, window.innerHeight - rect.top + 8);
-    setCoords({
-      left,
-      bottom,
-      maxHeight: Math.max(180, Math.min(380, spaceAbove)),
-    });
-  }, [anchorRef, width, align]);
-
-  useLayoutEffect(() => {
-    if (!open) return;
-    reposition();
-  }, [open, reposition]);
-
-  useEffect(() => {
-    if (!open) return;
-    const onResize = () => reposition();
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopPropagation();
-        onClose(true);
-        return;
-      }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const panel = panelRef.current;
-        if (!panel) return;
-        const items = Array.from(
-          panel.querySelectorAll<HTMLElement>(
-            'button:not(:disabled), input:not(:disabled), [tabindex="0"]'
-          )
-        );
-        if (items.length === 0) return;
-        const idx = items.indexOf(document.activeElement as HTMLElement);
-        if (e.target instanceof HTMLInputElement && e.key === "ArrowUp" && idx <= 0) return;
-        if (e.target instanceof HTMLInputElement && e.key !== "ArrowDown") return;
-        e.preventDefault();
-        const next =
-          e.key === "ArrowDown"
-            ? items[(idx + 1) % items.length]
-            : items[(idx - 1 + items.length) % items.length];
-        next?.focus({ preventScroll: true });
-      }
-    };
-    window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onResize, true);
-    window.addEventListener("keydown", onKey, true);
-    return () => {
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onResize, true);
-      window.removeEventListener("keydown", onKey, true);
-    };
-  }, [open, onClose, reposition]);
-
-  if (typeof document === "undefined") return null;
-
-  return createPortal(
-    <AnimatePresence>
-      {open && (
-        <>
-          <div
-            className="alpha-composer-popover-backdrop"
-            onClick={() => onClose(false)}
-            aria-hidden="true"
-          />
-          <motion.div
-            ref={panelRef}
-            role="dialog"
-            aria-label={label}
-            initial={reduced ? false : { opacity: 0, y: 6, scale: 0.985 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reduced ? undefined : { opacity: 0, y: 4, scale: 0.985 }}
-            transition={{ duration: 0.15, ease: [0.22, 1, 0.36, 1] }}
-            className="alpha-composer-popover"
-            style={{
-              left: coords.left,
-              bottom: coords.bottom,
-              width: `min(${width}px, calc(100vw - 24px))`,
-              maxHeight: coords.maxHeight,
-              overflowY: "auto",
-            }}
-          >
-            {children}
-          </motion.div>
-        </>
-      )}
-    </AnimatePresence>,
-    document.body
-  );
-}
-
 interface PromptComposerProps {
   prompt: string;
   onPromptChange: (value: string) => void;
   selectedProjectId: string;
   onProjectChange: (id: string) => void;
+  selectedProviderId?: string | null;
   selectedModel: string;
-  onModelChange: (model: string) => void;
+  onModelChange: (model: string, providerId?: string | null) => void;
   mode: ExecutionMode;
   onModeChange: (mode: ExecutionMode) => void;
   attachments: ComposerAttachment[];
@@ -235,6 +108,7 @@ export function PromptComposer({
   onPromptChange,
   selectedProjectId,
   onProjectChange,
+  selectedProviderId = null,
   selectedModel,
   onModelChange,
   mode,
@@ -272,7 +146,6 @@ export function PromptComposer({
   const [dragging, setDragging] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [openPopover, setOpenPopover] = useState<PopoverId | null>(null);
-  const [modelQuery, setModelQuery] = useState("");
   const [listening, setListening] = useState(false);
   const [voiceLevel, setVoiceLevel] = useState(0);
   const [voiceCloudActive, setVoiceCloudActive] = useState(false);
@@ -317,31 +190,18 @@ export function PromptComposer({
   );
 
   const togglePopover = (id: PopoverId) => {
-    setModelQuery("");
     setOpenPopover((curr) => (curr === id ? null : id));
   };
 
   const activeProjects = useMemo(() => projects.filter((p) => !p.archived), [projects]);
   const selectedProject = activeProjects.find((p) => p.id === selectedProjectId) ?? null;
 
-  const providerOptions = useMemo(() => {
-    const list = settings?.providers ?? [];
-    const q = modelQuery.trim().toLowerCase();
-    if (!q) return list;
-    return list.filter(
-      (p) =>
-        p.name.toLowerCase().includes(q) ||
-        p.default_model.toLowerCase().includes(q) ||
-        p.id.toLowerCase().includes(q)
-    );
-  }, [settings?.providers, modelQuery]);
-
-  const selectedProvider = (settings?.providers ?? []).find(
-    (p) => p.default_model === selectedModel || p.id === selectedModel
+  const selectedProvider = (settings?.providers ?? []).find((p) =>
+    selectedProviderId
+      ? p.id === selectedProviderId
+      : p.default_model === selectedModel || p.id === selectedModel
   );
-  const modelLabel = selectedProvider
-    ? selectedProvider.default_model || selectedProvider.name
-    : selectedModel || "Default model";
+  const modelLabel = selectedModel || selectedProvider?.default_model || selectedProvider?.name || "Select model";
 
   const liveAgents = agents?.agents ?? [];
   const selectedAgent = liveAgents.find((a) => a.id === selectedAgentId) ?? null;
@@ -455,8 +315,11 @@ export function PromptComposer({
     }
   };
 
+  const voiceToggleRef = useRef<() => Promise<void>>(async () => {});
+
   useEffect(() => {
     if (!isTauriRuntime()) return;
+    let cancelled = false;
     let unlistenVoice: (() => void) | null = null;
     let unlistenPtt: (() => void) | null = null;
     void listen<{ state?: string; level?: number; speech_ended?: boolean; error?: string }>(
@@ -470,18 +333,21 @@ export function PromptComposer({
         }
       }
     ).then((fn) => {
-      unlistenVoice = fn;
+      if (cancelled) fn();
+      else unlistenVoice = fn;
     });
     void listen("alpha://voice-ptt-triggered", () => {
-      void handleVoiceToggle();
+      void voiceToggleRef.current();
     }).then((fn) => {
-      unlistenPtt = fn;
+      if (cancelled) fn();
+      else unlistenPtt = fn;
     });
     return () => {
+      cancelled = true;
       unlistenVoice?.();
       unlistenPtt?.();
     };
-  });
+  }, [pushToast]);
 
   const handleCancelVoice = async () => {
     speechRef.current?.stop();
@@ -576,6 +442,7 @@ export function PromptComposer({
       setListening(false);
     }
   };
+  voiceToggleRef.current = handleVoiceToggle;
 
   const saveAgentConfig = async () => {
     try {
@@ -892,7 +759,7 @@ export function PromptComposer({
       </div>
 
       {/* PORTAL POPOVER: Workspace */}
-      <ComposerPopover
+      <ContextualPopover
         open={openPopover === "workspace"}
         anchorRef={workspaceBtnRef}
         width={280}
@@ -973,112 +840,26 @@ export function PromptComposer({
             </button>
           </div>
         </div>
-      </ComposerPopover>
+      </ContextualPopover>
 
-      {/* PORTAL POPOVER: Model Selector */}
-      <ComposerPopover
+      {/* SIGNATURE SPATIAL POPOVER: Model & Provider Selector */}
+      <ModelSelector
         open={openPopover === "model"}
         anchorRef={modelBtnRef}
-        width={320}
+        selectedProviderId={selectedProviderId}
+        selectedModel={selectedModel}
+        providersFallback={settings?.providers ?? []}
         align="right"
-        label="Model selector"
+        onSelect={(sel) => {
+          if (sel) onModelChange(sel.model, sel.providerId);
+          else onModelChange("", null);
+        }}
         onClose={(restore) => closePopover("model", restore)}
-      >
-        <div className="p-2">
-          <div className="relative mb-2">
-            <Search className="pointer-events-none absolute left-2.5 top-[9px] h-3.5 w-3.5 text-[var(--text-tertiary)]" aria-hidden="true" />
-            <Input
-              value={modelQuery}
-              onChange={(e) => setModelQuery(e.target.value)}
-              placeholder="Search configured providers…"
-              aria-label="Search models"
-              className="h-8 pl-8 text-[12px]"
-              autoFocus
-            />
-          </div>
-          <div className="space-y-0.5">
-            <button
-              type="button"
-              onClick={() => {
-                onModelChange("");
-                closePopover("model", true);
-              }}
-              className={cn(
-                "flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer",
-                !selectedModel && "bg-[var(--bg-elevated)]"
-              )}
-            >
-              <span>
-                <span className="block text-[12.5px] font-medium text-[var(--text-primary)]">
-                  Default model
-                </span>
-                <span className="block font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                  Use CLI / config.toml default
-                </span>
-              </span>
-              {!selectedModel && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
-            </button>
-
-            {providerOptions.length === 0 ? (
-              <p className="px-2.5 py-3 text-[12px] text-[var(--text-tertiary)]">
-                {isTauriRuntime()
-                  ? "No matching providers."
-                  : "Connect inside Tauri to detect configured providers and models."}
-              </p>
-            ) : (
-              providerOptions.map((p) => {
-                const value = p.default_model || p.id;
-                const available = p.configured || p.local;
-                const selected = selectedModel === value;
-                return (
-                  <button
-                    key={p.id}
-                    type="button"
-                    disabled={!available}
-                    onClick={() => {
-                      onModelChange(value);
-                      closePopover("model", true);
-                    }}
-                    className={cn(
-                      "flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-2 text-left transition-colors",
-                      available
-                        ? "hover:bg-[var(--bg-hover)] cursor-pointer"
-                        : "opacity-50 cursor-not-allowed",
-                      selected && "bg-[var(--bg-elevated)]"
-                    )}
-                  >
-                    <span className="min-w-0">
-                      <span className="block truncate text-[12.5px] font-medium text-[var(--text-primary)]">
-                        {p.name}
-                      </span>
-                      <span className="block truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                        {value} · {p.local ? "local" : p.configured ? "configured" : "unavailable"}
-                      </span>
-                    </span>
-                    {selected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" aria-hidden="true" />}
-                  </button>
-                );
-              })
-            )}
-          </div>
-          <div className="mt-2 border-t border-[var(--border-subtle)] pt-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                closePopover("model", false);
-                openSettingsSection("providers");
-              }}
-              className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <span>Configure providers</span>
-              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          </div>
-        </div>
-      </ComposerPopover>
+        onOpenSettings={() => openSettingsSection("providers")}
+      />
 
       {/* PORTAL POPOVER: Agent / Team Selector */}
-      <ComposerPopover
+      <ContextualPopover
         open={openPopover === "agent"}
         anchorRef={agentBtnRef}
         width={300}
@@ -1165,10 +946,10 @@ export function PromptComposer({
             </button>
           </div>
         </div>
-      </ComposerPopover>
+      </ContextualPopover>
 
       {/* PORTAL POPOVER: Execution Mode */}
-      <ComposerPopover
+      <ContextualPopover
         open={openPopover === "mode"}
         anchorRef={modeBtnRef}
         width={296}
@@ -1217,10 +998,10 @@ export function PromptComposer({
             );
           })}
         </div>
-      </ComposerPopover>
+      </ContextualPopover>
 
       {/* PORTAL POPOVER: Agent & Context Limits */}
-      <ComposerPopover
+      <ContextualPopover
         open={openPopover === "limits"}
         anchorRef={limitsBtnRef}
         width={300}
@@ -1297,7 +1078,7 @@ export function PromptComposer({
             </div>
           </div>
         </div>
-      </ComposerPopover>
+      </ContextualPopover>
     </div>
   );
 }

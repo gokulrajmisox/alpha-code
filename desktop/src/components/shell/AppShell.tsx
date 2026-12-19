@@ -342,7 +342,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       <div className="shrink-0 px-3 pt-2.5 pb-1">
         <header
           aria-label="Global product header"
-          className="relative z-40 flex h-[var(--topbar-height)] w-full items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)]/95 px-2.5 backdrop-blur-sm sm:px-3"
+          className="relative z-40 flex h-[var(--topbar-height)] w-full items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)] px-2.5 sm:px-3"
           style={{ boxShadow: "var(--shadow-sm)" }}
         >
           {/* LEFT: Dual Product Switcher (ALPHA CODE / ALPHA VISION) + Optional Rail Toggle */}
@@ -371,14 +371,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 }}
                 aria-current={!isVisionProduct ? "true" : undefined}
                 className={cn(
-                  "flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
+                  "relative flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
                   !isVisionProduct
-                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    ? "text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
                 title="ALPHA CODE (G then H)"
               >
-                <AlphaWordmark compact />
+                {!isVisionProduct && (
+                  <motion.span
+                    layoutId="alpha-product-switch-bg"
+                    transition={reduced ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 38, mass: 0.7 }}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-[var(--radius-xs)] bg-[var(--bg-active)]"
+                  />
+                )}
+                <span className="relative z-10 flex items-center">
+                  <AlphaWordmark compact />
+                </span>
               </button>
 
               <button
@@ -389,14 +399,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 }}
                 aria-current={isVisionProduct ? "true" : undefined}
                 className={cn(
-                  "flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
+                  "relative flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
                   isVisionProduct
-                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    ? "text-[var(--text-primary)]"
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
                 title="ALPHA VISION (G then D)"
               >
-                <AlphaVisionWordmark compact />
+                {isVisionProduct && (
+                  <motion.span
+                    layoutId="alpha-product-switch-bg"
+                    transition={reduced ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 38, mass: 0.7 }}
+                    aria-hidden="true"
+                    className="absolute inset-0 rounded-[var(--radius-xs)] bg-[var(--bg-active)]"
+                  />
+                )}
+                <span className="relative z-10 flex items-center">
+                  <AlphaVisionWordmark compact />
+                </span>
               </button>
             </div>
 
