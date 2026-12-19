@@ -112,6 +112,10 @@ export function ContextualPopover({
   useEffect(() => {
     if (!open) return;
     const onResize = () => reposition();
+    const onScroll = (e: Event) => {
+      if (e.target instanceof Node && panelRef.current?.contains(e.target)) return;
+      reposition();
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -142,11 +146,11 @@ export function ContextualPopover({
       }
     };
     window.addEventListener("resize", onResize);
-    window.addEventListener("scroll", onResize, true);
+    window.addEventListener("scroll", onScroll, true);
     window.addEventListener("keydown", onKey, true);
     return () => {
       window.removeEventListener("resize", onResize);
-      window.removeEventListener("scroll", onResize, true);
+      window.removeEventListener("scroll", onScroll, true);
       window.removeEventListener("keydown", onKey, true);
     };
   }, [open, onClose, reposition]);

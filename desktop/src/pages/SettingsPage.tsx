@@ -66,6 +66,14 @@ export default function SettingsPage() {
   // Write-only API key draft (cleared immediately after save; stored keys are never read back).
   const [keyProvider, setKeyProvider] = useState("openai");
   const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [keyRowId, setKeyRowId] = useState<string | null>(null);
+  const [keyRowDraft, setKeyRowDraft] = useState("");
+  const [removingKeyId, setRemovingKeyId] = useState<string | null>(null);
+  const [keyFeedback, setKeyFeedback] = useState<{
+    tone: "success" | "error";
+    providerId: string;
+    message: string;
+  } | null>(null);
   const [registry, setRegistry] = useState<ProviderRegistryEntry[]>([]);
   const [probingId, setProbingId] = useState<string | null>(null);
   const [diagnosingId, setDiagnosingId] = useState<string | null>(null);
@@ -131,7 +139,12 @@ export default function SettingsPage() {
     void alphaIpc
       .listProvidersRegistry()
       .then((list) => {
-        if (!cancelled) setRegistry(list);
+        if (cancelled) return;
+        setRegistry(list);
+        const nonLocal = list.filter((p) => !p.local);
+        if (nonLocal.length > 0) {
+          setKeyProvider((curr) => (nonLocal.some((p) => p.id === curr) ? curr : nonLocal[0].id));
+        }
       })
       .catch(() => {});
     return () => {
@@ -300,23 +313,75 @@ export default function SettingsPage() {
     }
   };
 
-  const handleSaveKey = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!apiKeyDraft.trim()) return;
+  const saveKeyForProvider = async (providerId: string, rawKey: string, inline: boolean) => {
+    const clean = rawKey.trim();
+    if (!clean) return;
     setSaving(true);
+    setKeyFeedback(null);
     try {
-      const res = await alphaIpc.saveProviderKey(keyProvider, apiKeyDraft.trim());
-      setApiKeyDraft("");
-      await refreshAll();
+      const res = await alphaIpc.saveProviderKey(providerId, clean);
+      if (inline) {
+        setKeyRowDraft("");
+        if (res.ok) setKeyRowId(null);
+      } else {
+        setApiKeyDraft("");
+      }
+      setKeyFeedback({
+        tone: res.ok ? "success" : "error",
+        providerId,
+        message: res.message,
+      });
       pushToast({
         title: res.ok ? "Credential stored" : "Could not store key",
         description: res.message,
         tone: res.ok ? "success" : "error",
       });
+      if (isTauriRuntime()) {
+        const updated = await alphaIpc.listProvidersRegistry();
+        setRegistry(updated);
+      }
+      void refreshAll();
     } catch (err) {
-      pushToast({ title: "Could not store key", description: String(err), tone: "error" });
+      const message = String(err);
+      setKeyFeedback({ tone: "error", providerId, message });
+      pushToast({ title: "Could not store key", description: message, tone: "error" });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveKey = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveKeyForProvider(keyProvider, apiKeyDraft, false);
+  };
+
+  const handleRemoveKey = async (providerId: string) => {
+    if (removingKeyId) return;
+    setRemovingKeyId(providerId);
+    setKeyFeedback(null);
+    try {
+      const res = await alphaIpc.removeProviderKey(providerId);
+      setKeyFeedback({
+        tone: res.ok ? "success" : "error",
+        providerId,
+        message: res.message,
+      });
+      pushToast({
+        title: res.ok ? "Credential removed" : "Could not remove key",
+        description: res.message,
+        tone: res.ok ? "info" : "error",
+      });
+      if (isTauriRuntime()) {
+        const updated = await alphaIpc.listProvidersRegistry();
+        setRegistry(updated);
+      }
+      void refreshAll();
+    } catch (err) {
+      const message = String(err);
+      setKeyFeedback({ tone: "error", providerId, message });
+      pushToast({ title: "Could not remove key", description: message, tone: "error" });
+    } finally {
+      setRemovingKeyId(null);
     }
   };
 
@@ -500,6 +565,26 @@ export default function SettingsPage() {
                           )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
+                          {!p.local && (
+                            <Button
+                              size="sm"
+                              variant={keyRowId === p.id ? "primary" : "secondary"}
+                              onClick={() => {
+                                setKeyFeedback(null);
+                                if (keyRowId === p.id) {
+                                  setKeyRowId(null);
+                                  setKeyRowDraft("");
+                                } else {
+                                  setKeyRowId(p.id);
+                                  setKeyRowDraft("");
+                                  setKeyProvider(p.id);
+                                }
+                              }}
+                            >
+                              <KeyRound className="h-3 w-3" aria-hidden="true" />
+                              {p.configured ? "Update key" : "Set key"}
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="ghost"
@@ -537,6 +622,83 @@ export default function SettingsPage() {
                           </StatusBadge>
                         </div>
                       </div>
+
+                      {!p.local && keyRowId === p.id && (
+                        <form
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            void saveKeyForProvider(p.id, keyRowDraft, true);
+                          }}
+                          className="rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] p-3 space-y-2"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11.5px]">
+                            <span className="text-[var(--text-secondary)]">
+                              Stored write-only as{" "}
+                              <code className="font-mono text-[var(--text-primary)]">{p.env_var || "(unset)"}</code>{" "}
+                              in your OS credential vault.
+                            </span>
+                            {p.configured && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                disabled={removingKeyId === p.id}
+                                onClick={() => void handleRemoveKey(p.id)}
+                              >
+                                <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                {removingKeyId === p.id ? "Removing…" : "Remove key"}
+                              </Button>
+                            )}
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <Input
+                              type="password"
+                              autoComplete="off"
+                              value={keyRowDraft}
+                              onChange={(e) => setKeyRowDraft(e.target.value)}
+                              placeholder={`Paste API key for ${p.name} — never echoed back`}
+                              aria-label={`API key for ${p.name}`}
+                              className="h-8 flex-1 min-w-[200px]"
+                            />
+                            <Button type="submit" size="sm" variant="primary" disabled={saving || !keyRowDraft.trim()}>
+                              {saving ? "Saving…" : "Save key"}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => {
+                                setKeyRowId(null);
+                                setKeyRowDraft("");
+                              }}
+                            >
+                              Cancel
+                            </Button>
+                          </div>
+                          {keyRowDraft.trim().length > 0 && (
+                            <KeyReveal
+                              value={keyRowDraft}
+                              label="Unsaved API key draft"
+                              mode="hold"
+                              copyable={false}
+                              hideAfter={4000}
+                              radius={8}
+                            />
+                          )}
+                        </form>
+                      )}
+
+                      {keyFeedback && keyFeedback.providerId === p.id && (
+                        <p
+                          role={keyFeedback.tone === "error" ? "alert" : "status"}
+                          className={cn(
+                            "text-[11.5px]",
+                            keyFeedback.tone === "error" ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"
+                          )}
+                        >
+                          {keyFeedback.message}
+                        </p>
+                      )}
 
                       <div className="flex flex-wrap items-center gap-2">
                         <Input
@@ -665,22 +827,47 @@ export default function SettingsPage() {
                   <span>Add or replace API key (write-only)</span>
                 </div>
                 <div className="flex flex-wrap gap-2">
-                  <Select value={keyProvider} onChange={(e) => setKeyProvider(e.target.value)}>
-                    <option value="anthropic">Anthropic</option>
-                    <option value="openai">OpenAI</option>
-                    <option value="gemini">Google Gemini</option>
-                    <option value="deepseek">DeepSeek</option>
-                    <option value="mistral">Mistral AI</option>
-                    <option value="openrouter">OpenRouter</option>
-                    <option value="groq">Groq</option>
-                    <option value="together">Together AI</option>
-                    <option value="fireworks">Fireworks AI</option>
-                    <option value="huggingface">Hugging Face Inference</option>
-                    <option value="zai">Z.AI GLM</option>
-                    <option value="nararouter">NaraRouter</option>
-                    {registry.filter((r) => r.custom && !r.shadowed_builtin).map((r) => (
-                      <option key={r.id} value={r.id}>{r.name}</option>
-                    ))}
+                  <Select
+                    aria-label="Provider for API key"
+                    value={keyProvider}
+                    onChange={(e) => {
+                      setKeyProvider(e.target.value);
+                      setKeyFeedback(null);
+                    }}
+                  >
+                    {(() => {
+                      const seen = new Set<string>();
+                      const opts = registry.filter((r) => {
+                        if (r.local || seen.has(r.id)) return false;
+                        seen.add(r.id);
+                        return true;
+                      });
+                      if (opts.length > 0) {
+                        return opts.map((r) => (
+                          <option key={r.id} value={r.id}>
+                            {r.name} ({r.id}) · {r.configured ? "configured" : "no key"}
+                          </option>
+                        ));
+                      }
+                      return [
+                        ["anthropic", "Anthropic"],
+                        ["openai", "OpenAI"],
+                        ["gemini", "Google Gemini"],
+                        ["deepseek", "DeepSeek"],
+                        ["mistral", "Mistral AI"],
+                        ["openrouter", "OpenRouter"],
+                        ["groq", "Groq"],
+                        ["together", "Together AI"],
+                        ["fireworks", "Fireworks AI"],
+                        ["huggingface", "Hugging Face Inference"],
+                        ["zai", "Z.AI GLM"],
+                        ["nararouter", "NaraRouter"],
+                      ].map(([id, label]) => (
+                        <option key={id} value={id}>
+                          {label}
+                        </option>
+                      ));
+                    })()}
                   </Select>
                   <Input
                     type="password"
@@ -692,9 +879,20 @@ export default function SettingsPage() {
                     aria-label="API key"
                   />
                   <Button type="submit" variant="primary" disabled={saving || !apiKeyDraft.trim()}>
-                    Save key
+                    {saving ? "Saving…" : "Save key"}
                   </Button>
                 </div>
+                {keyFeedback && keyFeedback.providerId === keyProvider && (
+                  <p
+                    role={keyFeedback.tone === "error" ? "alert" : "status"}
+                    className={cn(
+                      "text-[11.5px]",
+                      keyFeedback.tone === "error" ? "text-[var(--danger)]" : "text-[var(--text-secondary)]"
+                    )}
+                  >
+                    {keyFeedback.message}
+                  </p>
+                )}
                 {apiKeyDraft.trim().length > 0 && (
                   <div className="space-y-1.5 pt-1">
                     <KeyReveal
@@ -999,6 +1197,12 @@ export default function SettingsPage() {
                 Manage OAuth logins via <code className="font-mono text-[var(--text-primary)]">alpha login</code> or{" "}
                 <code className="font-mono text-[var(--text-primary)]">alpha account status</code>.
               </p>
+              <div className="pt-2">
+                <Button size="sm" variant="secondary" onClick={() => setSection("providers")}>
+                  <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
+                  Manage API keys in Models &amp; providers
+                </Button>
+              </div>
             </>
           )}
 

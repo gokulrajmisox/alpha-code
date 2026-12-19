@@ -382,6 +382,66 @@ export const alphaIpc = {
     return invoke("vision_embedded_set_profile", { profile });
   },
 
+  async visionListWindows(): Promise<import("./types").VisionWindowSnapshot[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_list_windows");
+  },
+
+  async visionFrameHistory(): Promise<import("./types").FrameSnapshotEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_frame_history");
+  },
+
+  async visionClearFrameHistory(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("vision_clear_frame_history");
+  },
+
+  async visionGroundTarget(
+    query: string,
+    monitorId?: string
+  ): Promise<import("./types").GroundingResult> {
+    requireTauri();
+    return invoke("vision_ground_target", { query, monitorId: monitorId ?? null });
+  },
+
+  async visionAnalyzeScreen(input: {
+    provider_id: string;
+    model_id?: string | null;
+    prompt: string;
+    monitor_id?: string | null;
+    frame_id?: number | null;
+  }): Promise<import("./types").VisionAnalysisReply> {
+    requireTauri();
+    return invoke("vision_analyze_screen", {
+      providerId: input.provider_id,
+      modelId: input.model_id ?? null,
+      prompt: input.prompt,
+      monitorId: input.monitor_id ?? null,
+      frameId: input.frame_id ?? null,
+    });
+  },
+
+  async visionGetTimeline(opts?: {
+    query?: string;
+    modeFilter?: string;
+    statusFilter?: string;
+    limit?: number;
+  }): Promise<import("./types").VisionTimelineEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_get_timeline", {
+      query: opts?.query ?? null,
+      modeFilter: opts?.modeFilter ?? null,
+      statusFilter: opts?.statusFilter ?? null,
+      limit: opts?.limit ?? 80,
+    });
+  },
+
+  async visionClearTimeline(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("vision_clear_timeline");
+  },
+
   async toggleCommandBar(): Promise<boolean> {
     requireTauri();
     return invoke("toggle_command_bar");
@@ -395,6 +455,11 @@ export const alphaIpc = {
   async setCommandBarPosition(x: number, y: number): Promise<import("./types").CommandBarPosition> {
     requireTauri();
     return invoke("set_command_bar_position", { x, y });
+  },
+
+  async resizeCommandBar(height: number): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("resize_command_bar", { height });
   },
 
   // --- UNIFIED LOCAL-FIRST VOICE ENGINE ---
@@ -607,6 +672,24 @@ export const alphaIpc = {
       providerId,
       apiKey,
     });
+  },
+
+  async removeProviderKey(providerId: string): Promise<{ ok: boolean; message: string }> {
+    requireTauri();
+    return invoke<{ ok: boolean; message: string }>("remove_provider_key", {
+      providerId,
+    });
+  },
+
+  async captureScreenshotAttachment(): Promise<{
+    path: string;
+    name: string;
+    size: number;
+    preview_url: string;
+    is_image: boolean;
+  }> {
+    requireTauri();
+    return invoke("capture_screenshot_attachment");
   },
 
   async addMcpServer(name: string, transport: string, target: string): Promise<AppSettings> {

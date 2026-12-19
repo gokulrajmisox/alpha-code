@@ -381,6 +381,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       ? `${overview?.configured_providers_count} ready`
       : "No model");
 
+  const showRail = railOpen && route !== "vision";
+
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--text-body)]">
       {/* Floating Dual-Brand Monochrome Header */}
@@ -392,16 +394,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         >
           {/* LEFT: Dual Product Switcher (ALPHA CODE / ALPHA VISION) + Optional Rail Toggle */}
           <div className="flex min-w-0 items-center gap-1.5">
-            <button
-              type="button"
-              onClick={toggleRail}
-              aria-label={railOpen ? "Hide workspaces rail" : "Show workspaces rail"}
-              aria-expanded={railOpen}
-              title={`Workspaces (${isMac ? "⌘" : "Ctrl"}+B)`}
-              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer sm:inline-flex"
-            >
-              <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
+            {route !== "vision" && (
+              <button
+                type="button"
+                onClick={toggleRail}
+                aria-label={railOpen ? "Hide workspaces rail" : "Show workspaces rail"}
+                aria-expanded={railOpen}
+                title={`Workspaces (${isMac ? "⌘" : "Ctrl"}+B)`}
+                className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer sm:inline-flex"
+              >
+                <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
 
             <div
               role="group"
@@ -944,7 +948,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {/* Body Row: Optional Collapsible Workspace Rail + Main Canvas + Inspector */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <AnimatePresence initial={false}>
-          {railOpen && (
+          {showRail && (
             <motion.aside
               aria-label="Workspaces rail"
               initial={reduced ? false : { width: 0, opacity: 0 }}

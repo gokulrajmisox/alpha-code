@@ -78,6 +78,18 @@ pub fn save_secret_to_keyring(env_name: &str, secret: &str) -> Result<(), String
         .map_err(|e| format!("Could not store credential in OS vault: {e}"))
 }
 
+pub fn delete_secret_from_keyring(env_name: &str) -> Result<(), String> {
+    if !is_safe_env_var_name(env_name) {
+        return Err(format!("Invalid credential reference name: {env_name}"));
+    }
+    let entry = keyring::Entry::new(KEYRING_SERVICE, env_name)
+        .map_err(|e| format!("OS credential vault unavailable: {e}"))?;
+    match entry.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(e) => Err(format!("Could not remove credential from OS vault: {e}")),
+    }
+}
+
 pub fn get_secret_from_keyring(env_name: &str) -> Option<String> {
     let entry = keyring::Entry::new(KEYRING_SERVICE, env_name).ok()?;
     entry.get_password().ok().filter(|v| !v.trim().is_empty())

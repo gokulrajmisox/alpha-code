@@ -5,6 +5,7 @@ import {
   ArrowUp,
   ArrowUpRight,
   Bot,
+  Camera,
   Check,
   ChevronDown,
   Cpu,
@@ -144,6 +145,7 @@ export function PromptComposer({
 
   const [focused, setFocused] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [capturingShot, setCapturingShot] = useState(false);
   const [attachError, setAttachError] = useState<string | null>(null);
   const [openPopover, setOpenPopover] = useState<PopoverId | null>(null);
   const [listening, setListening] = useState(false);
@@ -217,6 +219,40 @@ export function PromptComposer({
     : !runtimeReady
       ? "Configure a provider key in Settings, start Ollama, or build `alpha` to dispatch tasks."
       : null;
+
+  const handleCaptureScreenshot = async () => {
+    if (!isTauriRuntime() || capturingShot) return;
+    setAttachError(null);
+    setCapturingShot(true);
+    try {
+      const shot = await alphaIpc.captureScreenshotAttachment();
+      onAttachmentsChange((prev) => [
+        ...prev,
+        {
+          path: shot.path,
+          name: shot.name,
+          size: shot.size,
+          previewUrl: shot.preview_url,
+          isImage: shot.is_image,
+        },
+      ]);
+      pushToast({
+        title: "Screenshot attached",
+        description: `${shot.name} (${formatBytes(shot.size)})`,
+        tone: "success",
+      });
+      textareaRef.current?.focus({ preventScroll: true });
+    } catch (err) {
+      setAttachError(String(err));
+      pushToast({
+        title: "Screenshot failed",
+        description: String(err),
+        tone: "error",
+      });
+    } finally {
+      setCapturingShot(false);
+    }
+  };
 
   const handlePickAttachments = async () => {
     setAttachError(null);
@@ -622,6 +658,19 @@ export function PromptComposer({
               >
                 <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
+
+              {isTauriRuntime() && (
+                <button
+                  type="button"
+                  disabled={capturingShot}
+                  onClick={() => void handleCaptureScreenshot()}
+                  aria-label="Capture screenshot"
+                  title="Capture screen behind ALPHA CODE and attach to prompt"
+                  className="alpha-composer-trigger alpha-composer-trigger--icon"
+                >
+                  <Camera className={cn("h-3.5 w-3.5", capturingShot && "opacity-50")} aria-hidden="true" />
+                </button>
+              )}
 
               <button
                 type="button"

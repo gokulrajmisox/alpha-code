@@ -355,6 +355,12 @@ export function ModelSelector({
     overscan: 8,
   });
 
+  useEffect(() => {
+    if (!open) return;
+    const raf = window.requestAnimationFrame(() => virtualizer.measure());
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, modelRows.length, activeProvider, virtualizer]);
+
   const handleChoose = useCallback(
     (row: ModelRowItem) => {
       if (!row.available) return;
@@ -444,7 +450,7 @@ export function ModelSelector({
       label="Model selector"
       onClose={onClose}
     >
-      <div className="flex min-h-0 flex-1 flex-col" data-custom-nav="true">
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-custom-nav="true">
         {/* Top Studio Search Bar */}
         <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
           <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
@@ -510,8 +516,8 @@ export function ModelSelector({
         </div>
 
         {/* Dual-Column Instrument Body: Provider Rail + Virtualized Model List */}
-        <div className="grid min-h-[260px] max-h-[310px] flex-1 grid-cols-1 sm:grid-cols-[172px_minmax(0,1fr)] overflow-hidden">
-          <div className="hidden border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] sm:flex sm:flex-col overflow-hidden">
+        <div className="grid h-[310px] min-h-0 max-h-[310px] flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] sm:grid-cols-[172px_minmax(0,1fr)] overflow-hidden">
+          <div className="hidden min-h-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] sm:flex sm:flex-col overflow-hidden">
             <ProviderSelector
               providers={effectiveProviders}
               activeProviderId={activeProvider}
@@ -525,7 +531,7 @@ export function ModelSelector({
             />
           </div>
 
-          <div className="flex min-h-0 flex-col overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
             {/* Compact Mobile Provider Strip (< 640px) */}
             <div className="flex gap-1 overflow-x-auto border-b border-[var(--border-subtle)] px-2 py-1.5 sm:hidden">
               <button
@@ -559,7 +565,7 @@ export function ModelSelector({
 
             <div
               ref={listParentRef}
-              className="min-h-0 flex-1 overflow-y-auto px-1.5 py-1.5"
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-1.5 py-1.5"
               role="listbox"
               aria-label="Available models"
             >

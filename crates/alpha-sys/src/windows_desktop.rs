@@ -370,13 +370,18 @@ pub fn capture_region_bgra(rect: DesktopRect) -> io::Result<CapturedBgra> {
     })
 }
 
-pub fn exclude_window_from_capture(hwnd: u64) -> io::Result<()> {
-    // SAFETY: `SetWindowDisplayAffinity` is safe to invoke with a window handle and `WDA_EXCLUDEFROMCAPTURE`.
-    let ok = unsafe { SetWindowDisplayAffinity(hwnd as usize as HWND, WDA_EXCLUDEFROMCAPTURE) };
+pub fn set_window_capture_excluded(hwnd: u64, excluded: bool) -> io::Result<()> {
+    let affinity = if excluded { WDA_EXCLUDEFROMCAPTURE } else { 0 };
+    // SAFETY: `SetWindowDisplayAffinity` accepts a valid window handle and `WDA_NONE` (0) or `WDA_EXCLUDEFROMCAPTURE`.
+    let ok = unsafe { SetWindowDisplayAffinity(hwnd as usize as HWND, affinity) };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub fn exclude_window_from_capture(hwnd: u64) -> io::Result<()> {
+    set_window_capture_excluded(hwnd, true)
 }
 
 pub fn cursor_position() -> io::Result<(i32, i32)> {

@@ -1,77 +1,55 @@
-# ALPHA VISION 2.0 — Perception, Computer-Use & Verification Architecture
+# ALPHA VISION — OpenSkydive-Inspired Architecture & UX Rebuild
 
-**Crate:** `crates/alpha-vision` (`#![forbid(unsafe_code)]`)  
-**Prior Baseline:** `docs/ALPHA_VISION_ARCHITECTURE_AND_LICENSING.md`
+**Date:** 2026-12-19
+**Primary Interaction Reference:** `ThinkFlowLab/openSkydive` (Apache-2.0 — clean-room architecture & layout inspiration only; zero code, mascot, logo, or branding copied).
 
----
+## 1. Design Philosophy & Structural Reset
 
-## 1. Architecture Overview
+ALPHA VISION replaced the dashboard layout (left chat sidebar, right intelligence panel, decorative circular orb, permanent Timeline/Safety tabs, and tiny mode tabs) with two calm, native desktop-assistant states:
 
-```mermaid
-flowchart TB
-  TASK["VisionTaskRequest (objective, target_app, permitted_actions, expected_result)"] --> LOOP["ObservePlanActVerifyEngine"]
-  LOOP --> OBS["1. Observe (CaptureManager + FrameHistoryRing)"]
-  OBS --> OCR["TesseractCliOcrEngine (TSV boxes + confidence)"]
-  OBS --> A11Y["PlatformAccessibilityInspector (Windows UIA PowerShell / honest stub elsewhere)"]
-  OCR --> UI["2. Understand (UiUnderstandingEngine)"]
-  A11Y --> UI
-  UI --> PLAN["3. Plan & Ground (accessibility-first, OCR-fallback)"]
-  PLAN --> RISK["4. Validate (RiskLevel + PermissionProfile)"]
-  RISK --> SAFE["5. SafetyController + PhysicalApprovalToken"]
-  SAFE --> ACT["6. Execute (DesktopBackend)"]
-  ACT --> OBS2["7. Observe Again & Compute Pixel Diff"]
-  OBS2 --> VER["8. Verify (diff, window delta, unexpected ErrorDialog detection)"]
-```
+1. **Compact Floating Command Pill (`FloatingCommandBar.tsx` + native window `command-bar`)**
+   - Default global hotkey: `Ctrl+Shift+Space` (native Win32 `RegisterHotKey` inside `crates/alpha-sys`).
+   - Dimensions: `640px` fixed width (`48px` collapsed single row, `rounded-[24px]`), positioned top-center by default, draggable with persisted coordinates (`desktop-command-bar.json`).
+   - Contains: drag grip, monochrome state dot, original `AlphaVisionMark`, command input / active task title, live status label, Mic toggle, `Pause`/`Stop` while executing, Expand/Collapse chevron, and Dismiss (`X`).
+   - Height-only expansion (`62px` → `460px` via `resize_command_bar`) prevents horizontal jumping.
+2. **Idle Welcome + Expanded Task Panel (`AlphaVisionWorkspace.tsx`)**
+   - The left `CHATS` rail automatically hides on `route === "vision"` (`AppShell.tsx`) so ALPHA VISION gets an uncluttered, full-width canvas.
+   - **Idle Welcome:** Four large, obvious start buttons (`2×2` grid):
+     - **Ask Alpha** — natural text/voice conversation via the selected model.
+     - **Watch My Screen** — read-only `GUIDE` capture, active window reading, OCR/UI Automation grounding, and visual analysis.
+     - **Control My Desktop** — natural instruction with permissions, safety confirmations, and `ACT` execution.
+     - **Automate a Task** — multi-step `DRY RUN` plan-first workflow before approved execution.
+   - **Expanded Task Panel:** Clean centered thread (`max-w-[700px]`, widening to `max-w-[1140px]` when Screen Viewer is active) showing task title, `Pause`/`Resume`/`Take Control`/`Stop`, real step progress list, conversation turns, inline `AgentGate` confirmation, dry-run plan review, follow-up input with contextual mode `<Select>` and provider `<Select>`, and a collapsed-by-default **Run inspector**.
+   - **Progressive-Disclosure Drawers:** `Permissions` (`read_only` / `approval_required` / `trusted`) and `History` (`ExecutionTimeline` with search, mode/status filters, JSON export, clear) open on demand from subtle footer links.
 
----
+## 2. Recursive Screen Capture Fix (`WDA_EXCLUDEFROMCAPTURE`)
 
-## 2. Perception Adapters (`crates/alpha-vision/src/perception.rs`)
+- **Root Cause:** Previously, `SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)` was applied only to the standalone `command-bar` window — not to the `main` ALPHA CODE window — causing full-screen previews inside `VisionPage` to capture themselves recursively.
+- **Fix (`desktop/src-tauri/src/vision_bridge.rs` + `lib.rs`):**
+  - Added `exclude_self_windows_from_capture(app, state)` applying Win32 `WDA_EXCLUDEFROMCAPTURE` to both `main` and `command-bar` on startup and before every `vision_capture_gated` call.
+  - Added `self_excluded: AtomicBool` so `GatedCaptureReply.hud_excluded` reports the actual Win32 affinity result instead of assuming success.
+  - Filtered ALPHA CODE's own windows (`"ALPHA CODE"`, `"ALPHA CODE Command Bar"`, `"ALPHA VISION"`) out of `vision_list_windows`.
+- **Verified:** Real Windows 11 capture returned `1920×1080` with `hud_excluded: true` showing the real background window directly behind ALPHA CODE (zero mirror loop).
 
-- **Screen Capture:** Existing `CaptureManager` + Win32 GDI (`WDA_EXCLUDEFROMCAPTURE`) + Linux X11/Wayland + macOS + `MockDesktopBackend`. Upgraded with `FrameHistoryRing` (bounded 24-entry metadata ring) and target-aware `POST /api/observe` (`primary_monitor`, `active_window`, `virtual_desktop`, `monitor`, `window`).
-- **OCR (`OcrEngine`):** `TesseractCliOcrEngine` invokes local `tesseract <tmp> stdout tsv`, parses word bounding boxes, confidence `[0..1]`, and line groups, and deletes temporary files immediately. When `tesseract` is not installed on `PATH`, it reports `available: false` honestly.
-- **Accessibility (`AccessibilityInspector`):** `PlatformAccessibilityInspector` executes a bounded, read-only Windows UI Automation (`System.Windows.Automation`) probe on Windows without introducing `unsafe` COM code inside `alpha-vision`. On Linux/macOS it honestly reports `available: false` until AT-SPI / AX adapters are wired.
-- **UI Understanding (`UiUnderstandingEngine`):** Classifies `Button`, `TextInput`, `Menu`, `Dialog`, `ErrorDialog`, `Tab`, `List`, `Table`, `Toolbar`, `Browser`, `Terminal`, `IdePanel`, and `Text` strictly from real accessibility nodes, window metadata, and OCR blocks.
+## 3. Backend Capabilities Added (Preserving Existing Contracts)
 
----
+- `vision_list_windows` — visible external windows sorted foreground-first.
+- `vision_frame_history` / `vision_clear_frame_history` — bounded in-memory ring (`8` PNG frames) powering screenshot history and the before/after comparison slider.
+- `vision_ground_target` — ranked UI Automation + OCR candidate matching with confidence score, ambiguity detection, frame freshness, and recommended strategy.
+- `vision_analyze_screen` — multimodal screen analysis supporting OpenAI-compatible, Anthropic Messages, Gemini native, and Ollama native image payloads; honestly reports `capability_mismatch: true` with configured vision-capable alternatives when a text-only model is chosen.
+- `vision_get_timeline` / `vision_clear_timeline` — atomic JSON timeline persistence (`vision-timeline.json`, capped at `120` records, zero screenshot bytes or API keys).
+- `resize_command_bar` — smooth fixed-width height-only native resizing for the floating command pill.
+- Removed decorative `AlphaIntelligenceCore.tsx` circular orb component.
 
-## 3. Computer-Use & Safety Policy (`crates/alpha-vision/src/computer_use.rs`)
+## 4. Strict Monochrome System
 
-### Risk Classification Matrix
+- Zero blue accents anywhere (`--accent: #F4F4F2` dark / `#141416` light).
+- Bundled Geist Sans & Geist Mono typography.
+- Restrained semantic indicators strictly for status dots, approvals, and errors.
 
-| Risk Level | Examples | `ReadOnly` | `ApprovalRequired` | `Trusted` |
-|---|---|---|---|---|
-| `Low` | Clipboard read, wait, screen observation | Allowed | Allowed | Allowed |
-| `Medium` | Focus window, scroll, non-destructive click/type | Blocked | Allowed | Allowed |
-| `High` | Window close, `Alt+F4`, app installers, `git push`, `settings` clicks | Blocked | Approval required | Allowed |
-| `Critical` | Credential managers (`1Password`, `Bitwarden`, `KeePass`), `rm -rf`, `del /f`, `drop table`, `publish`, `Delete` keys | Blocked | **Physical approval always required** | **Physical approval always required** |
+## 5. Honest Platform Boundaries
 
-### Application Adapters
-
-`detect_app_adapter` identifies `Browser`, `VsCode`, `Terminal`, `FileExplorer`, `GitClient`, and `Generic`, attaching `recommended_interaction_strategy` so agents prefer structured APIs/CLI/accessibility interfaces over blind pixel clicking.
-
-### Grounding & Verification
-
-- `ground_element_by_label` prefers exact accessibility match, then substring accessibility match, then OCR fallback. If an element cannot be grounded, execution stops (`blocked`) instead of guessing coordinates.
-- `compute_frame_diff_ratio` computes normalized before/after byte differences from real captured frames.
-- Unexpected `ErrorDialog` elements fail verification (`verification_failed`) and stop the workflow immediately.
-
----
-
-## 4. REST API Additions (`crates/alpha-vision/src/ui_server.rs`)
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /api/perception` | Run observation + OCR + accessibility + UI understanding |
-| `GET /api/frames` | Bounded frame history metadata |
-| `GET /api/audit` | Safety audit tail |
-| `POST /api/policy` | Set `permission_profile` (`read_only`, `approval_required`, `trusted`) and `local_only` |
-| `POST /api/verify-task` | Execute a `VisionTaskRequest` through `ObservePlanActVerifyEngine` |
-| `POST /api/observe` | Extended to accept `target` and `target_id` |
-| `POST /api/voice` | Fixed to return actual `runtime.status().voice.mic_streaming` and `voice_mode` |
-
----
-
-## 5. Verification Status
-
-- Unit/integration tests in `crates/alpha-vision/tests/vision_v2_tests.rs` **PASS** on Linux using `MockDesktopBackend` and static OCR/A11y fixtures.
-- Live Windows UI Automation PowerShell probe, Win32 `SendInput`, and live `tesseract` binary execution are **IMPLEMENTED BUT UNVERIFIED** on this Linux VM (require native Windows / installed `tesseract`).
+- `GUIDE` mode is strictly read-only.
+- `DRY RUN` generates plans without executing input actions.
+- `BACKGROUND` mode honestly reports `background_unavailable` on Win32 GDI/`SendInput` desktops rather than pretending foreground mouse moves run in the background.
+- Vision capability validation checks declared provider/model metadata honestly; it never simulates image understanding on text-only models.

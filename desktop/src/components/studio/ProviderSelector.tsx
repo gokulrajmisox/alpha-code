@@ -33,7 +33,7 @@ export function ProviderSelector({
       role="tablist"
       aria-label="Model providers"
       aria-orientation="vertical"
-      className={cn("flex flex-col gap-0.5 overflow-y-auto p-1.5", className)}
+      className={cn("flex min-h-0 flex-col gap-0.5 overflow-y-auto overscroll-contain p-1.5", className)}
     >
       {showAllOption && (
         <button

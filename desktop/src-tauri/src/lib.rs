@@ -43,8 +43,8 @@ use provider_registry::{
     ProviderRegistryEntry,
 };
 use secret_store::{
-    env_var_for_provider, is_safe_env_var_name, resolve_provider_env_for_spawn,
-    resolve_provider_env_with_extra, save_secret_to_keyring,
+    delete_secret_from_keyring, env_var_for_provider, is_safe_env_var_name,
+    resolve_provider_env_for_spawn, resolve_provider_env_with_extra, save_secret_to_keyring,
     validate_api_key,
 };
 use serde_json::{json, Value};
@@ -3507,21 +3507,25 @@ async fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> 
     Ok(build_app_settings())
 }
 
-#[tauri::command]
-fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply, String> {
-    let env_name = match env_var_for_provider(&provider_id) {
-        Ok(env) => env.to_string(),
-        Err(_) => {
-            let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
-            let Some(found) = entries.into_iter().find(|e| e.id == provider_id) else {
-                return Err(format!("Unsupported provider: {provider_id}"));
-            };
+fn resolve_provider_env_name(provider_id: &str) -> Result<String, String> {
+    let entries = registry_with_prefs();
+    if let Some(found) = entries.into_iter().find(|e| e.id == provider_id) {
+        if found.local && found.env_var.trim().is_empty() {
+            return Err(format!("Local provider '{}' does not require an API key.", found.name));
+        }
+        if !found.env_var.trim().is_empty() {
             if !is_safe_env_var_name(&found.env_var) {
                 return Err(format!("Invalid credential reference name for '{provider_id}'."));
             }
-            found.env_var
+            return Ok(found.env_var);
         }
-    };
+    }
+    env_var_for_provider(provider_id).map(|s| s.to_string())
+}
+
+#[tauri::command]
+fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply, String> {
+    let env_name = resolve_provider_env_name(&provider_id)?;
     let clean = validate_api_key(&api_key)?;
     save_secret_to_keyring(&env_name, &clean)?;
     append_activity(
@@ -3535,6 +3539,83 @@ fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply
     Ok(ActionReply {
         ok: true,
         message: format!("Stored {env_name} in your OS credential vault (write-only)."),
+    })
+}
+
+#[tauri::command]
+fn remove_provider_key(provider_id: String) -> Result<ActionReply, String> {
+    let env_name = resolve_provider_env_name(&provider_id)?;
+    delete_secret_from_keyring(&env_name)?;
+    append_activity(
+        "system",
+        format!("Removed credential for {provider_id}"),
+        "Removed entry from OS credential vault.",
+        None,
+        None,
+        "info",
+    );
+    let still_from_env = std::env::var(&env_name)
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    let msg = if still_from_env {
+        format!("Removed {env_name} from OS vault (note: process environment variable {env_name} is still set).")
+    } else {
+        format!("Removed {env_name} from your OS credential vault.")
+    };
+    Ok(ActionReply { ok: true, message: msg })
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct ScreenshotAttachmentReply {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+    pub preview_url: String,
+    pub is_image: bool,
+}
+
+#[tauri::command]
+fn capture_screenshot_attachment(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<ScreenshotAttachmentReply, String> {
+    let _guard = vision_bridge::TempMainCaptureGuard::enter(&app, &state.vision);
+    let (frame, _changed) = state
+        .vision
+        .runtime
+        .observe_gated(
+            "composer-screenshot",
+            alpha_vision::platform::CaptureTarget::PrimaryMonitor,
+            None,
+        )
+        .map_err(|e| format!("Screen capture failed: {e}"))?;
+    if frame.image_bytes.is_empty() {
+        return Err("Screen capture returned empty image data.".to_string());
+    }
+    let ext = match frame.mime_type.as_str() {
+        "image/jpeg" => "jpg",
+        "image/webp" => "webp",
+        "image/bmp" => "bmp",
+        _ => "png",
+    };
+    let dir = alpha_home().join("cache").join("screenshots");
+    fs::create_dir_all(&dir).map_err(|e| format!("Could not create screenshot cache dir: {e}"))?;
+    let name = format!("screenshot-{}.{}", Utc::now().format("%Y%m%d-%H%M%S-%3f"), ext);
+    let path = dir.join(&name);
+    fs::write(&path, &frame.image_bytes)
+        .map_err(|e| format!("Could not save screenshot: {e}"))?;
+    let size = frame.image_bytes.len() as u64;
+    let preview_url = format!(
+        "data:{};base64,{}",
+        frame.mime_type,
+        vision_bridge::encode_base64(&frame.image_bytes)
+    );
+    Ok(ScreenshotAttachmentReply {
+        path: path.display().to_string(),
+        name,
+        size,
+        preview_url,
+        is_image: true,
     })
 }
 
@@ -3668,10 +3749,13 @@ fn vision_list_monitors(
 
 #[tauri::command]
 fn vision_capture_gated(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     monitor_id: Option<String>,
     force: Option<bool>,
 ) -> Result<vision_bridge::GatedCaptureReply, String> {
+    // Temporarily exclude main window during capture only, then restore WDA_NONE on drop.
+    let _guard = vision_bridge::TempMainCaptureGuard::enter(&app, &state.vision);
     vision_bridge::capture_gated_impl(&state.vision, monitor_id.as_deref(), force.unwrap_or(false))
 }
 
@@ -3810,6 +3894,96 @@ fn vision_embedded_set_profile(
 }
 
 #[tauri::command]
+fn vision_list_windows(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<alpha_vision::platform::WindowInfo>, String> {
+    vision_bridge::list_windows_impl(&state.vision)
+}
+
+#[tauri::command]
+fn vision_frame_history(
+    state: tauri::State<'_, AppState>,
+) -> Vec<vision_bridge::FrameSnapshotEntry> {
+    vision_bridge::list_frame_snapshots(&state.vision)
+}
+
+#[tauri::command]
+fn vision_clear_frame_history(state: tauri::State<'_, AppState>) {
+    vision_bridge::clear_frame_snapshots(&state.vision);
+}
+
+#[tauri::command]
+fn vision_ground_target(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    query: String,
+    monitor_id: Option<String>,
+) -> Result<vision_bridge::GroundingResult, String> {
+    vision_bridge::ground_target_impl(
+        &app,
+        &state.vision,
+        &alpha_home(),
+        &query,
+        monitor_id.as_deref(),
+    )
+}
+
+#[tauri::command]
+async fn vision_analyze_screen(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+    model_id: Option<String>,
+    prompt: String,
+    monitor_id: Option<String>,
+    frame_id: Option<u64>,
+) -> Result<vision_bridge::VisionAnalysisReply, String> {
+    let entries = registry_with_prefs();
+    let Some(entry) = entries.iter().find(|e| e.id == provider_id).cloned() else {
+        return Err(format!("Unknown provider '{provider_id}'."));
+    };
+    let chosen_model = model_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry.selected_model.clone())
+        .unwrap_or_else(|| entry.default_model.clone());
+    Ok(vision_bridge::analyze_screen_impl(
+        &app,
+        &state.vision,
+        &alpha_home(),
+        &legacy_secrets_path(),
+        &entry,
+        &chosen_model,
+        &prompt,
+        monitor_id.as_deref(),
+        frame_id,
+        &entries,
+    )
+    .await)
+}
+
+#[tauri::command]
+fn vision_get_timeline(
+    query: Option<String>,
+    mode_filter: Option<String>,
+    status_filter: Option<String>,
+    limit: Option<usize>,
+) -> Vec<vision_bridge::VisionTimelineEntry> {
+    vision_bridge::query_timeline(
+        &alpha_home(),
+        query.as_deref(),
+        mode_filter.as_deref(),
+        status_filter.as_deref(),
+        limit.unwrap_or(80),
+    )
+}
+
+#[tauri::command]
+fn vision_clear_timeline() -> Result<(), String> {
+    vision_bridge::clear_timeline(&alpha_home())
+}
+
+#[tauri::command]
 fn toggle_command_bar(app: tauri::AppHandle) -> Result<bool, String> {
     vision_bridge::toggle_command_bar_window(&app, &alpha_home())
 }
@@ -3825,6 +3999,11 @@ fn set_command_bar_position(
     y: i32,
 ) -> Result<vision_bridge::CommandBarPosition, String> {
     vision_bridge::save_command_bar_pos(&alpha_home(), x, y)
+}
+
+#[tauri::command]
+fn resize_command_bar(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+    vision_bridge::resize_command_bar_window(&app, height)
 }
 
 fn get_voice_manager(state: &AppState) -> Arc<voice_engine::VoiceManager> {
@@ -4252,6 +4431,7 @@ pub fn run() {
             if let Err(e) = get_or_init_execution_manager(&state, Some(app.handle())) {
                 log_event("WARN", &format!("Could not initialize execution manager on startup: {e}"));
             }
+            let _ = vision_bridge::exclude_overlay_only_from_capture(app.handle(), &state.vision);
             vision_bridge::start_global_hotkey_thread(
                 app.handle().clone(),
                 alpha_home(),
@@ -4321,9 +4501,17 @@ pub fn run() {
             vision_embedded_action,
             vision_embedded_confirm,
             vision_embedded_set_profile,
+            vision_list_windows,
+            vision_frame_history,
+            vision_clear_frame_history,
+            vision_ground_target,
+            vision_analyze_screen,
+            vision_get_timeline,
+            vision_clear_timeline,
             toggle_command_bar,
             get_command_bar_position,
             set_command_bar_position,
+            resize_command_bar,
             voice_get_status,
             voice_get_settings,
             voice_save_settings,
@@ -4387,6 +4575,8 @@ pub fn run() {
             get_settings,
             save_settings,
             save_provider_key,
+            remove_provider_key,
+            capture_screenshot_attachment,
             add_mcp_server,
             remove_mcp_server,
             launch_terminal_in_project,

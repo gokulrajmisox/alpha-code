@@ -1131,6 +1131,93 @@ export interface VisionFrameHistoryEntry {
   scale_factor: number;
 }
 
+export interface VisionWindowSnapshot {
+  id: number;
+  title: string;
+  pid: number;
+  rect: { x: number; y: number; width: number; height: number };
+  is_visible: boolean;
+  is_minimized: boolean;
+  is_foreground: boolean;
+}
+
+export interface FrameSnapshotEntry {
+  frame_id: number;
+  captured_at_ms: number;
+  width: number;
+  height: number;
+  orig_width: number;
+  orig_height: number;
+  scale_x: number;
+  scale_y: number;
+  monitor_id: string | null;
+  active_window_title: string | null;
+  byte_len: number;
+  data_url: string;
+}
+
+export interface VisionTimelineEntry {
+  id: string;
+  execution_id: string;
+  timestamp_ms: number;
+  mode: string;
+  stage: string;
+  status: string;
+  provider_id: string | null;
+  model_id: string | null;
+  active_window: string | null;
+  instruction: string;
+  summary: string;
+  actions_executed: number;
+  approval_state: string;
+  verification_result: string | null;
+  error: string | null;
+  duration_ms: number;
+}
+
+export interface GroundedCandidate {
+  id: string;
+  label: string;
+  kind: string;
+  source: string;
+  confidence: number;
+  score: number;
+  interactable: boolean;
+  bbox: { x: number; y: number; width: number; height: number };
+  reason: string;
+  recommended_strategy: string;
+}
+
+export interface GroundingResult {
+  query: string;
+  frame_id: number;
+  captured_at_ms: number;
+  active_window_title: string | null;
+  fresh: boolean;
+  total_elements_inspected: number;
+  candidates: GroundedCandidate[];
+  ambiguous: boolean;
+  recommendation: string;
+  ocr_engine: string;
+  ocr_available: boolean;
+  a11y_available: boolean;
+}
+
+export interface VisionAnalysisReply {
+  ok: boolean;
+  execution_id: string;
+  provider_id: string;
+  model_id: string;
+  frame_id: number | null;
+  active_window_title: string | null;
+  capability_mismatch: boolean;
+  suggested_alternatives: string[];
+  analysis: string | null;
+  error: string | null;
+  endpoint_path: string | null;
+  duration_ms: number;
+}
+
 // =====================================================================
 // PROJECT -> PRODUCT TYPES
 // =====================================================================
