@@ -22,18 +22,16 @@ export function AlphaMark({ size = 24, className }: AlphaMarkProps) {
 
 export function AlphaWordmark({ collapsed = false }: { collapsed?: boolean }) {
   return (
-    <span className="inline-flex items-center gap-2.5 select-none">
-      <span
-        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[7px] border border-[var(--border)] bg-[var(--bg-elevated)]"
-      >
-        <AlphaMark size={16} />
+    <span className="inline-flex items-center gap-2 select-none">
+      <span className="flex h-6 w-6 shrink-0 items-center justify-center">
+        <AlphaMark size={18} />
       </span>
       {!collapsed && (
         <span
-          className="text-[13px] font-semibold tracking-[0.2em] text-[var(--text-primary)] whitespace-nowrap"
+          className="text-[12px] font-medium tracking-[0.18em] text-[var(--text-primary)] whitespace-nowrap"
           style={{ fontFamily: "var(--font-display)" }}
         >
-          ALPHA CODE
+          ALPHA
         </span>
       )}
     </span>

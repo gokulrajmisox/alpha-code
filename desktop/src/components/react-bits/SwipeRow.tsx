@@ -33,7 +33,7 @@ export interface SwipeRowProps {
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
   onAction?: (action: SwipeAction) => void;
-  onCommit?: (action: SwipeAction) => void;
+  onCommit?: (action: SwipeAction) => void | Promise<unknown>;
   closeOnAction?: boolean;
   haptic?: boolean;
   label?: string;
@@ -72,9 +72,9 @@ const onColor = (hex: string) => {
 export default function SwipeRow({
   children,
   actions = DEFAULT_ACTIONS,
-  actionColor = "#D64C4C",
-  drawerColor = "#30343B",
-  rowColor = "var(--bg-elevated)",
+  actionColor = "var(--error)",
+  drawerColor = "var(--bg-active)",
+  rowColor = "var(--bg-app)",
   textColor = "var(--text-primary)",
   height = 58,
   radius = 10,
@@ -223,9 +223,23 @@ export default function SwipeRow({
     const fold = () => {
       setPhase("collapsing");
       foldTimer.current = window.setTimeout(() => {
-        onCommit?.(a);
-        a.onSelect?.();
-      }, collapseMs);
+        const result = onCommit?.(a);
+        if (result && typeof (result as Promise<unknown>).then === "function") {
+          (result as Promise<unknown>)
+            .then(() => {
+              a.onSelect?.();
+            })
+            .catch(() => {
+              // Restore row visibly if async backend commit failed.
+              spread.set(0);
+              landed.set(0);
+              x.set(0);
+              setPhase("idle");
+            });
+        } else {
+          a.onSelect?.();
+        }
+      }, reduce ? 0 : collapseMs);
     };
     if (viaKey || reduce) {
       if (leap) {
@@ -376,10 +390,10 @@ export default function SwipeRow({
           "--sr-row": rowColor,
           "--sr-text": textColor,
           "--sr-drawer": drawerColor,
-          "--sr-on-drawer": onColor(drawerColor),
+          "--sr-on-drawer": drawerColor.startsWith("var(") ? "var(--text-primary)" : onColor(drawerColor),
           "--sr-action": actionColor,
-          "--sr-on-action": onColor(actionColor),
-          "--sr-collapse": `${collapseMs}ms`,
+          "--sr-on-action": actionColor.startsWith("var(") ? "var(--error-ink)" : onColor(actionColor),
+          "--sr-collapse": `${reduce ? 0 : collapseMs}ms`,
           ...style,
         } as CSSProperties
       }

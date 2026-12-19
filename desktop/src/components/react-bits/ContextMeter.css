@@ -10,10 +10,10 @@
 .context-meter__panel {
   box-sizing: border-box;
   overflow: hidden;
-  border-radius: var(--cm-radius);
+  border-radius: var(--radius-md);
   background: var(--cm-bg);
-  border: 1px solid var(--border);
-  padding: 5px;
+  border: 1px solid var(--border-subtle);
+  padding: 4px;
   width: 100%;
 }
 .context-meter__toggle {
@@ -88,8 +88,8 @@
   display: grid;
   gap: 2px;
   padding: 4px;
-  border-radius: var(--cm-inner);
-  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+  background: var(--bg-app);
   border: 1px solid var(--border-subtle);
   margin-top: 4px;
 }

@@ -21,6 +21,7 @@ export interface AgentGateProps {
   defaultScope?: AgentGateScope;
   showScope?: boolean;
   reversible?: boolean;
+  disabled?: boolean;
   onDecision?: (decision: AgentGateDecision, scope: AgentGateScope) => void;
   onScopeChange?: (scope: AgentGateScope) => void;
   width?: number | string;
@@ -47,13 +48,14 @@ export default function AgentGate({
   defaultScope = "once",
   showScope = true,
   reversible = true,
+  disabled = false,
   onDecision,
   onScopeChange,
   width = 348,
-  radius = 18,
+  radius = 12,
   duration = 320,
   folderColor = "var(--text-secondary)",
-  surfaceColor = "var(--bg-surface)",
+  surfaceColor = "var(--bg-composer)",
   color = "var(--text-primary)",
   className = "",
   style,
@@ -74,7 +76,7 @@ export default function AgentGate({
   const fade = { duration: time * 0.55 };
 
   const choose = (next: AgentGateScope) => {
-    if (next === scope) return;
+    if (disabled || next === scope) return;
     setSelected(next);
     onScopeChange?.(next);
   };
@@ -91,6 +93,7 @@ export default function AgentGate({
   }, [settled]);
 
   const respond = (next: AgentGateDecision) => {
+    if (disabled) return;
     shouldFocus.current = true;
     if (controlled === undefined) setLocal(next);
     onDecision?.(next, scope);
@@ -103,6 +106,8 @@ export default function AgentGate({
       role="group"
       tabIndex={-1}
       aria-labelledby={titleId}
+      aria-busy={disabled || undefined}
+      data-disabled={disabled ? "true" : undefined}
       style={
         {
           "--ag-bg": surfaceColor,
@@ -127,11 +132,7 @@ export default function AgentGate({
             >
               <path
                 fill="currentColor"
-                d="M4 13a5 5 0 015-5h10c4 0 4 5 8 5h16a5 5 0 015 5v21a5 5 0 01-5 5H9a5 5 0 01-5-5Z"
-              />
-              <path
-                fill="#000"
-                opacity=".16"
+                opacity="0.72"
                 d="M4 13a5 5 0 015-5h10c4 0 4 5 8 5h16a5 5 0 015 5v21a5 5 0 01-5 5H9a5 5 0 01-5-5Z"
               />
               <motion.g
@@ -142,9 +143,9 @@ export default function AgentGate({
                 }}
                 transition={spring}
               >
-                <rect x="8" y="16" width="36" height="24" rx="3" fill="#ffefc9" transform="rotate(-4 26 28)" />
-                <rect x="10" y="15" width="33" height="23" rx="3" fill="white" transform="rotate(5 26 27)" />
-                <path d="M15 19h12m-12 3h19" stroke="#cbcbd0" strokeLinecap="round" />
+                <rect x="8" y="16" width="36" height="24" rx="3" fill="var(--bg-active)" transform="rotate(-4 26 28)" />
+                <rect x="10" y="15" width="33" height="23" rx="3" fill="var(--text-primary)" opacity="0.92" transform="rotate(5 26 27)" />
+                <path d="M15 19h12m-12 3h19" stroke="var(--text-tertiary)" strokeLinecap="round" />
               </motion.g>
               <motion.path
                 initial={false}
@@ -201,6 +202,7 @@ export default function AgentGate({
             type="button"
             className="agent-gate__tap agent-gate__undo"
             aria-label="Undo decision"
+            disabled={disabled}
             onClick={() => respond(null)}
             initial={{ opacity: 0, rotate: reduce ? 0 : 40 }}
             animate={{ opacity: 1, rotate: 0 }}
@@ -234,6 +236,7 @@ export default function AgentGate({
                 className="agent-gate__tap agent-gate__option"
                 data-scope={option}
                 aria-checked={scope === option}
+                disabled={disabled}
                 tabIndex={scope === option ? 0 : -1}
                 onClick={() => choose(option)}
                 onKeyDown={(e) => {
@@ -268,6 +271,7 @@ export default function AgentGate({
           <button
             type="button"
             data-deny=""
+            disabled={disabled}
             className="agent-gate__tap agent-gate__deny"
             onClick={() => respond("deny")}
           >
@@ -275,6 +279,7 @@ export default function AgentGate({
           </button>
           <button
             type="button"
+            disabled={disabled}
             className="agent-gate__tap agent-gate__allow"
             onClick={() => respond("allow")}
           >

@@ -1,4 +1,5 @@
 import { useEffect, useId, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { useReducedMotion } from "framer-motion";
 import { HugeiconsIcon } from "@hugeicons/react";
 import { Archive02Icon, Tick02Icon, Undo02Icon } from "@hugeicons/core-free-icons";
 import "./FuseButton.css";
@@ -62,6 +63,7 @@ export default function FuseButton({
   className = "",
   type = "button",
 }: FuseButtonProps) {
+  const reduce = useReducedMotion();
   const [phase, setPhase] = useState<"idle" | "armed" | "settled">("idle");
   const [instant, setInstant] = useState(false);
   const rootRef = useRef<HTMLSpanElement | null>(null);
@@ -71,6 +73,9 @@ export default function FuseButton({
   const timerRef = useRef<SVGCircleElement | null>(null);
   const rimRef = useRef<SVGRectElement | null>(null);
   const anim = useRef<Animation | null>(null);
+  const fallbackTimer = useRef<number | undefined>(undefined);
+  const startedAtRef = useRef<number>(0);
+  const committedRef = useRef(false);
   const pause = useRef({ hover: false, hidden: false, canHoverPause: false });
   const lastInput = useRef<"pointer" | "keyboard">("pointer");
   const windowRef = useRef(undoWindow);
@@ -96,10 +101,31 @@ export default function FuseButton({
     }
   };
 
+  const completeFuse = () => {
+    if (committedRef.current) return;
+    const l = latest.current;
+    l.onFuseEnd?.();
+    if (l.commitOn === "fuseEnd") {
+      committedRef.current = true;
+      l.onCommit?.("fuseEnd");
+    }
+    lastInput.current = reduce ? "keyboard" : "pointer";
+    go(l.settle === "stay" ? "settled" : "idle");
+  };
+
   const light = (from = 0) => {
+    window.clearTimeout(fallbackTimer.current);
+    anim.current?.cancel();
+    startedAtRef.current = performance.now() - from;
+    if (reduce) {
+      fallbackTimer.current = window.setTimeout(
+        completeFuse,
+        Math.max(0, windowRef.current - from)
+      );
+      return;
+    }
     const el = fuse === "timer" ? timerRef.current : fuse === "outline" ? rimRef.current : lineRef.current;
     if (!el) return;
-    anim.current?.cancel();
     const a = el.animate(fuse === "outline" || fuse === "timer" ? OUTLINE : LINE, {
       duration: windowRef.current,
       easing: "linear",
@@ -108,11 +134,7 @@ export default function FuseButton({
     if (from) a.currentTime = from;
     a.onfinish = () => {
       if (anim.current !== a) return;
-      const l = latest.current;
-      l.onFuseEnd?.();
-      if (l.commitOn === "fuseEnd") l.onCommit?.("fuseEnd");
-      lastInput.current = "pointer";
-      go(l.settle === "stay" ? "settled" : "idle");
+      completeFuse();
     };
     anim.current = a;
     syncPlayState();
@@ -120,17 +142,22 @@ export default function FuseButton({
 
   const arm = () => {
     if (disabled || phase !== "idle") return;
+    committedRef.current = false;
     windowRef.current = undoWindow;
     setSeconds(Math.ceil(undoWindow / 1000));
     pause.current.canHoverPause = false;
     pause.current.hover = false;
     light();
-    if (commitOn === "press") onCommit?.("press");
+    if (commitOn === "press") {
+      committedRef.current = true;
+      onCommit?.("press");
+    }
     go("armed");
   };
 
   const undo = () => {
     if (phase !== "armed") return;
+    window.clearTimeout(fallbackTimer.current);
     const a = anim.current;
     if (a) {
       a.onfinish = null;
@@ -143,11 +170,13 @@ export default function FuseButton({
   useEffect(() => {
     if (phase !== "armed" || fuse !== "timer") return;
     const interval = window.setInterval(() => {
-      const elapsed = Number(anim.current?.currentTime ?? 0);
+      const elapsed = reduce
+        ? performance.now() - startedAtRef.current
+        : Number(anim.current?.currentTime ?? 0);
       setSeconds(Math.max(1, Math.ceil((windowRef.current - elapsed) / 1000)));
     }, 100);
     return () => window.clearInterval(interval);
-  }, [phase, fuse]);
+  }, [phase, fuse, reduce]);
 
   useEffect(() => {
     const inside = rootRef.current?.contains(document.activeElement);
@@ -163,6 +192,7 @@ export default function FuseButton({
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       document.removeEventListener("visibilitychange", onVisibility);
+      window.clearTimeout(fallbackTimer.current);
       anim.current?.cancel();
     };
   }, []);

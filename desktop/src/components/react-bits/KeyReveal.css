@@ -2,14 +2,15 @@
   position: relative;
   display: flex;
   align-items: center;
-  padding: 5px 6px 5px 12px;
+  padding: 4px 5px 4px 10px;
   box-sizing: border-box;
   gap: 6px;
   max-width: 100%;
-  font-family: inherit;
-  font-size: 13px;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
   line-height: 1;
   border: 1px solid var(--border);
+  background: var(--bg-composer);
 }
 .key-reveal[data-disabled="true"] {
   opacity: 0.5;
@@ -65,13 +66,13 @@
   place-items: center;
   flex-shrink: 0;
   cursor: pointer;
-  width: 30px;
-  height: 30px;
+  width: 28px;
+  height: 28px;
   padding: 0;
-  background: var(--bg-elevated);
-  border: 1px solid var(--border);
-  border-radius: var(--kr-button);
-  color: inherit;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-xs);
+  color: var(--text-primary);
   touch-action: none;
   user-select: none;
 }

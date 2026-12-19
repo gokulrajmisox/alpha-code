@@ -22,7 +22,7 @@ export function ToastViewport() {
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={reduced ? undefined : { opacity: 0, y: 6, scale: 0.98 }}
             transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="pointer-events-auto flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5"
+            className="pointer-events-auto flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] px-3.5 py-2.5"
             style={{ boxShadow: "var(--shadow-md)" }}
           >
             {t.tone === "success" && (
@@ -99,7 +99,7 @@ export function ConfirmDialog() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={reduced ? undefined : { opacity: 0, scale: 0.98 }}
             transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-md rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5"
+            className="relative z-10 w-full max-w-md rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)] p-5"
             style={{ boxShadow: "var(--shadow-lg)" }}
           >
             <h2 id="confirm-title" className="text-[16px] font-medium text-[var(--text-primary)]">

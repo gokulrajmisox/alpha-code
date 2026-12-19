@@ -72,7 +72,7 @@ export function OnboardingModal() {
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={reduced ? undefined : { opacity: 0, scale: 0.98 }}
             transition={{ duration: 0.2, ease: [0.22, 1, 0.36, 1] }}
-            className="relative z-10 w-full max-w-xl overflow-hidden rounded-[var(--radius-xl)] border border-[var(--border-strong)] bg-[var(--bg-surface)]"
+            className="relative z-10 w-full max-w-xl overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)]"
             style={{ boxShadow: "var(--shadow-lg)" }}
           >
             <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-6 py-4">

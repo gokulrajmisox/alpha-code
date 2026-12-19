@@ -1,25 +1,25 @@
 .swipe-row {
-  --sr-h: 58px;
-  --sr-r: 10px;
+  --sr-h: 54px;
+  --sr-r: var(--radius-xs);
   --sr-a: 76px;
-  --sr-row: var(--bg-elevated);
+  --sr-row: var(--bg-app);
   --sr-text: var(--text-primary);
-  --sr-drawer: #30343B;
-  --sr-on-drawer: #ffffff;
-  --sr-action: #D64C4C;
-  --sr-on-action: #ffffff;
-  --sr-collapse: 200ms;
-  --sr-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --sr-drawer: var(--bg-active);
+  --sr-on-drawer: var(--text-primary);
+  --sr-action: var(--error);
+  --sr-on-action: var(--error-ink);
+  --sr-collapse: 180ms;
+  --sr-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   position: relative;
   height: var(--sr-h);
-  border-radius: var(--sr-r);
-  border: 1px solid var(--border);
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border-subtle);
   overflow: hidden;
   opacity: 1;
   transition:
     height var(--sr-collapse) var(--sr-ease-out),
-    margin-bottom var(--sr-collapse) var(--sr-ease-out),
     opacity var(--sr-collapse) var(--sr-ease-out);
 }
 .swipe-row[data-phase="collapsing"] {
@@ -140,4 +140,9 @@
   height: 1px;
   overflow: hidden;
   clip-path: inset(50%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .swipe-row {
+    transition: none !important;
+  }
 }

@@ -1,4 +1,5 @@
 import { useState, useRef, useEffect, type CSSProperties, type ReactNode } from "react";
+import { useReducedMotion } from "framer-motion";
 import "./AgentRelay.css";
 
 export interface RelayAgent {
@@ -67,6 +68,7 @@ export default function AgentRelay({
   disabled = false,
   className = "",
 }: AgentRelayProps) {
+  const reduce = useReducedMotion();
   const [local, setLocal] = useState(defaultValue ?? agents.find((a) => !a.disabled)?.id);
   const available = agents.filter((a) => !a.disabled);
   const selected = agents.find((a) => a.id === (value ?? local)) ?? available[0];
@@ -82,6 +84,7 @@ export default function AgentRelay({
 
   useEffect(() => {
     if (
+      reduce ||
       !pulse.current ||
       !hub.current ||
       !target.current ||
@@ -119,9 +122,15 @@ export default function AgentRelay({
     return () => {
       [...trail, spin, arrival].forEach((a) => a.cancel());
     };
-  }, [selected?.id]);
+  }, [selected?.id, reduce]);
 
-  if (!agents.length) return null;
+  if (!agents.length) {
+    return (
+      <p className="font-mono text-[11.5px] text-[var(--text-tertiary)]">
+        No agents available to route.
+      </p>
+    );
+  }
 
   const choose = (agent: RelayAgent) => {
     if (disabled || agent.disabled || selected?.id === agent.id) return;

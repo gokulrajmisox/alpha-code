@@ -1,16 +1,16 @@
 .fuse-button {
   --fb-ink: var(--text-primary);
-  --fb-bg: var(--bg-elevated);
+  --fb-bg: transparent;
   --fb-fuse: var(--accent);
   --fb-fuse-h: 1.5px;
-  --fb-radius: 8px;
-  --fb-fade: 180ms;
-  --fb-press: 0.97;
-  --fb-h: 32px;
+  --fb-radius: var(--radius-sm);
+  --fb-fade: 160ms;
+  --fb-press: 0.975;
+  --fb-h: 28px;
   --fb-fs: 12px;
   --fb-icon: 13px;
-  --fb-px: 11px;
-  --fb-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --fb-px: 10px;
+  --fb-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 
   position: relative;
   display: inline-grid;

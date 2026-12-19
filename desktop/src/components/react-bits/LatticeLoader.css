@@ -110,11 +110,12 @@
   font-family: var(--font-mono);
   font-size: calc(var(--ll-font) * 0.86);
   font-variant-numeric: tabular-nums;
-  opacity: 0.82;
+  color: var(--text-tertiary);
   white-space: nowrap;
-  padding: 0.25em 0.45em;
-  background: color-mix(in srgb, currentColor 8%, transparent);
-  border-radius: 5px;
+  padding: 0.18em 0.42em;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 4px;
 }
 .lattice-loader__sr {
   position: absolute;
