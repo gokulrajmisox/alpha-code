@@ -28,6 +28,40 @@
     overflow: hidden;
   }
 
+  html[data-standalone-window="true"],
+  html[data-standalone-window="true"] body,
+  html[data-standalone-window="true"] #root {
+    background: transparent !important;
+  }
+
+  @keyframes alpha-jarvis-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes alpha-jarvis-breathe {
+    0%, 100% {
+      opacity: 0.45;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 0.92;
+      transform: scale(1.035);
+    }
+  }
+  .alpha-jarvis-spin {
+    animation: alpha-jarvis-spin 2.2s linear infinite;
+  }
+  .alpha-jarvis-breathe {
+    animation: alpha-jarvis-breathe 2.6s ease-in-out infinite;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .alpha-jarvis-spin,
+    .alpha-jarvis-breathe {
+      animation: none !important;
+    }
+  }
+
   h1,
   h2,
   h3,

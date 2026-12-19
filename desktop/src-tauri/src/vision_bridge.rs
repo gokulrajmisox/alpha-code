@@ -981,23 +981,85 @@ pub fn exclude_overlay_only_from_capture(app: &AppHandle, state: &EmbeddedVision
     bar_ok
 }
 
+pub const ORB_SIZE: f64 = 88.0;
+pub const PANEL_WIDTH: f64 = 400.0;
+pub const PANEL_HEIGHT: f64 = 560.0;
+
 pub fn resize_command_bar_window(app: &AppHandle, height: f64) -> Result<(), String> {
     if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        let clamped = height.clamp(56.0, 640.0);
-        win.set_size(tauri::LogicalSize::new(640.0, clamped))
+        let clamped = height.clamp(ORB_SIZE, 680.0);
+        let w = if clamped <= 100.0 { ORB_SIZE } else { PANEL_WIDTH };
+        win.set_size(tauri::LogicalSize::new(w, clamped))
             .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
 
-pub fn toggle_command_bar_window(app: &AppHandle, alpha_home: &Path) -> Result<bool, String> {
+/// Resize the floating ALPHA circular assistant between its compact circle (`88x88`)
+/// and its anchored unified voice+text panel (`400x560`), keeping the circle anchored
+/// to the monitor edge so it never jumps off-screen.
+pub fn set_command_bar_expanded_window(
+    app: &AppHandle,
+    alpha_home: &Path,
+    expanded: bool,
+) -> Result<bool, String> {
+    let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) else {
+        return Ok(false);
+    };
+    let scale = win.scale_factor().unwrap_or(1.0);
+    let cur_pos = win.outer_position().unwrap_or(PhysicalPosition::new(40, 40));
+    let cur_size = win
+        .outer_size()
+        .unwrap_or(tauri::PhysicalSize::new((ORB_SIZE * scale) as u32, (ORB_SIZE * scale) as u32));
+
+    let (target_w, target_h) = if expanded {
+        (PANEL_WIDTH, PANEL_HEIGHT)
+    } else {
+        (ORB_SIZE, ORB_SIZE)
+    };
+    let target_pw = (target_w * scale).round() as i32;
+    let target_ph = (target_h * scale).round() as i32;
+
+    let mon_size = app
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| *m.size())
+        .unwrap_or(tauri::PhysicalSize::new(1920, 1080));
+    let mon_w = mon_size.width as i32;
+    let mon_h = mon_size.height as i32;
+
+    // Anchor circle's right/bottom corner when expanding from right or bottom half of screen.
+    let anchor_right = cur_pos.x + (cur_size.width as i32);
+    let anchor_bottom = cur_pos.y + (cur_size.height as i32);
+    let on_right_half = cur_pos.x + (cur_size.width as i32 / 2) > mon_w / 2;
+    let on_bottom_half = cur_pos.y + (cur_size.height as i32 / 2) > mon_h / 2;
+
+    let new_x = if on_right_half {
+        anchor_right - target_pw
+    } else {
+        cur_pos.x
+    }
+    .clamp(8, (mon_w - target_pw - 8).max(8));
+    let new_y = if on_bottom_half {
+        anchor_bottom - target_ph
+    } else {
+        cur_pos.y
+    }
+    .clamp(8, (mon_h - target_ph - 48).max(8));
+
+    win.set_size(tauri::LogicalSize::new(target_w, target_h))
+        .map_err(|e| e.to_string())?;
+    let _ = win.set_position(PhysicalPosition::new(new_x, new_y));
+    if !expanded {
+        let _ = save_command_bar_pos(alpha_home, new_x, new_y);
+    }
+    let _ = app.emit("alpha://command-bar-expanded", json!({ "expanded": expanded }));
+    Ok(expanded)
+}
+
+pub fn show_command_bar_window(app: &AppHandle, alpha_home: &Path) -> Result<bool, String> {
     if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
-        let visible = win.is_visible().unwrap_or(false);
-        if visible {
-            win.hide().map_err(|e| e.to_string())?;
-            let _ = app.emit("alpha://command-bar-toggled", json!({ "visible": false }));
-            return Ok(false);
-        }
         if let Some(pos) = load_command_bar_pos(alpha_home) {
             let _ = win.set_position(PhysicalPosition::new(pos.x, pos.y));
         }
@@ -1013,11 +1075,13 @@ pub fn toggle_command_bar_window(app: &AppHandle, alpha_home: &Path) -> Result<b
         COMMAND_BAR_LABEL,
         WebviewUrl::App("index.html#command-bar".into()),
     )
-    .title("ALPHA CODE Command Bar")
-    .inner_size(640.0, 62.0)
-    .min_inner_size(460.0, 56.0)
+    .title("ALPHA")
+    .inner_size(ORB_SIZE, ORB_SIZE)
+    .min_inner_size(ORB_SIZE, ORB_SIZE)
     .resizable(false)
     .decorations(false)
+    .transparent(true)
+    .shadow(false)
     .always_on_top(true)
     .skip_taskbar(true)
     .focused(true);
@@ -1027,18 +1091,37 @@ pub fn toggle_command_bar_window(app: &AppHandle, alpha_home: &Path) -> Result<b
     } else if let Some(mon) = app.primary_monitor().ok().flatten() {
         let scale = mon.scale_factor();
         let logical_w = mon.size().width as f64 / scale;
-        let x = ((logical_w - 640.0) / 2.0).max(16.0);
-        builder = builder.position(x, 22.0);
+        let logical_h = mon.size().height as f64 / scale;
+        let x = (logical_w - ORB_SIZE - 28.0).max(16.0);
+        let y = (logical_h - ORB_SIZE - 84.0).max(24.0);
+        builder = builder.position(x, y);
     } else {
         builder = builder.center();
     }
 
     let win = builder
         .build()
-        .map_err(|e| format!("Failed to create command bar window: {e}"))?;
+        .map_err(|e| format!("Failed to create floating ALPHA window: {e}"))?;
     let _ = try_exclude_window_from_capture(&win);
     let _ = app.emit("alpha://command-bar-toggled", json!({ "visible": true }));
     Ok(true)
+}
+
+pub fn hide_command_bar_window(app: &AppHandle) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        win.hide().map_err(|e| e.to_string())?;
+        let _ = app.emit("alpha://command-bar-toggled", json!({ "visible": false }));
+    }
+    Ok(false)
+}
+
+pub fn toggle_command_bar_window(app: &AppHandle, alpha_home: &Path) -> Result<bool, String> {
+    if let Some(win) = app.get_webview_window(COMMAND_BAR_LABEL) {
+        if win.is_visible().unwrap_or(false) {
+            return hide_command_bar_window(app);
+        }
+    }
+    show_command_bar_window(app, alpha_home)
 }
 
 pub fn list_monitors_impl(state: &EmbeddedVisionState) -> Result<Vec<MonitorInfo>, String> {

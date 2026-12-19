@@ -462,6 +462,87 @@ export const alphaIpc = {
     return invoke("resize_command_bar", { height });
   },
 
+  async setCommandBarExpanded(expanded: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return expanded;
+    return invoke("set_command_bar_expanded", { expanded });
+  },
+
+  async showCommandBar(): Promise<boolean> {
+    requireTauri();
+    return invoke("show_command_bar");
+  },
+
+  async hideCommandBar(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("hide_command_bar");
+  },
+
+  // --- ALPHA VISION: JARVIS MODE UNIFIED SESSION ---
+  async jarvisGetState(): Promise<import("./types").JarvisSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("jarvis_get_state");
+  },
+
+  async jarvisSetModality(
+    modality: import("./types").ResponseModality
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_modality", { modality });
+  },
+
+  async jarvisSetSessionMode(
+    mode: import("./types").JarvisSessionMode
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_session_mode", { mode });
+  },
+
+  async jarvisNewConversation(): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_new_conversation");
+  },
+
+  async jarvisSetConversation(
+    conversationId: string
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_conversation", { conversationId });
+  },
+
+  async jarvisSetPartialSubtitle(
+    text: string,
+    isFinal: boolean
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_partial_subtitle", { text, isFinal });
+  },
+
+  async jarvisInterrupt(reason?: string): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_interrupt", { reason: reason ?? null });
+  },
+
+  async jarvisRespondApproval(
+    approvalId: string,
+    approved: boolean
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_respond_approval", { approvalId, approved });
+  },
+
+  async jarvisSubmitInput(input: {
+    text: string;
+    input_modality: "voice" | "text";
+    conversation_id?: string | null;
+    project_id?: string | null;
+    provider_id?: string | null;
+    model_id?: string | null;
+    attachments?: string[];
+  }): Promise<import("./types").JarvisInputReply> {
+    requireTauri();
+    return invoke("jarvis_submit_input", { input });
+  },
+
   // --- UNIFIED LOCAL-FIRST VOICE ENGINE ---
   async voiceGetStatus(): Promise<import("./types").VoiceStatus | null> {
     if (!isTauriRuntime()) return null;

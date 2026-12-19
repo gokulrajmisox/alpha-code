@@ -1368,3 +1368,70 @@ export interface ProductWorkspaceState {
   updated_at: string;
 }
 
+// --- ALPHA VISION: JARVIS MODE UNIFIED SESSION ---
+export type JarvisState =
+  | "IDLE"
+  | "LISTENING"
+  | "TRANSCRIBING"
+  | "UNDERSTANDING"
+  | "THINKING"
+  | "OBSERVING"
+  | "PLANNING"
+  | "WAITING_FOR_APPROVAL"
+  | "EXECUTING"
+  | "VERIFYING"
+  | "SPEAKING"
+  | "INTERRUPTED"
+  | "COMPLETED"
+  | "ERROR";
+
+export type ResponseModality = "auto" | "voice_subtitles" | "text_only";
+
+export type JarvisSessionMode = "idle" | "push_to_talk" | "conversation";
+
+export interface JarvisPendingApproval {
+  id: string;
+  kind: string;
+  title: string;
+  reason: string;
+  original_input: string;
+  input_modality: string;
+  task_id: string | null;
+  ticket_id: number | null;
+  created_at_ms: number;
+}
+
+export interface JarvisSnapshot {
+  state: JarvisState;
+  session_mode: JarvisSessionMode;
+  response_modality: ResponseModality;
+  conversation_id: string;
+  turn_generation: number;
+  active_execution_id: string | null;
+  current_task: string | null;
+  active_window_title: string | null;
+  last_app_launched: string | null;
+  last_observation_frame_id: number | null;
+  user_subtitle: string;
+  user_subtitle_final: boolean;
+  assistant_subtitle: string;
+  subtitle_index: number;
+  subtitle_total: number;
+  last_input_modality: string;
+  last_error: string | null;
+  pending_approval: JarvisPendingApproval | null;
+  updated_at_ms: number;
+}
+
+export interface JarvisInputReply {
+  ok: boolean;
+  turn_generation: number;
+  conversation_id: string;
+  handled_locally: boolean;
+  execution_id: string | null;
+  spoken: boolean;
+  assistant_text: string | null;
+  speech_error: string | null;
+  snapshot: JarvisSnapshot;
+}
+

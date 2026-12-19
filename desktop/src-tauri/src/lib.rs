@@ -5,6 +5,7 @@ mod daemon_client;
 mod execution_harness;
 mod execution_tools;
 mod execution_types;
+mod jarvis_session;
 mod logger;
 mod mcp_config;
 mod memory_commands;
@@ -73,6 +74,7 @@ struct AppState {
     execution_manager: Mutex<Option<Arc<ExecutionManager>>>,
     vision: vision_bridge::EmbeddedVisionState,
     voice: Mutex<Option<Arc<voice_engine::VoiceManager>>>,
+    jarvis: Mutex<Option<Arc<jarvis_session::JarvisManager>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -4006,6 +4008,1033 @@ fn resize_command_bar(app: tauri::AppHandle, height: f64) -> Result<(), String> 
     vision_bridge::resize_command_bar_window(&app, height)
 }
 
+#[tauri::command]
+fn set_command_bar_expanded(app: tauri::AppHandle, expanded: bool) -> Result<bool, String> {
+    vision_bridge::set_command_bar_expanded_window(&app, &alpha_home(), expanded)
+}
+
+#[tauri::command]
+fn show_command_bar(app: tauri::AppHandle) -> Result<bool, String> {
+    vision_bridge::show_command_bar_window(&app, &alpha_home())
+}
+
+#[tauri::command]
+fn hide_command_bar(app: tauri::AppHandle) -> Result<bool, String> {
+    vision_bridge::hide_command_bar_window(&app)
+}
+
+fn get_jarvis_manager(state: &AppState) -> Arc<jarvis_session::JarvisManager> {
+    let mut guard = state.jarvis.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let created = Arc::new(jarvis_session::JarvisManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&created));
+    created
+}
+
+fn persist_jarvis_turn(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    conversation_id: &str,
+    role: &str,
+    content: &str,
+    provider_id: Option<&str>,
+    model_id: Option<&str>,
+    status: &str,
+) {
+    let _ = get_or_init_execution_manager(state, Some(app));
+    if let Ok(mem) = memory_commands::open_memory_engine(state) {
+        let _ = mem.ensure_conversation(
+            conversation_id,
+            if role == "user" { Some(content) } else { None },
+            None,
+            provider_id,
+            model_id,
+        );
+        let _ = mem.add_conversation_message(
+            conversation_id,
+            None,
+            role,
+            content,
+            provider_id,
+            model_id,
+            status,
+            None,
+        );
+    }
+}
+
+fn try_speak_jarvis(
+    vm: &voice_engine::VoiceManager,
+    app: &tauri::AppHandle,
+    jarvis: &jarvis_session::JarvisManager,
+    turn_gen: u64,
+    text: &str,
+    want_speak: bool,
+) -> (bool, Option<String>) {
+    if !want_speak {
+        return (false, None);
+    }
+    if !jarvis.is_current_turn(turn_gen) {
+        return (false, None);
+    }
+    match vm.speak_with_events(text, Some(app.clone())) {
+        Ok(started) => {
+            if started {
+                let _ = jarvis.update_assistant_subtitle(turn_gen, text, 0, 1, true, Some(app));
+            }
+            (started, None)
+        }
+        Err(e) => {
+            log_event("WARN", &format!("Jarvis TTS failed: {}", redact_secrets(&e)));
+            (false, Some(e))
+        }
+    }
+}
+
+#[tauri::command]
+fn jarvis_get_state(state: tauri::State<'_, AppState>) -> jarvis_session::JarvisSnapshot {
+    get_jarvis_manager(&state).snapshot()
+}
+
+#[tauri::command]
+fn jarvis_set_modality(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    modality: String,
+) -> jarvis_session::JarvisSnapshot {
+    let parsed = jarvis_session::ResponseModality::parse(&modality);
+    get_jarvis_manager(&state).set_response_modality(parsed, Some(&app))
+}
+
+#[tauri::command]
+fn jarvis_set_session_mode(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    mode: String,
+) -> jarvis_session::JarvisSnapshot {
+    let parsed = jarvis_session::JarvisSessionMode::parse(&mode);
+    let vm = get_voice_manager(&state);
+    if parsed == jarvis_session::JarvisSessionMode::Idle {
+        vm.cancel_recording();
+    }
+    get_jarvis_manager(&state).set_session_mode(parsed, Some(&app))
+}
+
+#[tauri::command]
+fn jarvis_new_conversation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<jarvis_session::JarvisSnapshot, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    let conv = mem
+        .create_conversation(None, Some("ALPHA Session"), None, None, None)
+        .map_err(|e| format!("Could not create conversation: {e}"))?;
+    let vm = get_voice_manager(&state);
+    vm.stop_speaking();
+    let snap = get_jarvis_manager(&state).set_conversation_id(conv.id, true, Some(&app));
+    Ok(snap)
+}
+
+#[tauri::command]
+fn jarvis_set_conversation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    conversation_id: String,
+) -> jarvis_session::JarvisSnapshot {
+    let clean = conversation_id.trim().to_string();
+    if clean.is_empty() {
+        return get_jarvis_manager(&state).snapshot();
+    }
+    get_jarvis_manager(&state).set_conversation_id(clean, true, Some(&app))
+}
+
+#[tauri::command]
+fn jarvis_set_partial_subtitle(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    text: String,
+    is_final: bool,
+) -> jarvis_session::JarvisSnapshot {
+    let j = get_jarvis_manager(&state);
+    let _ = j.set_state(
+        if is_final {
+            jarvis_session::JarvisState::Transcribing
+        } else {
+            jarvis_session::JarvisState::Listening
+        },
+        None,
+        None,
+        Some(&app),
+    );
+    j.update_user_subtitle(&text, is_final, Some(&app))
+}
+
+#[tauri::command]
+async fn jarvis_interrupt(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    reason: Option<String>,
+) -> Result<jarvis_session::JarvisSnapshot, String> {
+    let why = reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Interrupted by user".to_string());
+    let vm = get_voice_manager(&state);
+    vm.cancel_recording();
+    vm.stop_speaking();
+    state.vision.runtime.emergency_stop("jarvis_interrupt", &why);
+    state
+        .vision
+        .esc_active
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+    if let Some(mgr) = exec_mgr {
+        let active_ids: Vec<String> = mgr
+            .list_executions(None, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r.status.is_terminal())
+            .map(|r| r.id)
+            .collect();
+        for id in active_ids {
+            let _ = mgr.cancel_execution(&id).await;
+        }
+    }
+    vision_bridge::emit_vision_event(&app, "emergency_stop", json!({ "reason": why }));
+    Ok(get_jarvis_manager(&state).interrupt(&why, Some(&app)))
+}
+
+#[tauri::command]
+async fn jarvis_respond_approval(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    approval_id: String,
+    approved: bool,
+) -> Result<jarvis_session::JarvisSnapshot, String> {
+    let j = get_jarvis_manager(&state);
+    let pending = j
+        .snapshot()
+        .pending_approval
+        .ok_or_else(|| "No pending approval request.".to_string())?;
+    if pending.id != approval_id {
+        return Err("Approval request is stale or already resolved.".to_string());
+    }
+    j.set_pending_approval(None, Some(&app));
+    if !approved {
+        if pending.ticket_id.is_some() {
+            state
+                .vision
+                .runtime
+                .deny_pending_confirmation("physical_user");
+        }
+        let msg = format!("Cancelled: {}", pending.title);
+        persist_jarvis_turn(
+            &state,
+            &app,
+            &j.snapshot().conversation_id,
+            "assistant",
+            &msg,
+            None,
+            None,
+            "CANCELLED",
+        );
+        let snap = j.set_state(
+            jarvis_session::JarvisState::Idle,
+            Some(Some(msg.clone())),
+            None,
+            Some(&app),
+        );
+        let _ = j.update_assistant_subtitle(snap.turn_generation, &msg, 0, 1, false, Some(&app));
+        return Ok(j.snapshot());
+    }
+
+    if let Some(task_id) = pending.task_id {
+        let _ = j.set_state(
+            jarvis_session::JarvisState::Executing,
+            Some(Some(pending.title.clone())),
+            None,
+            Some(&app),
+        );
+        let res = vision_bridge::approve_plan_impl(&app, &state.vision, &task_id, None)?;
+        persist_jarvis_turn(
+            &state,
+            &app,
+            &j.snapshot().conversation_id,
+            "assistant",
+            &res.summary,
+            None,
+            None,
+            "COMPLETED",
+        );
+        let snap = j.set_state(
+            jarvis_session::JarvisState::Completed,
+            Some(Some(res.summary.clone())),
+            None,
+            Some(&app),
+        );
+        let _ = j.update_assistant_subtitle(snap.turn_generation, &res.summary, 0, 1, false, Some(&app));
+        return Ok(j.snapshot());
+    }
+
+    if let Some(ticket_id) = pending.ticket_id {
+        let _ = state
+            .vision
+            .runtime
+            .confirm_pending_physically(ticket_id, true)
+            .map_err(|e| e.to_string())?;
+        return Ok(j.set_state(
+            jarvis_session::JarvisState::Completed,
+            Some(Some(format!("Approved: {}", pending.title))),
+            None,
+            Some(&app),
+        ));
+    }
+
+    // Approved destructive text/voice request: route into the existing ExecutionManager now.
+    let conv_id = j.snapshot().conversation_id;
+    let input = StartExecutionInput {
+        session_id: Some(conv_id),
+        prompt: pending.original_input,
+        project_id: None,
+        provider_id: None,
+        model: None,
+        mode: Some("assist".to_string()),
+        agent_profile_id: None,
+        multi_agent: Some(false),
+        attachments: Vec::new(),
+        budget_override: None,
+        client_request_id: None,
+    };
+    let rec = dispatch_execution_internal(&state, &app, input, None, Vec::new()).await?;
+    let snap = j.snapshot();
+    let _ = j.set_execution_link(snap.turn_generation, Some(rec.id), Some(&app));
+    Ok(j.set_state(
+        jarvis_session::JarvisState::Executing,
+        Some(Some(pending.title)),
+        None,
+        Some(&app),
+    ))
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct JarvisSubmitInput {
+    pub text: String,
+    pub input_modality: String, // "voice" | "text"
+    pub conversation_id: Option<String>,
+    pub project_id: Option<String>,
+    pub provider_id: Option<String>,
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+}
+
+fn build_jarvis_prior_messages(
+    state: &AppState,
+    conv_id: &str,
+    snap: &jarvis_session::JarvisSnapshot,
+) -> Vec<provider_adapter::ChatMessage> {
+    let mut out = Vec::new();
+    let mut ctx_parts = Vec::new();
+    if let Some(ref win) = snap.active_window_title {
+        if !win.trim().is_empty() {
+            ctx_parts.push(format!("Active window: {}", win.trim()));
+        }
+    }
+    if let Some(ref app_name) = snap.last_app_launched {
+        if !app_name.trim().is_empty() {
+            ctx_parts.push(format!("Last app launched: {}", app_name.trim()));
+        }
+    }
+    if !ctx_parts.is_empty() {
+        out.push(provider_adapter::ChatMessage {
+            role: "system".to_string(),
+            content: format!(
+                "You are ALPHA, a single unified desktop AI assistant supporting both voice and text in one continuous conversation. Live desktop context: {}",
+                ctx_parts.join(" | ")
+            ),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        });
+    }
+    if let Ok(mem) = memory_commands::open_memory_engine(state) {
+        if let Ok(history) = mem.get_conversation_messages(conv_id) {
+            let start = history.len().saturating_sub(16);
+            for msg in &history[start..] {
+                let role = match msg.role.as_str() {
+                    "user" | "assistant" | "system" => msg.role.as_str(),
+                    _ => continue,
+                };
+                if msg.content.trim().is_empty() {
+                    continue;
+                }
+                out.push(provider_adapter::ChatMessage {
+                    role: role.to_string(),
+                    content: msg.content.clone(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn jarvis_submit_input(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    input: JarvisSubmitInput,
+) -> Result<jarvis_session::JarvisInputReply, String> {
+    let clean = input.text.trim().to_string();
+    if clean.is_empty() {
+        return Err("Message cannot be empty.".to_string());
+    }
+    let modality = if input.input_modality.eq_ignore_ascii_case("voice") {
+        "voice"
+    } else {
+        "text"
+    };
+    let fg_title = state.vision.runtime.foreground_window().map(|w| w.title);
+    if modality == "voice" {
+        if let Some(ref title) = fg_title {
+            if voice_intent::contains_password_or_secret_context(title) {
+                return Err(
+                    "Blocked voice command while a sensitive password or payment window is focused."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
+    let j = get_jarvis_manager(&state);
+    let vm = get_voice_manager(&state);
+    // Stop any previous speech immediately on new user input (barge-in priority).
+    vm.stop_speaking();
+
+    if let Some(ref cid) = input.conversation_id {
+        if !cid.trim().is_empty() {
+            j.set_conversation_id(cid.trim().to_string(), false, Some(&app));
+        }
+    }
+
+    let conv_id = j.snapshot().conversation_id;
+    let want_speak = j.snapshot().response_modality.should_speak(modality);
+    let (turn_gen, _snap0) = j.begin_turn(&clean, modality, fg_title.clone(), Some(&app));
+    let intent = voice_intent::classify_voice_intent(&clean);
+
+    // 1. Immediate cancellation / silence / session controls
+    match intent.action.as_str() {
+        "interrupt_all" => {
+            vm.cancel_recording();
+            vm.stop_speaking();
+            state
+                .vision
+                .runtime
+                .emergency_stop("jarvis_user", "User stop command");
+            let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+            let mut cancelled = 0usize;
+            if let Some(mgr) = exec_mgr {
+                for r in mgr.list_executions(None, 50).await.unwrap_or_default() {
+                    if !r.status.is_terminal() && mgr.cancel_execution(&r.id).await.is_ok() {
+                        cancelled += 1;
+                    }
+                }
+            }
+            let reply = if cancelled > 0 {
+                format!("Stopped. Cancelled {cancelled} running task(s).")
+            } else {
+                "Stopped.".to_string()
+            };
+            persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+            persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "CANCELLED");
+            let _ = j.interrupt(&reply, Some(&app));
+            let _ = j.update_assistant_subtitle(j.snapshot().turn_generation, &reply, 0, 1, false, Some(&app));
+            let (spoken, speech_error) =
+                try_speak_jarvis(&vm, &app, &j, j.snapshot().turn_generation, &reply, want_speak);
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: j.snapshot().turn_generation,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(reply),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+        "stop_speaking" => {
+            vm.stop_speaking();
+            let reply = "Okay, I'll stay quiet.".to_string();
+            let snap = j.set_state(jarvis_session::JarvisState::Idle, Some(Some(reply.clone())), None, Some(&app));
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: snap.turn_generation,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken: false,
+                assistant_text: Some(reply),
+                speech_error: None,
+                snapshot: snap,
+            });
+        }
+        "end_session" => {
+            vm.cancel_recording();
+            vm.stop_speaking();
+            let _ = j.set_session_mode(jarvis_session::JarvisSessionMode::Idle, Some(&app));
+            let reply = "Voice session ended. I'm here whenever you need me.".to_string();
+            let snap = j.set_state(jarvis_session::JarvisState::Idle, Some(Some(reply.clone())), None, Some(&app));
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: snap.turn_generation,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken: false,
+                assistant_text: Some(reply),
+                speech_error: None,
+                snapshot: snap,
+            });
+        }
+        "pause" => {
+            state.vision.runtime.take_control("User pause command");
+            let reply = "Paused. You have control.".to_string();
+            persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+            persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
+            let _ = j.set_state(jarvis_session::JarvisState::Idle, Some(Some(reply.clone())), None, Some(&app));
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(reply),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+        "resume" => {
+            let _ = state.vision.runtime.resume("jarvis_user");
+            let reply = "Resumed.".to_string();
+            persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+            persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
+            let _ = j.set_state(jarvis_session::JarvisState::Idle, Some(Some(reply.clone())), None, Some(&app));
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(reply),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+        "repeat_last" => {
+            let last = vm
+                .last_spoken()
+                .unwrap_or_else(|| "Nothing spoken yet in this session.".to_string());
+            let _ = j.update_assistant_subtitle(turn_gen, &last, 0, 1, false, Some(&app));
+            let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &last, true);
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(last),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+        "adjust_speech_rate" => {
+            let delta = intent.speech_rate_delta.unwrap_or(0.0);
+            let updated = vm.adjust_speech_rate(delta)?;
+            let reply = format!("Speech speed set to {:.1}x.", updated.speech_rate);
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+            let _ = j.set_state(
+                if spoken {
+                    jarvis_session::JarvisState::Speaking
+                } else {
+                    jarvis_session::JarvisState::Completed
+                },
+                Some(Some(reply.clone())),
+                None,
+                Some(&app),
+            );
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: true,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(reply),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+        _ => {}
+    }
+
+    // 2. Safety gate for destructive or sensitive requests — NEVER auto-execute!
+    if let Some(reason) = voice_intent::is_destructive_request(&clean)
+        .or_else(|| intent.requires_confirmation.then_some("This action requires explicit confirmation."))
+    {
+        persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+        let approval = jarvis_session::JarvisPendingApproval {
+            id: format!("appr-{}", Uuid::new_v4().simple()),
+            kind: "destructive_request".to_string(),
+            title: clean.chars().take(72).collect(),
+            reason: reason.to_string(),
+            original_input: clean.clone(),
+            input_modality: modality.to_string(),
+            task_id: None,
+            ticket_id: None,
+            created_at_ms: chrono::Utc::now().timestamp_millis(),
+        };
+        let reply = format!("Please confirm before I continue: {reason}");
+        persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
+        j.set_pending_approval(Some(approval), Some(&app));
+        let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+        let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+        return Ok(jarvis_session::JarvisInputReply {
+            ok: true,
+            turn_generation: turn_gen,
+            conversation_id: conv_id,
+            handled_locally: true,
+            execution_id: None,
+            spoken,
+            assistant_text: Some(reply),
+            speech_error,
+            snapshot: j.snapshot(),
+        });
+    }
+
+    // 3. Safe allowlisted app launch & verification
+    if intent.action == "open_app" {
+        if let Some(ref target_name) = intent.target_app {
+            if let Some((display, program)) = voice_intent::resolve_safe_app_launch(target_name) {
+                let _ = j.set_state(
+                    jarvis_session::JarvisState::Executing,
+                    Some(Some(format!("Opening {display}"))),
+                    None,
+                    Some(&app),
+                );
+                let mut cmd = Command::new(program);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x0800_0000);
+                }
+                match cmd.spawn() {
+                    Ok(_) => {
+                        let _ = j.set_state(
+                            jarvis_session::JarvisState::Verifying,
+                            Some(Some(format!("Checking {display}"))),
+                            None,
+                            Some(&app),
+                        );
+                        tokio::time::sleep(Duration::from_millis(650)).await;
+                        let wins = vision_bridge::list_windows_impl(&state.vision).unwrap_or_default();
+                        let key = display.split_whitespace().next().unwrap_or(display).to_ascii_lowercase();
+                        let verified = wins.iter().any(|w| w.title.to_ascii_lowercase().contains(&key));
+                        j.set_context_observation(None, fg_title, Some(display.to_string()), Some(&app));
+                        let reply = if verified {
+                            format!("Opened {display}.")
+                        } else {
+                            format!("Launched {display}. Its window may still be starting.")
+                        };
+                        persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+                        persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
+                        let _ = j.set_state(
+                            jarvis_session::JarvisState::Completed,
+                            Some(Some(reply.clone())),
+                            None,
+                            Some(&app),
+                        );
+                        let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+                        let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+                        return Ok(jarvis_session::JarvisInputReply {
+                            ok: true,
+                            turn_generation: turn_gen,
+                            conversation_id: conv_id,
+                            handled_locally: true,
+                            execution_id: None,
+                            spoken,
+                            assistant_text: Some(reply),
+                            speech_error,
+                            snapshot: j.snapshot(),
+                        });
+                    }
+                    Err(e) => {
+                        let reply = format!("Could not launch {display}: {e}");
+                        persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+                        persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "FAILED");
+                        let _ = j.set_state(
+                            jarvis_session::JarvisState::Error,
+                            Some(Some(reply.clone())),
+                            Some(Some(reply.clone())),
+                            Some(&app),
+                        );
+                        return Ok(jarvis_session::JarvisInputReply {
+                            ok: false,
+                            turn_generation: turn_gen,
+                            conversation_id: conv_id,
+                            handled_locally: true,
+                            execution_id: None,
+                            spoken: false,
+                            assistant_text: Some(reply),
+                            speech_error: None,
+                            snapshot: j.snapshot(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 3b. Safe window state commands (maximize / minimize / restore active external window)
+    if matches!(intent.action.as_str(), "window_maximize" | "window_minimize" | "window_restore") {
+        let wins = vision_bridge::list_windows_impl(&state.vision).unwrap_or_default();
+        if let Some(target_win) = wins.iter().find(|w| w.is_foreground).or_else(|| wins.first()) {
+            let op = match intent.action.as_str() {
+                "window_maximize" => alpha_vision::computer_use::WindowOperation::Maximize,
+                "window_minimize" => alpha_vision::computer_use::WindowOperation::Minimize,
+                _ => alpha_vision::computer_use::WindowOperation::Restore,
+            };
+            let op_label = match intent.action.as_str() {
+                "window_maximize" => "Maximized",
+                "window_minimize" => "Minimized",
+                _ => "Restored",
+            };
+            let act = alpha_vision::computer_use::ExtendedDesktopAction::WindowManage {
+                window_id: target_win.id,
+                operation: op,
+            };
+            let res = vision_bridge::run_mode_impl(
+                &app,
+                &state.vision,
+                "act",
+                clean.clone(),
+                Some("primary".to_string()),
+                Some(target_win.title.clone()),
+                Some(vec![act]),
+            );
+            let (ok, reply) = match res {
+                Ok(r) if r.status == "needs_approval" => {
+                    let approval = jarvis_session::JarvisPendingApproval {
+                        id: format!("appr-{}", Uuid::new_v4().simple()),
+                        kind: "dry_run_plan".to_string(),
+                        title: format!("{op_label} {}", target_win.title),
+                        reason: r.summary.clone(),
+                        original_input: clean.clone(),
+                        input_modality: modality.to_string(),
+                        task_id: Some(r.task_id),
+                        ticket_id: None,
+                        created_at_ms: chrono::Utc::now().timestamp_millis(),
+                    };
+                    j.set_pending_approval(Some(approval), Some(&app));
+                    (true, r.summary)
+                }
+                Ok(r) if r.error.is_none() => (true, format!("{op_label} {}.", target_win.title)),
+                Ok(r) => (false, r.error.unwrap_or(r.summary)),
+                Err(e) => (false, e),
+            };
+            persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+            persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, if ok { "COMPLETED" } else { "FAILED" });
+            let _ = j.set_state(
+                if j.snapshot().pending_approval.is_some() {
+                    jarvis_session::JarvisState::WaitingForApproval
+                } else if ok {
+                    jarvis_session::JarvisState::Completed
+                } else {
+                    jarvis_session::JarvisState::Error
+                },
+                Some(Some(reply.clone())),
+                if ok { None } else { Some(Some(reply.clone())) },
+                Some(&app),
+            );
+            let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+            let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak && ok);
+            return Ok(jarvis_session::JarvisInputReply {
+                ok,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken,
+                assistant_text: Some(reply),
+                speech_error,
+                snapshot: j.snapshot(),
+            });
+        }
+    }
+
+    // 4. Screen observation questions (read-only Guide via TempMainCaptureGuard + real window/vision check)
+    if intent.action == "vision_guide" {
+        let _ = j.set_state(
+            jarvis_session::JarvisState::Observing,
+            Some(Some("Looking at your screen…".to_string())),
+            None,
+            Some(&app),
+        );
+        let cap_opt = {
+            let _guard = vision_bridge::TempMainCaptureGuard::enter(&app, &state.vision);
+            vision_bridge::capture_gated_impl(&state.vision, Some("primary"), true).ok()
+        };
+        let wins = vision_bridge::list_windows_impl(&state.vision).unwrap_or_default();
+        if let Some(ref cap) = cap_opt {
+            j.set_context_observation(Some(cap.frame_id), cap.active_window_title.clone(), None, Some(&app));
+        }
+
+        // Prefer a real vision-capable model if available; otherwise report real window/capture context honestly.
+        let entries = registry_with_prefs();
+        let chosen_entry = input
+            .provider_id
+            .as_deref()
+            .and_then(|pid| entries.iter().find(|e| e.id == pid && (e.configured || e.local)))
+            .or_else(|| entries.iter().find(|e| (e.configured || e.local) && e.capabilities.vision));
+
+        let reply = if let Some(entry) = chosen_entry {
+            let mid = input
+                .model_id
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| entry.selected_model.clone().unwrap_or_else(|| entry.default_model.clone()));
+            let _ = j.set_state(
+                jarvis_session::JarvisState::Thinking,
+                Some(Some("Analyzing screen…".to_string())),
+                None,
+                Some(&app),
+            );
+            let analysis = vision_bridge::analyze_screen_impl(
+                &app,
+                &state.vision,
+                &alpha_home(),
+                &legacy_secrets_path(),
+                entry,
+                &mid,
+                &clean,
+                Some("primary"),
+                cap_opt.as_ref().map(|c| c.frame_id),
+                &entries,
+            )
+            .await;
+            if analysis.ok {
+                analysis.analysis.unwrap_or_else(|| "Screen analyzed with no text returned.".to_string())
+            } else {
+                let win_summary = if wins.is_empty() {
+                    "No other visible windows detected.".to_string()
+                } else {
+                    let names: Vec<String> = wins.iter().take(5).map(|w| w.title.clone()).collect();
+                    format!("Open windows: {}.", names.join(", "))
+                };
+                format!(
+                    "{} ({})",
+                    analysis.error.unwrap_or_else(|| "Vision analysis unavailable.".to_string()),
+                    win_summary
+                )
+            }
+        } else {
+            let names: Vec<String> = wins.iter().take(6).map(|w| w.title.clone()).collect();
+            if names.is_empty() {
+                "Screen captured. No other visible desktop windows were detected, and no vision-capable model is configured for visual reasoning.".to_string()
+            } else {
+                format!(
+                    "I captured your screen. Visible windows: {}. Configure a vision-capable model in Settings to analyze screenshots in detail.",
+                    names.join(", ")
+                )
+            }
+        };
+
+        if !j.is_current_turn(turn_gen) {
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: false,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: true,
+                execution_id: None,
+                spoken: false,
+                assistant_text: None,
+                speech_error: None,
+                snapshot: j.snapshot(),
+            });
+        }
+        persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
+        persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
+        let _ = j.set_state(
+            jarvis_session::JarvisState::Completed,
+            Some(Some(reply.chars().take(80).collect())),
+            None,
+            Some(&app),
+        );
+        let _ = j.update_assistant_subtitle(turn_gen, &reply, 0, 1, false, Some(&app));
+        let (spoken, speech_error) = try_speak_jarvis(&vm, &app, &j, turn_gen, &reply, want_speak);
+        return Ok(jarvis_session::JarvisInputReply {
+            ok: true,
+            turn_generation: turn_gen,
+            conversation_id: conv_id,
+            handled_locally: true,
+            execution_id: None,
+            spoken,
+            assistant_text: Some(reply),
+            speech_error,
+            snapshot: j.snapshot(),
+        });
+    }
+
+    // 5. General unified reasoning / follow-up / engineering via existing ExecutionManager!
+    let _ = j.set_state(
+        jarvis_session::JarvisState::Thinking,
+        Some(Some(clean.chars().take(80).collect())),
+        None,
+        Some(&app),
+    );
+    let exec_input = StartExecutionInput {
+        session_id: Some(conv_id.clone()),
+        prompt: clean.clone(),
+        project_id: input.project_id,
+        provider_id: input.provider_id,
+        model: input.model_id,
+        mode: Some("assist".to_string()),
+        agent_profile_id: None,
+        multi_agent: Some(false),
+        attachments: input.attachments,
+        budget_override: None,
+        client_request_id: None,
+    };
+    let prior_messages = build_jarvis_prior_messages(&state, &conv_id, &j.snapshot());
+    let rec = match dispatch_execution_internal(&state, &app, exec_input, None, prior_messages).await {
+        Ok(r) => r,
+        Err(e) => {
+            let snap = j.set_state(
+                jarvis_session::JarvisState::Error,
+                Some(Some("Execution failed".to_string())),
+                Some(Some(e.clone())),
+                Some(&app),
+            );
+            return Ok(jarvis_session::JarvisInputReply {
+                ok: false,
+                turn_generation: turn_gen,
+                conversation_id: conv_id,
+                handled_locally: false,
+                execution_id: None,
+                spoken: false,
+                assistant_text: None,
+                speech_error: Some(e),
+                snapshot: snap,
+            });
+        }
+    };
+
+    let _ = j.set_execution_link(turn_gen, Some(rec.id.clone()), Some(&app));
+
+    // Spawn lightweight completion watcher to sync final state + optional TTS without blocking IPC.
+    if let Ok(mgr) = get_or_init_execution_manager(&state, Some(&app)) {
+        let j_bg = Arc::clone(&j);
+        let vm_bg = Arc::clone(&vm);
+        let app_bg = app.clone();
+        let exec_id_bg = rec.id.clone();
+        tauri::async_runtime::spawn(async move {
+            for _ in 0..2400 {
+                if !j_bg.is_current_turn(turn_gen) {
+                    return;
+                }
+                if let Some(cur) = mgr.get_execution_record(&exec_id_bg).await {
+                    if cur.status.is_terminal() {
+                        if !j_bg.is_current_turn(turn_gen) {
+                            return;
+                        }
+                        match cur.status {
+                            execution_types::ExecutionStatus::Completed => {
+                                let final_text = cur.output_text.trim().to_string();
+                                let subtitle = if final_text.is_empty() {
+                                    "Done.".to_string()
+                                } else {
+                                    final_text.clone()
+                                };
+                                let _ = j_bg.set_execution_link(turn_gen, None, Some(&app_bg));
+                                let _ = j_bg.update_assistant_subtitle(
+                                    turn_gen, &subtitle, 0, 1, false, Some(&app_bg),
+                                );
+                                let (spoken, _) = try_speak_jarvis(
+                                    &vm_bg,
+                                    &app_bg,
+                                    &j_bg,
+                                    turn_gen,
+                                    &subtitle,
+                                    want_speak,
+                                );
+                                if !spoken {
+                                    let _ = j_bg.set_state(
+                                        jarvis_session::JarvisState::Completed,
+                                        Some(None),
+                                        None,
+                                        Some(&app_bg),
+                                    );
+                                }
+                            }
+                            execution_types::ExecutionStatus::Cancelled => {
+                                let _ = j_bg.set_state(
+                                    jarvis_session::JarvisState::Interrupted,
+                                    Some(Some("Cancelled".to_string())),
+                                    None,
+                                    Some(&app_bg),
+                                );
+                            }
+                            _ => {
+                                let err = cur
+                                    .error_message
+                                    .unwrap_or_else(|| cur.status.as_str().to_string());
+                                let _ = j_bg.set_state(
+                                    jarvis_session::JarvisState::Error,
+                                    Some(Some("Task failed".to_string())),
+                                    Some(Some(err.clone())),
+                                    Some(&app_bg),
+                                );
+                                let _ = j_bg.update_assistant_subtitle(
+                                    turn_gen, &err, 0, 1, false, Some(&app_bg),
+                                );
+                            }
+                        }
+                        return;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        });
+    }
+
+    Ok(jarvis_session::JarvisInputReply {
+        ok: true,
+        turn_generation: turn_gen,
+        conversation_id: conv_id,
+        handled_locally: false,
+        execution_id: Some(rec.id),
+        spoken: false,
+        assistant_text: None,
+        speech_error: None,
+        snapshot: j.snapshot(),
+    })
+}
+
 fn get_voice_manager(state: &AppState) -> Arc<voice_engine::VoiceManager> {
     let mut guard = state.voice.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_ref() {
@@ -4084,10 +5113,11 @@ fn voice_cancel_recording(state: tauri::State<'_, AppState>) -> voice_engine::Vo
 
 #[tauri::command]
 fn voice_speak(
+    app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
     text: String,
 ) -> Result<bool, String> {
-    get_voice_manager(&state).speak(&text)
+    get_voice_manager(&state).speak_with_events(&text, Some(app))
 }
 
 #[tauri::command]
@@ -4512,6 +5542,18 @@ pub fn run() {
             get_command_bar_position,
             set_command_bar_position,
             resize_command_bar,
+            set_command_bar_expanded,
+            show_command_bar,
+            hide_command_bar,
+            jarvis_get_state,
+            jarvis_set_modality,
+            jarvis_set_session_mode,
+            jarvis_new_conversation,
+            jarvis_set_conversation,
+            jarvis_set_partial_subtitle,
+            jarvis_interrupt,
+            jarvis_respond_approval,
+            jarvis_submit_input,
             voice_get_status,
             voice_get_settings,
             voice_save_settings,

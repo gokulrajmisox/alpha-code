@@ -94,6 +94,7 @@ export default function SettingsPage() {
   const [voiceDevices, setVoiceDevices] = useState<VoiceDeviceInfo[]>([]);
   const [ttsVoices, setTtsVoices] = useState<VoiceTtsVoice[]>([]);
   const [voiceAdvanced, setVoiceAdvanced] = useState(false);
+  const [jarvisModality, setJarvisModality] = useState<"auto" | "voice_subtitles" | "text_only">("auto");
 
   useEffect(() => {
     if (section !== "voice" || !isTauriRuntime()) return;
@@ -102,8 +103,9 @@ export default function SettingsPage() {
       alphaIpc.voiceGetStatus(),
       alphaIpc.voiceListDevices(),
       alphaIpc.voiceListVoices(),
+      alphaIpc.jarvisGetState(),
     ])
-      .then(([st, devs, voices]) => {
+      .then(([st, devs, voices, js]) => {
         if (cancelled) return;
         if (st) {
           setVoiceStatus(st);
@@ -111,6 +113,7 @@ export default function SettingsPage() {
         }
         setVoiceDevices(devs);
         setTtsVoices(voices);
+        if (js) setJarvisModality(js.response_modality);
       })
       .catch(() => {});
     return () => {
@@ -956,6 +959,23 @@ export default function SettingsPage() {
                   />
 
                   <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">ALPHA response modality</span>
+                      <Select
+                        value={jarvisModality}
+                        onChange={(e) => {
+                          const next = e.target.value as "auto" | "voice_subtitles" | "text_only";
+                          setJarvisModality(next);
+                          void alphaIpc.jarvisSetModality(next).catch(() => {});
+                        }}
+                        className="w-full"
+                      >
+                        <option value="auto">Automatic (speak for voice, text for typed)</option>
+                        <option value="voice_subtitles">Voice + synchronized subtitles</option>
+                        <option value="text_only">Text only (no auto-speech)</option>
+                      </Select>
+                    </label>
+
                     <label className="space-y-1.5 text-[12.5px]">
                       <span className="text-[var(--text-secondary)]">Default microphone</span>
                       <Select

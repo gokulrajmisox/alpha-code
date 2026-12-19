@@ -1,3 +1,4 @@
 export { AlphaVisionWorkspace } from "./AlphaVisionWorkspace";
-export { DesktopObservationSurface } from "./DesktopObservationSurface";
-export { ExecutionTimeline } from "./ExecutionTimeline";
+export { JarvisCircle, jarvisStateLabel } from "./JarvisCircle";
+export { JarvisPanel } from "./JarvisPanel";
+export { JarvisMarkdown } from "./JarvisMarkdown";

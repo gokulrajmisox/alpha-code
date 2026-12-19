@@ -52,6 +52,55 @@ pub fn strip_wake_phrase(text: &str, wake_phrase: &str) -> Option<String> {
 
 /// Block transcription / voice dispatch when the foreground window matches a
 /// password manager, credential entry screen, or banking/payment flow.
+pub fn resolve_safe_app_launch(raw_name: &str) -> Option<(&'static str, &'static str)> {
+    let l = raw_name.trim().to_ascii_lowercase();
+    let stripped = l
+        .strip_prefix("the ")
+        .or_else(|| l.strip_prefix("my "))
+        .unwrap_or(&l)
+        .trim();
+    match stripped {
+        "vs code" | "vscode" | "visual studio code" | "code" => Some(("Visual Studio Code", "code")),
+        "notepad" => Some(("Notepad", "notepad.exe")),
+        "calculator" | "calc" => Some(("Calculator", "calc.exe")),
+        "explorer" | "file explorer" | "files" => Some(("File Explorer", "explorer.exe")),
+        "chrome" | "google chrome" | "browser" => Some(("Google Chrome", "chrome.exe")),
+        "edge" | "microsoft edge" => Some(("Microsoft Edge", "msedge.exe")),
+        "terminal" | "windows terminal" => Some(("Windows Terminal", "wt.exe")),
+        "powershell" => Some(("PowerShell", "powershell.exe")),
+        "paint" => Some(("Paint", "mspaint.exe")),
+        "task manager" => Some(("Task Manager", "taskmgr.exe")),
+        _ => None,
+    }
+}
+
+pub fn is_destructive_request(text: &str) -> Option<&'static str> {
+    let l = text.to_ascii_lowercase();
+    for (kw, reason) in [
+        ("delete ", "Deleting files or items requires explicit approval."),
+        ("remove all", "Bulk deletion requires explicit approval."),
+        ("format ", "Formatting storage requires explicit approval."),
+        ("wipe ", "Wiping data requires explicit approval."),
+        ("uninstall ", "Uninstalling software requires explicit approval."),
+        ("install ", "Installing software requires explicit approval."),
+        ("send email", "Sending an email requires explicit approval."),
+        ("send message", "Sending an external message requires explicit approval."),
+        ("publish ", "Publishing content requires explicit approval."),
+        ("purchase ", "Making a purchase requires explicit approval."),
+        ("buy ", "Making a purchase requires explicit approval."),
+        ("pay ", "Submitting a payment requires explicit approval."),
+        ("shutdown", "Shutting down the computer requires explicit approval."),
+        ("restart computer", "Restarting the computer requires explicit approval."),
+        ("disable firewall", "Changing security configuration requires explicit approval."),
+        ("disable defender", "Changing security configuration requires explicit approval."),
+    ] {
+        if l.contains(kw) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
 pub fn contains_password_or_secret_context(window_title: &str) -> bool {
     let l = window_title.to_ascii_lowercase();
     [
@@ -125,9 +174,7 @@ pub fn classify_voice_intent(transcript: &str) -> VoiceIntentResult {
             | "abort"
             | "halt"
             | "emergency stop"
-            | "shut up"
-            | "be quiet"
-    ) || bare.starts_with("stop ") && (bare.contains("task") || bare.contains("running") || bare.contains("agent") || bare.contains("speaking") || bare.contains("listening"))
+    ) || bare.starts_with("stop ") && (bare.contains("task") || bare.contains("running") || bare.contains("agent") || bare.contains("listening"))
     {
         return VoiceIntentResult {
             category: VoiceIntentCategory::CancellationInterruption,
@@ -142,7 +189,35 @@ pub fn classify_voice_intent(transcript: &str) -> VoiceIntentResult {
         };
     }
 
-    if matches!(bare, "pause" | "pause the current task" | "pause task" | "take control" | "hold on") {
+    if matches!(bare, "shut up" | "be quiet" | "quiet" | "stop speaking" | "silence" | "stop talking") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::CancellationInterruption,
+            action: "stop_speaking".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+
+    if matches!(bare, "end conversation" | "end session" | "goodbye alpha" | "bye alpha" | "close jarvis" | "exit voice mode") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::SystemControl,
+            action: "end_session".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+
+    if matches!(bare, "pause" | "pause the current task" | "pause task" | "take control" | "hold on" | "wait") {
         return VoiceIntentResult {
             category: VoiceIntentCategory::CancellationInterruption,
             action: "pause".to_string(),
@@ -276,10 +351,51 @@ pub fn classify_voice_intent(transcript: &str) -> VoiceIntentResult {
         };
     }
 
-    // 5. Desktop Navigation (open / switch to app)
-    if let Some(app) = extract_after_prefix(&cleaned, &["open ", "launch ", "focus ", "go to "]) {
+    // 5. Window Management (maximize / minimize / restore active window)
+    if matches!(bare, "maximize" | "maximize window" | "maximize this window" | "make it bigger") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::DesktopNavigation,
+            action: "window_maximize".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+    if matches!(bare, "minimize" | "minimize window" | "minimize this window") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::DesktopNavigation,
+            action: "window_minimize".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+    if matches!(bare, "restore window" | "restore this window" | "unmaximize") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::DesktopNavigation,
+            action: "window_restore".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+
+    // 5b. Desktop Navigation (open / switch to app)
+    if let Some(app) = extract_after_prefix(&cleaned, &["open ", "launch ", "focus ", "switch to ", "go to "]) {
         let app_l = app.to_ascii_lowercase();
-        let is_sensitive = ["delete", "rm ", "uninstall", "firewall", "regedit", "settings", "password"]
+        let is_sensitive = ["delete", "rm ", "uninstall", "firewall", "regedit", "password"]
             .iter()
             .any(|k| app_l.contains(k));
         let target_app = app.to_string();

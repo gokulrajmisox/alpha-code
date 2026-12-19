@@ -43,9 +43,18 @@ export default function App() {
   );
 
   useEffect(() => {
-    const onHash = () => setStandaloneBar(window.location.hash === "#command-bar");
-    window.addEventListener("hashchange", onHash);
-    return () => window.removeEventListener("hashchange", onHash);
+    const sync = () => {
+      const isBar = window.location.hash === "#command-bar";
+      setStandaloneBar(isBar);
+      if (isBar) {
+        document.documentElement.setAttribute("data-standalone-window", "true");
+      } else {
+        document.documentElement.removeAttribute("data-standalone-window");
+      }
+    };
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
   }, []);
 
   useEffect(() => {

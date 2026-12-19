@@ -20,10 +20,10 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
@@ -393,11 +393,40 @@ impl Drop for CaptureHandle {
     }
 }
 
+pub fn split_sentences(text: &str) -> Vec<String> {
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    let mut sentences = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = clean.chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        buf.push(ch);
+        let is_break = matches!(ch, '.' | '!' | '?' | '\n')
+            && (i + 1 == chars.len() || chars[i + 1].is_whitespace());
+        if is_break || buf.len() >= 220 {
+            let trimmed = buf.trim().to_string();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed);
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf.trim().to_string();
+    if !tail.is_empty() {
+        sentences.push(tail);
+    }
+    sentences.truncate(16);
+    sentences
+}
+
 pub struct VoiceManager {
     alpha_home: PathBuf,
     settings: Mutex<VoiceSettings>,
     capture: Mutex<Option<CaptureHandle>>,
     tts_child: Mutex<Option<Child>>,
+    tts_gen: Arc<AtomicU64>,
     tts_queue: Mutex<VecDeque<String>>,
     last_transcript: Mutex<Option<String>>,
     last_spoken: Mutex<Option<String>>,
@@ -413,6 +442,7 @@ impl VoiceManager {
             settings: Mutex::new(loaded),
             capture: Mutex::new(None),
             tts_child: Mutex::new(None),
+            tts_gen: Arc::new(AtomicU64::new(0)),
             tts_queue: Mutex::new(VecDeque::new()),
             last_transcript: Mutex::new(None),
             last_spoken: Mutex::new(None),
@@ -758,11 +788,71 @@ impl VoiceManager {
                 );
             }
             let wav = encode_pcm16_wav(samples, TARGET_SAMPLE_RATE);
-            return Err(format!(
-                "Local HTTP STT endpoint ({}, {} WAV bytes) requires a running OpenAI-compatible /audio/transcriptions server.",
-                settings.stt_endpoint,
-                wav.len()
-            ));
+            let boundary = format!("----AlphaVoice{}", Uuid::new_v4().simple());
+            let mut body = Vec::with_capacity(wav.len() + 512);
+            let model_name = if settings.whisper_model.trim().is_empty() {
+                "whisper-1"
+            } else {
+                settings.whisper_model.trim()
+            };
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model_name}\r\n"
+                )
+                .as_bytes(),
+            );
+            if settings.input_language != "auto" {
+                let lang = settings.input_language.split('-').next().unwrap_or("en");
+                body.extend_from_slice(
+                    format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+                    )
+                    .as_bytes(),
+                );
+            }
+            body.extend_from_slice(
+                format!(
+                    "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(&wav);
+            body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .build()
+                .map_err(|e| format!("HTTP STT client error: {e}"))?;
+            let resp = client
+                .post(settings.stt_endpoint.trim())
+                .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| {
+                    format!(
+                        "Could not reach STT endpoint ({}): {e}",
+                        settings.stt_endpoint
+                    )
+                })?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err(format!(
+                    "STT endpoint returned HTTP {}: {}",
+                    status.as_u16(),
+                    redact_secrets(&text.chars().take(180).collect::<String>())
+                ));
+            }
+            let parsed: serde_json::Value = serde_json::from_str(&text)
+                .map_err(|_| "STT endpoint returned invalid JSON (expected { text: ... }).".to_string())?;
+            let transcript = parsed
+                .get("text")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return Ok(transcript);
         }
 
         if settings.stt_engine == "web_speech" {
@@ -828,6 +918,10 @@ impl VoiceManager {
     }
 
     pub fn speak(&self, text: &str) -> Result<bool, String> {
+        self.speak_with_events(text, None)
+    }
+
+    pub fn speak_with_events(&self, text: &str, app: Option<AppHandle>) -> Result<bool, String> {
         let settings = self.settings();
         if !settings.enabled {
             return Ok(false);
@@ -838,8 +932,9 @@ impl VoiceManager {
         }
         let clipped: String = clean.chars().take(1200).collect();
 
-        // Interrupt existing playback & enqueue bounded item.
+        // Interrupt existing playback & bump generation so stale watchers cannot emit events.
         self.stop_speaking();
+        let my_gen = self.tts_gen.fetch_add(1, Ordering::SeqCst) + 1;
         {
             let mut q = self.tts_queue.lock().unwrap();
             if q.len() >= MAX_TTS_QUEUE {
@@ -866,14 +961,31 @@ impl VoiceManager {
                 }
                 *self.tts_child.lock().unwrap() = Some(child);
                 *self.state.lock().unwrap() = "speaking".to_string();
+                if let Some(ref handle) = app {
+                    let _ = handle.emit(
+                        "alpha://voice-event",
+                        serde_json::json!({
+                            "state": "speaking",
+                            "speaking": true,
+                            "subtitle_index": 0,
+                            "subtitle_text": clipped,
+                            "total_sentences": 1,
+                        }),
+                    );
+                }
                 return Ok(true);
             }
         }
 
-        // Default zero-setup offline TTS on Windows: SAPI SpeechSynthesizer.
+        // Default zero-setup offline TTS on Windows: SAPI SpeechSynthesizer with real
+        // per-sentence stdout markers for synchronized subtitles and completion detection.
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
+            let sentences = split_sentences(&clipped);
+            if sentences.is_empty() {
+                return Ok(false);
+            }
             let sapi_rate = ((settings.speech_rate - 1.0) * 6.0).round().clamp(-10.0, 10.0) as i32;
             let sapi_vol = (settings.volume * 100.0).round().clamp(0.0, 100.0) as i32;
             let voice_clause = settings
@@ -882,20 +994,74 @@ impl VoiceManager {
                 .filter(|v| !v.trim().is_empty())
                 .map(|v| format!("try {{ $s.SelectVoice('{}') }} catch {{}}; ", escape_ps_single(v)))
                 .unwrap_or_default();
+            let items_ps = sentences
+                .iter()
+                .map(|s| format!("'{}'", escape_ps_single(s)))
+                .collect::<Vec<_>>()
+                .join(",");
             let script = format!(
-                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; {voice_clause}$s.Rate = {sapi_rate}; $s.Volume = {sapi_vol}; $s.Speak('{}')",
-                escape_ps_single(&clipped)
+                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; {voice_clause}$s.Rate = {sapi_rate}; $s.Volume = {sapi_vol}; $items = @({items_ps}); for ($i = 0; $i -lt $items.Count; $i++) {{ [Console]::Out.WriteLine(\"SENT:$i\"); [Console]::Out.Flush(); $s.Speak($items[$i]) }}; [Console]::Out.WriteLine('DONE'); [Console]::Out.Flush()"
             );
-            let child = Command::new("powershell.exe")
+            let mut child = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .creation_flags(0x0800_0000)
                 .spawn()
                 .map_err(|e| format!("Windows SAPI speech failed to start: {e}"))?;
+            let stdout_opt = child.stdout.take();
             *self.tts_child.lock().unwrap() = Some(child);
             *self.state.lock().unwrap() = "speaking".to_string();
+
+            if let Some(stdout) = stdout_opt {
+                let gen_ref = Arc::clone(&self.tts_gen);
+                let total = sentences.len();
+                let app_clone = app.clone();
+                let _ = std::thread::Builder::new()
+                    .name("alpha-tts-subtitle-sync".to_string())
+                    .spawn(move || {
+                        let reader = BufReader::new(stdout);
+                        for line in reader.lines().map_while(Result::ok) {
+                            if gen_ref.load(Ordering::SeqCst) != my_gen {
+                                return;
+                            }
+                            let t = line.trim();
+                            if let Some(idx_str) = t.strip_prefix("SENT:") {
+                                if let Ok(idx) = idx_str.parse::<usize>() {
+                                    if let (Some(handle), Some(text_chunk)) =
+                                        (app_clone.as_ref(), sentences.get(idx))
+                                    {
+                                        let _ = handle.emit(
+                                            "alpha://voice-event",
+                                            serde_json::json!({
+                                                "state": "speaking",
+                                                "speaking": true,
+                                                "subtitle_index": idx,
+                                                "subtitle_text": text_chunk,
+                                                "total_sentences": total,
+                                            }),
+                                        );
+                                    }
+                                }
+                            } else if t == "DONE" {
+                                break;
+                            }
+                        }
+                        if gen_ref.load(Ordering::SeqCst) == my_gen {
+                            if let Some(handle) = app_clone.as_ref() {
+                                let _ = handle.emit(
+                                    "alpha://voice-event",
+                                    serde_json::json!({
+                                        "state": "idle",
+                                        "speaking": false,
+                                        "completed": true,
+                                    }),
+                                );
+                            }
+                        }
+                    });
+            }
             return Ok(true);
         }
 
@@ -906,6 +1072,7 @@ impl VoiceManager {
     }
 
     pub fn stop_speaking(&self) {
+        self.tts_gen.fetch_add(1, Ordering::SeqCst);
         self.tts_queue.lock().unwrap().clear();
         if let Some(mut child) = self.tts_child.lock().unwrap().take() {
             let _ = child.kill();
