@@ -2,6 +2,7 @@
 
 pub mod chunker;
 pub mod context;
+pub mod conversations;
 pub mod embeddings;
 pub mod executions;
 pub mod graph;
@@ -18,6 +19,9 @@ pub use embeddings::{
     EmbeddingError, EmbeddingModelInfo, EmbeddingProvider, LexicalOnlyProvider,
     OllamaEmbeddingProvider, OpenAiCompatibleEmbeddingProvider, ReembedMigrationPlan,
     cosine_similarity, deserialize_f32_le, normalize_l2, serialize_f32_le, validate_vector,
+};
+pub use conversations::{
+    ConversationMessageRecord, ConversationRecord, generate_title_from_prompt,
 };
 pub use executions::{
     ExecutionSessionSummary, PersistedExecutionAgent, PersistedExecutionEvent,

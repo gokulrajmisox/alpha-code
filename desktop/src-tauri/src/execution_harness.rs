@@ -368,8 +368,45 @@ impl ExecutionManager {
         };
 
         if let Some(ref mem) = self.memory {
+            let _ = mem.ensure_conversation(
+                &cfg.session_id,
+                Some(&cfg.prompt),
+                cfg.project_id.as_deref(),
+                Some(&cfg.provider_id),
+                Some(&cfg.model_id),
+            );
             mem.insert_execution_run(&record_to_persisted(&record))
                 .map_err(|e| format!("Failed persisting execution record: {e}"))?;
+            let user_msg = mem.add_conversation_message(
+                &cfg.session_id,
+                Some(&exec_id),
+                "user",
+                cfg.prompt.trim(),
+                Some(&cfg.provider_id),
+                Some(&cfg.model_id),
+                "COMPLETED",
+                None,
+            );
+            let asst_msg = mem.add_conversation_message(
+                &cfg.session_id,
+                Some(&exec_id),
+                "assistant",
+                "",
+                Some(&cfg.provider_id),
+                Some(&cfg.model_id),
+                "QUEUED",
+                None,
+            );
+            log_event(
+                "INFO",
+                &format!(
+                    "conversation_op op=start_execution conversation_id={} execution_id={} user_msg_ok={} asst_msg_ok={}",
+                    cfg.session_id,
+                    exec_id,
+                    user_msg.is_ok(),
+                    asst_msg.is_ok()
+                ),
+            );
         }
 
         let created_ev = ExecutionEvent::new(
@@ -642,6 +679,19 @@ impl ExecutionManager {
                 err.as_deref(),
                 sr.as_deref(),
                 &metrics_json,
+            );
+            let _ = mem.update_assistant_message_for_execution(
+                &id,
+                &output,
+                &status,
+                err.as_deref(),
+            );
+            log_event(
+                "INFO",
+                &format!(
+                    "conversation_op op=finalize_execution execution_id={id} status={status} output_len={}",
+                    output.len()
+                ),
             );
         }
         if let Some(ev) = ev_opt {

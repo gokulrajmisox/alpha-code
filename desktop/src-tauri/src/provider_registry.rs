@@ -34,7 +34,36 @@ pub struct ProviderRegistryEntry {
     pub local: bool,
     pub custom: bool,
     pub default_model: String,
+    #[serde(default)]
+    pub selected_model: Option<String>,
+    #[serde(default)]
+    pub manual_models: Vec<String>,
+    #[serde(default)]
+    pub shadowed_builtin: bool,
+    #[serde(default)]
+    pub fallback_env_var: Option<String>,
     pub capabilities: ProviderCapabilities,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderDiagnosticReport {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub protocol: String,
+    pub config_valid: bool,
+    pub base_url_valid: bool,
+    pub endpoint_url: String,
+    pub auth_configured: bool,
+    pub discovery_status: String,
+    pub discovered_count: usize,
+    pub selected_model: String,
+    pub selected_model_in_catalog: Option<bool>,
+    pub http_status: Option<u16>,
+    pub error_category: Option<String>,
+    pub request_id: Option<String>,
+    pub message: String,
+    pub suggested_action: Option<String>,
+    pub shadowed_builtin: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,6 +114,8 @@ pub struct DiscoveredModelInfo {
     pub supports_vision: Option<bool>,
     pub supports_tools: Option<bool>,
     pub supports_streaming: Option<bool>,
+    #[serde(default)]
+    pub supports_chat: Option<bool>,
     pub pricing_input_per_m: Option<f64>,
     pub pricing_output_per_m: Option<f64>,
     pub inference_providers: Vec<String>,
@@ -392,6 +423,20 @@ pub fn remove_custom_provider_from(path: &Path, provider_id: &str) -> Result<Vec
 }
 
 pub fn build_provider_registry(alpha_home: &Path, legacy_secrets_path: &Path) -> Vec<ProviderRegistryEntry> {
+    build_provider_registry_with_prefs(
+        alpha_home,
+        legacy_secrets_path,
+        &std::collections::BTreeMap::new(),
+        &std::collections::BTreeMap::new(),
+    )
+}
+
+pub fn build_provider_registry_with_prefs(
+    alpha_home: &Path,
+    legacy_secrets_path: &Path,
+    selected_models: &std::collections::BTreeMap<String, String>,
+    manual_models_map: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Vec<ProviderRegistryEntry> {
     let legacy_keys = legacy_secret_keys(legacy_secrets_path);
     let has_auth_file = alpha_home.join("auth.json").is_file()
         || alpha_home.join(".auth.json").is_file()
@@ -437,6 +482,10 @@ pub fn build_provider_registry(alpha_home: &Path, legacy_secrets_path: &Path) ->
             local: spec.local,
             custom: false,
             default_model: spec.default_model.to_string(),
+            selected_model: selected_models.get(spec.id).cloned().filter(|s| !s.trim().is_empty()),
+            manual_models: manual_models_map.get(spec.id).cloned().unwrap_or_default(),
+            shadowed_builtin: false,
+            fallback_env_var: None,
             capabilities: ProviderCapabilities {
                 streaming: spec.streaming,
                 tool_calling: spec.tool_calling,
@@ -448,23 +497,36 @@ pub fn build_provider_registry(alpha_home: &Path, legacy_secrets_path: &Path) ->
         });
     }
 
+    // Deduplicate legacy custom provider ID collisions safely (e.g. an older custom
+    // `id: "huggingface"` entry shadows the built-in slot without losing saved keys).
     for custom in load_custom_providers(&alpha_home.join("desktop-providers.json")) {
+        let builtin_pos = entries.iter().position(|e| e.id == custom.id && !e.custom);
+        let fallback_env = builtin_pos.map(|idx| entries[idx].env_var.clone());
         let env_present = std::env::var(&custom.env_var)
             .map(|v| !v.trim().is_empty())
             .unwrap_or(false);
         let in_keyring = !custom.local && keyring_has_secret(&custom.env_var);
         let in_legacy = legacy_keys.contains(&custom.env_var);
-        entries.push(ProviderRegistryEntry {
-            id: custom.id,
+        let fallback_present = fallback_env.as_deref().is_some_and(|fv| {
+            std::env::var(fv).map(|v| !v.trim().is_empty()).unwrap_or(false)
+                || (!custom.local && keyring_has_secret(fv))
+                || legacy_keys.contains(fv)
+        });
+        let entry = ProviderRegistryEntry {
+            id: custom.id.clone(),
             name: custom.name,
             description: format!("Custom {} endpoint", custom.protocol),
             protocol: custom.protocol,
             base_url: custom.base_url,
             env_var: custom.env_var,
-            configured: custom.local || env_present || in_keyring || in_legacy,
+            configured: custom.local || env_present || in_keyring || in_legacy || fallback_present,
             local: custom.local,
             custom: true,
             default_model: custom.default_model,
+            selected_model: selected_models.get(&custom.id).cloned().filter(|s| !s.trim().is_empty()),
+            manual_models: manual_models_map.get(&custom.id).cloned().unwrap_or_default(),
+            shadowed_builtin: builtin_pos.is_some(),
+            fallback_env_var: fallback_env,
             capabilities: ProviderCapabilities {
                 streaming: custom.streaming,
                 tool_calling: custom.tool_calling,
@@ -473,10 +535,28 @@ pub fn build_provider_registry(alpha_home: &Path, legacy_secrets_path: &Path) ->
                 context_window: custom.context_window,
                 output_limit: custom.output_limit,
             },
-        });
+        };
+        if let Some(idx) = builtin_pos {
+            entries[idx] = entry;
+        } else {
+            entries.push(entry);
+        }
     }
 
     entries
+}
+
+pub fn resolve_entry_secret(entry: &ProviderRegistryEntry, legacy_secrets_path: &Path) -> Option<String> {
+    if !entry.env_var.trim().is_empty() {
+        if let Some(val) = crate::secret_store::resolve_secret_by_env_name(&entry.env_var, legacy_secrets_path) {
+            return Some(val);
+        }
+    }
+    entry
+        .fallback_env_var
+        .as_deref()
+        .filter(|fv| !fv.trim().is_empty())
+        .and_then(|fv| crate::secret_store::resolve_secret_by_env_name(fv, legacy_secrets_path))
 }
 
 /// Probe a provider endpoint honestly (model discovery for Ollama / OpenAI-compatible).
@@ -498,23 +578,39 @@ pub async fn probe_provider_endpoint(entry: &ProviderRegistryEntry) -> ProviderP
         }
     };
 
-    let url = if entry.protocol == "ollama_native" {
-        format!("{}/api/tags", entry.base_url.trim_end_matches('/'))
-    } else if entry.protocol == "anthropic_messages" {
-        format!("{}/models", entry.base_url.trim_end_matches('/'))
-    } else if entry.protocol == "gemini_native" {
-        format!("{}/models", entry.base_url.trim_end_matches('/'))
-    } else {
-        format!("{}/models", entry.base_url.trim_end_matches('/'))
+    let url = match crate::provider_adapter::normalize_endpoint_url(&entry.base_url, &entry.protocol, "models", None) {
+        Ok(u) => u,
+        Err(e) => {
+            return ProviderProbeResult {
+                provider_id: entry.id.clone(),
+                reachable: false,
+                status_code: None,
+                discovered_models: Vec::new(),
+                message: e.message(),
+            };
+        }
     };
 
     let mut req = client.get(&url);
-    if !entry.local {
-        if let Some(key) = std::env::var(&entry.env_var)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
-        {
+    // Attach configured credentials even for local providers (e.g. vLLM/LiteLLM proxies with API keys).
+    if !entry.env_var.trim().is_empty() || entry.fallback_env_var.is_some() {
+        let key_opt = (!entry.env_var.trim().is_empty())
+            .then(|| {
+                std::env::var(&entry.env_var)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
+            })
+            .flatten()
+            .or_else(|| {
+                entry.fallback_env_var.as_deref().and_then(|fv| {
+                    std::env::var(fv)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| crate::secret_store::get_secret_from_keyring(fv))
+                })
+            });
+        if let Some(key) = key_opt {
             if entry.protocol == "anthropic_messages" {
                 req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
             } else if entry.protocol == "gemini_native" {
@@ -696,6 +792,22 @@ pub fn parse_discovered_models_json(body: &Value) -> Vec<DiscoveredModelInfo> {
             supports_streaming = Some(true);
         }
 
+        let lower_id = id.to_ascii_lowercase();
+        let non_chat_modal = lower_id.contains("whisper")
+            || lower_id.contains("tts")
+            || lower_id.contains("orpheus")
+            || lower_id.contains("embed")
+            || lower_id.contains("rerank")
+            || lower_id.contains("moderation")
+            || lower_id.contains("prompt-guard");
+        let supports_chat = if !inference_providers.is_empty() {
+            Some(!non_chat_modal)
+        } else if non_chat_modal {
+            Some(false)
+        } else {
+            None
+        };
+
         out.push(DiscoveredModelInfo {
             id: id.to_string(),
             name,
@@ -703,6 +815,7 @@ pub fn parse_discovered_models_json(body: &Value) -> Vec<DiscoveredModelInfo> {
             supports_vision,
             supports_tools,
             supports_streaming,
+            supports_chat,
             pricing_input_per_m,
             pricing_output_per_m,
             inference_providers,
@@ -714,10 +827,18 @@ pub fn parse_discovered_models_json(body: &Value) -> Vec<DiscoveredModelInfo> {
 
 /// Live model discovery against the configured provider endpoint.
 pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDiscoveryResult {
-    let url = if entry.protocol == "ollama_native" {
-        format!("{}/api/tags", entry.base_url.trim_end_matches('/'))
-    } else {
-        format!("{}/models", entry.base_url.trim_end_matches('/'))
+    let url = match crate::provider_adapter::normalize_endpoint_url(&entry.base_url, &entry.protocol, "models", None) {
+        Ok(u) => u,
+        Err(e) => {
+            return ModelDiscoveryResult {
+                provider_id: entry.id.clone(),
+                endpoint: crate::provider_adapter::safe_endpoint_path(&entry.base_url),
+                reachable: false,
+                status_code: None,
+                models: Vec::new(),
+                message: e.message(),
+            };
+        }
     };
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(6))
@@ -737,12 +858,25 @@ pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDis
     };
 
     let mut req = client.get(&url);
-    if !entry.local {
-        if let Some(key) = std::env::var(&entry.env_var)
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
-        {
+    // Attach configured credentials even for local providers (e.g. vLLM/LiteLLM proxies with API keys).
+    if !entry.env_var.trim().is_empty() || entry.fallback_env_var.is_some() {
+        let key_opt = (!entry.env_var.trim().is_empty())
+            .then(|| {
+                std::env::var(&entry.env_var)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .or_else(|| crate::secret_store::get_secret_from_keyring(&entry.env_var))
+            })
+            .flatten()
+            .or_else(|| {
+                entry.fallback_env_var.as_deref().and_then(|fv| {
+                    std::env::var(fv)
+                        .ok()
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| crate::secret_store::get_secret_from_keyring(fv))
+                })
+            });
+        if let Some(key) = key_opt {
             if entry.protocol == "anthropic_messages" {
                 req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
             } else if entry.protocol == "gemini_native" {
@@ -791,6 +925,221 @@ pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDis
             format!("Discovered {} live model(s) (HTTP {code}).", models.len())
         },
         models,
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProviderGenerationTestResult {
+    pub provider_id: String,
+    pub model_id: String,
+    pub ok: bool,
+    pub duration_ms: u64,
+    pub output_preview: Option<String>,
+    pub error: Option<String>,
+    pub endpoint_url: String,
+}
+
+/// Full safe diagnostic workflow for a configured provider (never exposes API keys).
+pub async fn diagnose_provider_http(
+    entry: &ProviderRegistryEntry,
+    model_override: Option<&str>,
+) -> ProviderDiagnosticReport {
+    let selected_model = model_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry.selected_model.as_deref())
+        .unwrap_or(&entry.default_model)
+        .to_string();
+
+    let url_res = crate::provider_adapter::normalize_endpoint_url(
+        &entry.base_url,
+        &entry.protocol,
+        "models",
+        None,
+    );
+    let (base_url_valid, endpoint_url) = match url_res {
+        Ok(u) => (true, crate::provider_adapter::safe_endpoint_path(&u)),
+        Err(e) => {
+            return ProviderDiagnosticReport {
+                provider_id: entry.id.clone(),
+                provider_name: entry.name.clone(),
+                protocol: entry.protocol.clone(),
+                config_valid: false,
+                base_url_valid: false,
+                endpoint_url: crate::provider_adapter::safe_endpoint_path(&entry.base_url),
+                auth_configured: entry.configured,
+                discovery_status: "invalid_url".to_string(),
+                discovered_count: 0,
+                selected_model,
+                selected_model_in_catalog: None,
+                http_status: None,
+                error_category: Some("invalid_url".to_string()),
+                request_id: None,
+                message: e.message(),
+                suggested_action: Some("Enter a valid http:// or https:// Base URL without query parameters.".to_string()),
+                shadowed_builtin: entry.shadowed_builtin,
+            };
+        }
+    };
+
+    if !entry.local && !entry.configured {
+        return ProviderDiagnosticReport {
+            provider_id: entry.id.clone(),
+            provider_name: entry.name.clone(),
+            protocol: entry.protocol.clone(),
+            config_valid: false,
+            base_url_valid,
+            endpoint_url,
+            auth_configured: false,
+            discovery_status: "missing_credentials".to_string(),
+            discovered_count: 0,
+            selected_model,
+            selected_model_in_catalog: None,
+            http_status: None,
+            error_category: Some("auth_missing".to_string()),
+            request_id: None,
+            message: format!("No API key configured for '{}' ({}).", entry.name, entry.env_var),
+            suggested_action: Some(format!("Add an API key for '{}' in Settings → Models & providers.", entry.name)),
+            shadowed_builtin: entry.shadowed_builtin,
+        };
+    }
+
+    let disc = discover_provider_models(entry).await;
+    let in_catalog = if !disc.models.is_empty() {
+        Some(disc.models.iter().any(|m| m.id == selected_model))
+    } else {
+        None
+    };
+
+    let (error_category, suggested_action) = match disc.status_code {
+        Some(200..=299) if in_catalog == Some(false) => (
+            Some("model_not_in_catalog".to_string()),
+            Some(format!(
+                "Selected model '{}' was not returned by '{}' catalog. Pick an exact model_id from Discover Models.",
+                selected_model, entry.name
+            )),
+        ),
+        Some(401) => (
+            Some("auth_invalid".to_string()),
+            Some(format!("Replace or verify the API key stored for '{}'.", entry.name)),
+        ),
+        Some(403) => (
+            Some("auth_forbidden".to_string()),
+            Some("Verify account permissions and model access scope.".to_string()),
+        ),
+        Some(404) => (
+            Some("endpoint_not_found".to_string()),
+            Some("Verify Base URL and API protocol match this provider's documented model-list endpoint.".to_string()),
+        ),
+        Some(429) => (
+            Some("rate_or_quota".to_string()),
+            Some("Account credits, billing, or rate limit reached on this provider.".to_string()),
+        ),
+        Some(500..=599) => (
+            Some("server_error".to_string()),
+            Some("Upstream provider error; retry shortly.".to_string()),
+        ),
+        None if !disc.reachable => (
+            Some("network_unreachable".to_string()),
+            Some("Check network connectivity, DNS, or local server status.".to_string()),
+        ),
+        _ => (None, None),
+    };
+
+    ProviderDiagnosticReport {
+        provider_id: entry.id.clone(),
+        provider_name: entry.name.clone(),
+        protocol: entry.protocol.clone(),
+        config_valid: disc.reachable && disc.status_code.is_some_and(|c| c < 400) && in_catalog != Some(false),
+        base_url_valid,
+        endpoint_url,
+        auth_configured: entry.configured || entry.local,
+        discovery_status: if disc.status_code.is_some_and(|c| c < 400) {
+            "ok".to_string()
+        } else if !disc.reachable {
+            "unreachable".to_string()
+        } else {
+            format!("http_{}", disc.status_code.unwrap_or(0))
+        },
+        discovered_count: disc.models.len(),
+        selected_model,
+        selected_model_in_catalog: in_catalog,
+        http_status: disc.status_code,
+        error_category,
+        request_id: None,
+        message: disc.message,
+        suggested_action,
+        shadowed_builtin: entry.shadowed_builtin,
+    }
+}
+
+/// Perform a minimal real generation test against the selected provider & exact model_id.
+pub async fn test_provider_generation_http(
+    entry: &ProviderRegistryEntry,
+    model_id: &str,
+    legacy_secrets_path: &Path,
+) -> ProviderGenerationTestResult {
+    let start = std::time::Instant::now();
+    let endpoint_url = crate::provider_adapter::normalize_endpoint_url(
+        &entry.base_url,
+        &entry.protocol,
+        "chat",
+        Some(model_id),
+    )
+    .map(|u| crate::provider_adapter::safe_endpoint_path(&u))
+    .unwrap_or_else(|_| crate::provider_adapter::safe_endpoint_path(&entry.base_url));
+    let api_key = resolve_entry_secret(entry, legacy_secrets_path);
+    let adapter = match crate::provider_adapter::build_http_adapter(entry, api_key) {
+        Ok(a) => a,
+        Err(e) => {
+            return ProviderGenerationTestResult {
+                provider_id: entry.id.clone(),
+                model_id: model_id.to_string(),
+                ok: false,
+                duration_ms: start.elapsed().as_millis() as u64,
+                output_preview: None,
+                error: Some(e.message()),
+                endpoint_url,
+            };
+        }
+    };
+    let req = crate::provider_adapter::ModelRequest {
+        model: model_id.to_string(),
+        system_prompt: None,
+        messages: vec![crate::provider_adapter::ChatMessage {
+            role: "user".to_string(),
+            content: "Reply with exactly: OK".to_string(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            tool_name: None,
+        }],
+        tools: Vec::new(),
+        temperature: Some(0.0),
+        max_output_tokens: Some(16),
+        stream: false,
+        timeout: Duration::from_secs(20),
+    };
+    let cancel = alpha_agent_runtime::InterruptSignal::new();
+    let sink = std::sync::Arc::new(|_d: String| {});
+    match adapter.execute_turn(&req, &cancel, sink).await {
+        Ok(resp) => ProviderGenerationTestResult {
+            provider_id: entry.id.clone(),
+            model_id: model_id.to_string(),
+            ok: true,
+            duration_ms: start.elapsed().as_millis() as u64,
+            output_preview: Some(crate::logger::redact_secrets(&resp.text).chars().take(120).collect()),
+            error: None,
+            endpoint_url,
+        },
+        Err(err) => ProviderGenerationTestResult {
+            provider_id: entry.id.clone(),
+            model_id: model_id.to_string(),
+            ok: false,
+            duration_ms: start.elapsed().as_millis() as u64,
+            output_preview: None,
+            error: Some(err.message()),
+            endpoint_url,
+        },
     }
 }
 
@@ -899,6 +1248,34 @@ mod tests {
         assert!(!ollama.capabilities.vision);
 
         remove_custom_provider_from(&custom_path, "vllm-local").unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deduplicates_legacy_custom_provider_shadowing_builtin_id() {
+        let dir = std::env::temp_dir().join(format!("alpha-providers-dup-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let legacy_custom = serde_json::json!([
+            {
+                "id": "huggingface",
+                "name": "Hugging Face Custom",
+                "base_url": "https://router.huggingface.co/v1",
+                "protocol": "openai_compatible",
+                "env_var": "ALPHA_CUSTOM_HF_TEST_KEY",
+                "default_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+                "streaming": true,
+                "local": false
+            }
+        ]);
+        fs::write(dir.join("desktop-providers.json"), legacy_custom.to_string()).unwrap();
+
+        let entries = build_provider_registry(&dir, &dir.join("desktop-secrets.env"));
+        let hf_matches: Vec<_> = entries.iter().filter(|e| e.id == "huggingface").collect();
+        assert_eq!(hf_matches.len(), 1, "duplicate provider ID must be deduplicated");
+        assert!(hf_matches[0].shadowed_builtin);
+        assert_eq!(hf_matches[0].env_var, "ALPHA_CUSTOM_HF_TEST_KEY");
+        assert_eq!(hf_matches[0].fallback_env_var.as_deref(), Some("HF_TOKEN"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

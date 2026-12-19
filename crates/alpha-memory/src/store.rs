@@ -44,6 +44,14 @@ impl AlphaMemoryEngine {
         let conn = Connection::open(db_path)
             .with_context(|| format!("failed to open ALPHA MEMORY db {}", db_path.display()))?;
         configure_connection(&conn)?;
+        // Safety-first: create a verified backup before upgrading an existing on-disk DB.
+        let prev_ver = current_schema_version(&conn);
+        if prev_ver > 0 && prev_ver < crate::schema::SCHEMA_VERSION {
+            let bak = db_path.with_extension(format!("db.v{prev_ver}.bak"));
+            if !bak.exists() {
+                let _ = backup_database(&conn, &bak);
+            }
+        }
         apply_migrations(&conn)?;
         Ok(Self {
             db_path: Some(db_path.to_path_buf()),

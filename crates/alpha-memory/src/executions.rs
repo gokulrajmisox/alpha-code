@@ -384,6 +384,7 @@ impl AlphaMemoryEngine {
                      FROM execution_runs
                      GROUP BY session_id
                  ) agg ON r.session_id = agg.session_id AND r.created_at = agg.max_created
+                 GROUP BY r.session_id
                  ORDER BY r.updated_at DESC
                  LIMIT ?1",
             )?;

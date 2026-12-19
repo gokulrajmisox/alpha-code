@@ -71,11 +71,17 @@ export default function HomePage() {
     setComposerPrefill,
     activeTaskId,
     setActiveTaskId,
-    activeSessionId,
-    setActiveSessionId,
-    newExecutionSession,
+    conversations,
+    activeConversationId,
+    activeConversation,
+    activeMessages,
+    activeMessagesLoading,
+    createNewChat,
+    selectConversation,
+    refreshConversations,
+    loadConversationMessages,
+    setProviderModel,
     executions,
-    executionSessions,
     activeExecution,
     upsertExecution,
     refreshExecutions,
@@ -122,11 +128,22 @@ export default function HomePage() {
   }, [projects, selectedProjectId]);
 
   useEffect(() => {
-    if (!selectedModel && settings?.default_model) {
-      setSelectedModel(settings.default_model);
+    if (!settings) return;
+    const pid = selectedProviderId || settings.default_provider || "";
+    if (!pid) return;
+    if (!selectedProviderId) {
+      setSelectedProviderId(pid);
     }
-    if (!selectedProviderId && settings?.default_provider) {
-      setSelectedProviderId(settings.default_provider);
+    if (!selectedModel) {
+      const entry = settings.providers.find((p) => p.id === pid);
+      const savedForProvider =
+        entry?.selected_model ||
+        settings.provider_selected_models?.[pid] ||
+        entry?.default_model ||
+        "";
+      if (savedForProvider) {
+        setSelectedModel(savedForProvider);
+      }
     }
   }, [settings, selectedModel, selectedProviderId]);
 
@@ -139,9 +156,23 @@ export default function HomePage() {
     agents?.agents.filter((a) => a.status === "working" || a.status === "waiting_approval") ?? [];
 
   const sessionExecutions = useMemo(
-    () => executions.filter((e) => e.session_id === activeSessionId),
-    [executions, activeSessionId]
+    () =>
+      activeConversationId
+        ? executions.filter((e) => e.session_id === activeConversationId)
+        : [],
+    [executions, activeConversationId]
   );
+
+  // Messages persisted in SQLite whose execution_id is not currently in the live executions slice.
+  const orphanMessages = useMemo(() => {
+    if (!activeConversationId) return [];
+    const liveIds = new Set(sessionExecutions.map((e) => e.id));
+    return activeMessages.filter(
+      (m) =>
+        m.conversation_id === activeConversationId &&
+        (!m.execution_id || !liveIds.has(m.execution_id))
+    );
+  }, [activeMessages, activeConversationId, sessionExecutions]);
 
   const handleSuggestionClick = (qa: (typeof SUGGESTED_ACTIONS)[number]) => {
     setMode(qa.mode);
@@ -156,21 +187,50 @@ export default function HomePage() {
     }
   };
 
+  const handleNewChat = async () => {
+    const conv = await createNewChat({
+      projectId: selectedProjectId || null,
+      providerId: selectedProviderId ?? settings?.default_provider ?? null,
+      modelId: selectedModel || null,
+    });
+    setPrompt("");
+    setAttachments([]);
+    setSubmitting(false);
+    try {
+      window.localStorage.removeItem(DRAFT_KEY);
+    } catch {
+      // ignore
+    }
+    if (conv) {
+      textareaRef.current?.focus();
+    }
+  };
+
   const handleSubmit = async () => {
     const trimmed = prompt.trim();
     if (!trimmed || submitting) return;
     setSubmitting(true);
     try {
-      const matchedProvider = (settings?.providers ?? []).find((p) =>
-        selectedProviderId
-          ? p.id === selectedProviderId
-          : p.default_model === selectedModel || p.id === selectedModel
-      );
+      // Strict provider isolation: never match another provider's default_model.
+      const providerId = selectedProviderId ?? (settings?.default_provider || null);
+      let convId = activeConversationId;
+      if (!convId) {
+        const created = await createNewChat({
+          projectId: selectedProjectId || null,
+          providerId,
+          modelId: selectedModel || null,
+        });
+        if (!created) {
+          setSubmitting(false);
+          return;
+        }
+        convId = created.id;
+      }
       const rec = await alphaIpc.startExecution({
-        session_id: activeSessionId,
+        session_id: convId,
         prompt: trimmed,
         project_id: selectedProjectId || null,
-        provider_id: selectedProviderId ?? matchedProvider?.id ?? (settings?.default_provider || null),
+        provider_id: providerId,
         model: selectedModel || null,
         mode,
         attachments: attachments.map((a) => a.path ?? a.name),
@@ -178,6 +238,8 @@ export default function HomePage() {
       upsertExecution(rec);
       setPrompt("");
       setAttachments([]);
+      void refreshConversations();
+      void loadConversationMessages(convId);
       if (rec.deduplicated) {
         pushToast({
           title: "Duplicate submission suppressed",
@@ -299,40 +361,66 @@ export default function HomePage() {
           )}
         </AnimatedContent>
 
-        {/* Conversation Executions Stream (real backend state & events) */}
+        {/* Conversation Switcher + Always-Visible New Chat */}
         <AnimatedContent delay={0.03}>
-          {(executionSessions.length > 0 || sessionExecutions.length > 0) && (
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
-              <div className="flex flex-wrap items-center gap-1.5">
-                {executionSessions.slice(0, 4).map((sess) => {
-                  const selected = sess.session_id === activeSessionId;
-                  return (
-                    <button
-                      key={sess.session_id}
-                      type="button"
-                      onClick={() => setActiveSessionId(sess.session_id)}
-                      className={`rounded-[var(--radius-sm)] border px-2 py-0.5 font-mono text-[10.5px] cursor-pointer transition-colors ${
-                        selected
-                          ? "border-[var(--accent)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                          : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      {sess.last_prompt.slice(0, 22)}{sess.active_count > 0 ? " · live" : ""}
-                    </button>
-                  );
-                })}
-              </div>
-              <button
-                type="button"
-                onClick={() => newExecutionSession()}
-                className="inline-flex items-center gap-1 text-[11.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <Plus className="h-3 w-3" aria-hidden="true" />
-                New conversation
-              </button>
+          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
+            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+              {activeConversation &&
+                !conversations.slice(0, 3).some((c) => c.id === activeConversation.id) && (
+                <span className="truncate font-mono text-[10.5px] text-[var(--text-tertiary)] max-w-[220px]">
+                  {activeConversation.title}
+                </span>
+              )}
+              {conversations.slice(0, 3).map((conv) => {
+                const selected = conv.id === activeConversationId;
+                return (
+                  <button
+                    key={conv.id}
+                    type="button"
+                    onClick={() => void selectConversation(conv.id)}
+                    className={`rounded-[var(--radius-sm)] border px-2 py-0.5 font-mono text-[10.5px] cursor-pointer transition-colors max-w-[160px] truncate ${
+                      selected
+                        ? "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                        : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {conv.title}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleNewChat()}
+              className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            >
+              <Plus className="h-3 w-3" aria-hidden="true" />
+              New chat
+            </button>
+          </div>
+          {activeMessagesLoading && sessionExecutions.length === 0 && (
+            <p className="mt-3 font-mono text-[11px] text-[var(--text-tertiary)]">
+              Loading conversation messages…
+            </p>
+          )}
+          {orphanMessages.length > 0 && (
+            <div className="mt-3 space-y-2 border-y border-[var(--border-subtle)] py-3">
+              {orphanMessages.map((m) => (
+                <div key={m.id} className="space-y-1 text-[13px]">
+                  <div className="flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                    <span className="uppercase">{m.role}</span>
+                    {m.model_id && <span>· {m.model_id}</span>}
+                    <span>· {m.status}</span>
+                  </div>
+                  <p className="whitespace-pre-wrap text-[var(--text-body)]">
+                    {m.content || m.error_message || ""}
+                  </p>
+                </div>
+              ))}
             </div>
           )}
           <ExecutionPanel
+            key={activeConversationId || "empty"}
             executions={sessionExecutions}
             onStop={(id) => void handleStop(id)}
             onRetry={(id) => void handleRetry(id)}
@@ -450,8 +538,12 @@ export default function HomePage() {
         selectedProviderId={selectedProviderId}
         selectedModel={selectedModel}
         onModelChange={(model, providerId) => {
+          const pid = providerId ?? selectedProviderId ?? settings?.default_provider ?? null;
           setSelectedModel(model);
-          setSelectedProviderId(providerId ?? null);
+          setSelectedProviderId(pid);
+          if (pid && model) {
+            void setProviderModel(pid, model).catch(() => {});
+          }
         }}
         mode={mode}
         onModeChange={setMode}

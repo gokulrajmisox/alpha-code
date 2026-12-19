@@ -817,4 +817,134 @@ export const alphaIpc = {
     requireTauri();
     return invoke("product_validate_roadmap", { projectId });
   },
+
+  // --- INDEPENDENT PROVIDER MODEL SELECTION & DIAGNOSTICS ---
+  async setProviderModel(
+    providerId: string,
+    modelId: string
+  ): Promise<AppSettings> {
+    requireTauri();
+    return invoke<AppSettings>("set_provider_model", { providerId, modelId });
+  },
+  async addManualProviderModel(
+    providerId: string,
+    modelId: string
+  ): Promise<import("./types").ProviderRegistryEntry[]> {
+    requireTauri();
+    return invoke("add_manual_provider_model", { providerId, modelId });
+  },
+  async diagnoseProvider(
+    providerId: string,
+    modelId?: string | null
+  ): Promise<import("./types").ProviderDiagnosticReport> {
+    requireTauri();
+    return invoke("diagnose_provider", { providerId, modelId: modelId ?? null });
+  },
+  async testProviderGeneration(
+    providerId: string,
+    modelId?: string | null
+  ): Promise<import("./types").ProviderGenerationTestResult> {
+    requireTauri();
+    return invoke("test_provider_generation", { providerId, modelId: modelId ?? null });
+  },
+
+  // --- INDEPENDENT SQLITE CONVERSATIONS ---
+  async createConversation(input?: {
+    title?: string | null;
+    project_id?: string | null;
+    provider_id?: string | null;
+    model_id?: string | null;
+  }): Promise<import("./types").ConversationRecord> {
+    requireTauri();
+    return invoke("create_conversation", {
+      title: input?.title ?? null,
+      projectId: input?.project_id ?? null,
+      providerId: input?.provider_id ?? null,
+      modelId: input?.model_id ?? null,
+    });
+  },
+  async listConversations(
+    includeArchived = false,
+    limit = 100
+  ): Promise<import("./types").ConversationRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_conversations", { includeArchived, limit });
+  },
+  async getConversation(
+    conversationId: string
+  ): Promise<import("./types").ConversationRecord | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("get_conversation", { conversationId });
+  },
+  async renameConversation(
+    conversationId: string,
+    title: string
+  ): Promise<import("./types").ConversationRecord> {
+    requireTauri();
+    return invoke("rename_conversation", { conversationId, title });
+  },
+  async archiveConversation(
+    conversationId: string,
+    archived: boolean
+  ): Promise<import("./types").ConversationRecord> {
+    requireTauri();
+    return invoke("archive_conversation", { conversationId, archived });
+  },
+  async deleteConversation(conversationId: string): Promise<boolean> {
+    requireTauri();
+    return invoke("delete_conversation", { conversationId });
+  },
+  async setActiveConversation(conversationId: string | null): Promise<string | null> {
+    if (!isTauriRuntime()) return conversationId;
+    return invoke("set_active_conversation", { conversationId });
+  },
+  async addConversationMessage(input: {
+    conversation_id: string;
+    role: string;
+    content: string;
+    execution_id?: string | null;
+    provider_id?: string | null;
+    model_id?: string | null;
+    status?: string | null;
+    error_message?: string | null;
+  }): Promise<import("./types").ConversationMessageRecord> {
+    requireTauri();
+    return invoke("add_conversation_message", {
+      conversationId: input.conversation_id,
+      role: input.role,
+      content: input.content,
+      executionId: input.execution_id ?? null,
+      providerId: input.provider_id ?? null,
+      modelId: input.model_id ?? null,
+      status: input.status ?? null,
+      errorMessage: input.error_message ?? null,
+    });
+  },
+  async updateConversationMessage(
+    messageId: string,
+    content: string,
+    status: string,
+    errorMessage?: string | null
+  ): Promise<boolean> {
+    requireTauri();
+    return invoke("update_conversation_message", {
+      messageId,
+      content,
+      status,
+      errorMessage: errorMessage ?? null,
+    });
+  },
+  async getConversationMessages(
+    conversationId: string
+  ): Promise<import("./types").ConversationMessageRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("get_conversation_messages", { conversationId });
+  },
+  async searchConversations(
+    query: string,
+    limit = 50
+  ): Promise<import("./types").ConversationRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("search_conversations", { query, limit });
+  },
 };

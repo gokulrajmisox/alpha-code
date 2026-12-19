@@ -529,6 +529,8 @@ async fn test_13_provider_mid_stream_drop() {
     let adapter = Arc::new(OpenAiCompatibleAdapter {
         client: reqwest::Client::new(),
         provider_id: "local-test".into(),
+        provider_name: "Local Test".into(),
+        protocol: "openai_compatible".into(),
         base_url: format!("http://{addr}"),
         default_model: "test".into(),
         api_key: None,

@@ -12,17 +12,17 @@
 //! - Ollama native chat API (`/api/chat` NDJSON)
 
 use crate::execution_types::{FinishReason, HarnessError};
-use crate::logger::redact_secrets;
+use crate::logger::{log_event, redact_secrets};
 use crate::provider_registry::ProviderRegistryEntry;
 use alpha_agent_runtime::InterruptSignal;
-use reqwest::header::RETRY_AFTER;
+use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -141,6 +141,7 @@ pub fn build_http_adapter(
         "anthropic_messages" => Arc::new(AnthropicAdapter {
             client,
             provider_id: entry.id.clone(),
+            provider_name: entry.name.clone(),
             base_url: entry.base_url.trim_end_matches('/').to_string(),
             default_model: entry.default_model.clone(),
             api_key: api_key.unwrap_or_default(),
@@ -149,6 +150,7 @@ pub fn build_http_adapter(
         "gemini_native" => Arc::new(GeminiAdapter {
             client,
             provider_id: entry.id.clone(),
+            provider_name: entry.name.clone(),
             base_url: entry.base_url.trim_end_matches('/').to_string(),
             default_model: entry.default_model.clone(),
             api_key: api_key.unwrap_or_default(),
@@ -157,6 +159,7 @@ pub fn build_http_adapter(
         "ollama_native" => Arc::new(OllamaAdapter {
             client,
             provider_id: entry.id.clone(),
+            provider_name: entry.name.clone(),
             base_url: entry.base_url.trim_end_matches('/').to_string(),
             default_model: entry.default_model.clone(),
             capabilities: caps,
@@ -164,29 +167,257 @@ pub fn build_http_adapter(
         _ => Arc::new(OpenAiCompatibleAdapter {
             client,
             provider_id: entry.id.clone(),
+            provider_name: entry.name.clone(),
             base_url: entry.base_url.trim_end_matches('/').to_string(),
             default_model: entry.default_model.clone(),
             api_key,
             capabilities: caps,
             is_openrouter: entry.id == "openrouter",
+            protocol: if protocol.is_empty() {
+                "openai_compatible".to_string()
+            } else {
+                protocol
+            },
         }),
     };
     Ok(adapter)
 }
 
-fn classify_http_status(status: reqwest::StatusCode, retry_after_ms: Option<u64>, body: &str) -> HarnessError {
+#[derive(Clone, Debug)]
+pub struct ProviderErrorContext<'a> {
+    pub provider_id: &'a str,
+    pub provider_name: &'a str,
+    pub protocol: &'a str,
+    pub endpoint_url: &'a str,
+    pub model_id: &'a str,
+    pub request_id: Option<String>,
+}
+
+/// Strip userinfo and query strings before logging or displaying an endpoint URL.
+pub fn safe_endpoint_path(raw_url: &str) -> String {
+    let without_query = raw_url.split('?').next().unwrap_or(raw_url);
+    let without_frag = without_query.split('#').next().unwrap_or(without_query);
+    if let Some((scheme, rest)) = without_frag.split_once("://") {
+        if let Some((_, host_and_path)) = rest.rsplit_once('@') {
+            return format!("{scheme}://{host_and_path}");
+        }
+    }
+    without_frag.to_string()
+}
+
+/// Normalize a provider base URL and append the exact protocol endpoint path without
+/// creating duplicate `/v1/v1`, `/chat/completions/chat/completions`, or wrong-provider paths.
+pub fn normalize_endpoint_url(
+    base_url: &str,
+    protocol: &str,
+    op: &str,
+    model: Option<&str>,
+) -> Result<String, HarnessError> {
+    let mut base = base_url
+        .trim()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
+
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(HarnessError::InvalidRequest {
+            message: format!(
+                "Invalid provider base URL '{}': must start with http:// or https://.",
+                safe_endpoint_path(&base)
+            ),
+        });
+    }
+
+    for suffix in [
+        "/chat/completions",
+        "/responses",
+        "/messages",
+        "/models",
+        "/api/chat",
+        "/api/tags",
+    ] {
+        if base.to_ascii_lowercase().ends_with(suffix) {
+            let keep = base.len() - suffix.len();
+            base.truncate(keep);
+            base = base.trim_end_matches('/').to_string();
+        }
+    }
+
+    while base.to_ascii_lowercase().ends_with("/v1/v1") {
+        let keep = base.len() - 3;
+        base.truncate(keep);
+    }
+
+    let proto = protocol.trim().to_ascii_lowercase();
+    let url = match (proto.as_str(), op) {
+        ("ollama_native", "models") => {
+            if base.to_ascii_lowercase().ends_with("/v1") {
+                base.truncate(base.len() - 3);
+            }
+            format!("{}/api/tags", base.trim_end_matches('/'))
+        }
+        ("ollama_native", _) => {
+            if base.to_ascii_lowercase().ends_with("/v1") {
+                base.truncate(base.len() - 3);
+            }
+            format!("{}/api/chat", base.trim_end_matches('/'))
+        }
+        ("anthropic_messages", "models") => format!("{base}/models"),
+        ("anthropic_messages", _) => format!("{base}/messages"),
+        ("gemini_native", "models") => format!("{base}/models"),
+        ("gemini_native", _) => {
+            let m = model.unwrap_or("").trim();
+            if m.is_empty() {
+                return Err(HarnessError::InvalidRequest {
+                    message: "Gemini model ID cannot be empty.".to_string(),
+                });
+            }
+            let clean_model = m.strip_prefix("models/").unwrap_or(m);
+            format!("{base}/models/{clean_model}:streamGenerateContent?alt=sse")
+        }
+        ("openai_responses", "models") => format!("{base}/models"),
+        ("openai_responses", _) => format!("{base}/responses"),
+        (_, "models") => format!("{base}/models"),
+        _ => format!("{base}/chat/completions"),
+    };
+    Ok(url)
+}
+
+pub fn extract_request_id(headers: &HeaderMap, body: &str) -> Option<String> {
+    for hdr in ["x-request-id", "request-id", "anthropic-request-id", "cf-ray"] {
+        if let Some(v) = headers.get(hdr).and_then(|v| v.to_str().ok()) {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.chars().take(80).collect());
+            }
+        }
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(body) {
+        if let Some(rid) = val
+            .pointer("/error/request_id")
+            .or_else(|| val.get("request_id"))
+            .and_then(Value::as_str)
+        {
+            return Some(rid.chars().take(80).collect());
+        }
+    }
+    None
+}
+
+pub fn extract_provider_error_code(body: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    let code = val
+        .pointer("/error/code")
+        .or_else(|| val.pointer("/error/type"))
+        .or_else(|| val.get("code"))?;
+    if let Some(s) = code.as_str() {
+        Some(s.chars().take(64).collect())
+    } else if let Some(n) = code.as_i64() {
+        Some(n.to_string())
+    } else {
+        None
+    }
+}
+
+fn log_provider_request(
+    level: &str,
+    provider_id: &str,
+    model_id: &str,
+    endpoint_url: &str,
+    http_status: Option<u16>,
+    request_id: Option<&str>,
+    duration_ms: u64,
+    category: &str,
+) {
+    let safe_url = safe_endpoint_path(endpoint_url);
+    log_event(
+        level,
+        &format!(
+            "provider_req provider_id={provider_id} model_id={model_id} endpoint={safe_url} status={} request_id={} duration_ms={duration_ms} category={category}",
+            http_status.map(|c| c.to_string()).unwrap_or_else(|| "none".to_string()),
+            request_id.unwrap_or("none"),
+        ),
+    );
+}
+
+pub fn classify_http_status_ctx(
+    status: reqwest::StatusCode,
+    retry_after_ms: Option<u64>,
+    body: &str,
+    ctx: &ProviderErrorContext<'_>,
+) -> HarnessError {
     let code = status.as_u16();
     let clean = redact_secrets(body);
-    let snippet: String = clean.chars().take(400).collect();
+    let snippet: String = clean.chars().take(320).collect();
+    let err_code = extract_provider_error_code(&clean);
+    let safe_url = safe_endpoint_path(ctx.endpoint_url);
+    let meta = format!(
+        "provider='{}' ({}) model='{}' endpoint='{}' http={}{}{}",
+        ctx.provider_name,
+        ctx.provider_id,
+        ctx.model_id,
+        safe_url,
+        code,
+        err_code
+            .as_deref()
+            .map(|c| format!(" code={c}"))
+            .unwrap_or_default(),
+        ctx.request_id
+            .as_deref()
+            .map(|r| format!(" request_id={r}"))
+            .unwrap_or_default(),
+    );
+
     if code == 429 {
         return HarnessError::RateLimited {
-            message: format!("Provider rate limit (HTTP 429): {snippet}"),
+            message: format!("Rate limit or quota exceeded [{meta}]. Check plan limits or credits. {snippet}"),
             retry_after_ms,
         };
     }
-    if code == 401 || code == 403 {
+    if code == 401 {
         return HarnessError::AuthFailed {
-            message: format!("Provider authentication failed (HTTP {code}): {snippet}"),
+            message: format!(
+                "Authentication failed [{meta}]. Verify or replace the API key for '{}'. {snippet}",
+                ctx.provider_name
+            ),
+        };
+    }
+    if code == 403 {
+        return HarnessError::AuthFailed {
+            message: format!(
+                "Access forbidden [{meta}]. Your key may lack permission or access to model '{}'. {snippet}",
+                ctx.model_id
+            ),
+        };
+    }
+    if code == 404 {
+        let lower = clean.to_ascii_lowercase();
+        let hint = if lower.contains("model")
+            || lower.contains("does not exist")
+            || (lower.contains("not found") && !lower.contains("route") && !lower.contains("endpoint"))
+        {
+            format!(
+                "Model '{}' was not found on '{}' (it may belong to another provider, require a different API protocol, or be deprecated). Run Discover Models and select an exact model_id returned by this provider.",
+                ctx.model_id, ctx.provider_name
+            )
+        } else {
+            format!(
+                "Endpoint path '{}' was not found on '{}' (protocol={}). Check Base URL and protocol configuration.",
+                safe_url, ctx.provider_name, ctx.protocol
+            )
+        };
+        return HarnessError::InvalidRequest {
+            message: format!("HTTP 404 [{meta}]. {hint} {snippet}"),
+        };
+    }
+    if code == 408 {
+        return HarnessError::Timeout {
+            message: format!("Provider request timeout [{meta}]. Retry or switch to a faster model. {snippet}"),
         };
     }
     if code == 400 || code == 413 || code == 422 {
@@ -197,21 +428,24 @@ fn classify_http_status(status: reqwest::StatusCode, retry_after_ms: Option<u64>
             || lower.contains("maximum context")
         {
             return HarnessError::ContextLengthExceeded {
-                message: format!("Model context length exceeded (HTTP {code}): {snippet}"),
+                message: format!("Model context length exceeded [{meta}]. Start a new chat or shorten input. {snippet}"),
             };
         }
         return HarnessError::InvalidRequest {
-            message: format!("Provider rejected request (HTTP {code}): {snippet}"),
+            message: format!("Invalid request or unsupported parameters [{meta}]. {snippet}"),
         };
     }
-    if matches!(code, 408 | 500 | 502 | 503 | 504 | 529) {
+    if matches!(code, 500 | 502 | 503 | 504 | 529) {
         return HarnessError::TransientHttp {
             status: code,
-            message: format!("Provider temporary error (HTTP {code}): {snippet}"),
+            message: format!(
+                "{} [{meta}]. Provider or upstream gateway temporarily unavailable. {snippet}",
+                if code == 500 { "Provider internal error" } else { "Upstream gateway error" }
+            ),
         };
     }
     HarnessError::Provider {
-        message: format!("Provider HTTP {code}: {snippet}"),
+        message: format!("Provider error [{meta}]. {snippet}"),
     }
 }
 
@@ -312,11 +546,13 @@ async fn read_body_cancellable(
 pub struct OpenAiCompatibleAdapter {
     pub client: reqwest::Client,
     pub provider_id: String,
+    pub provider_name: String,
     pub base_url: String,
     pub default_model: String,
     pub api_key: Option<String>,
     pub capabilities: AdapterCapabilities,
     pub is_openrouter: bool,
+    pub protocol: String,
 }
 
 impl ProviderAdapter for OpenAiCompatibleAdapter {
@@ -339,13 +575,14 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
         on_delta: DeltaSink,
     ) -> BoxFuture<'a, Result<ModelResponse, HarnessError>> {
         Box::pin(async move {
+            let started = Instant::now();
             let deadline = tokio::time::Instant::now() + request.timeout;
-            let url = format!("{}/chat/completions", self.base_url.trim_end_matches('/'));
             let model = if request.model.trim().is_empty() {
                 self.default_model.clone()
             } else {
-                request.model.clone()
+                request.model.trim().to_string()
             };
+            let url = normalize_endpoint_url(&self.base_url, &self.protocol, "chat", Some(&model))?;
 
             let mut messages = Vec::new();
             if let Some(sys) = request.system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -430,11 +667,45 @@ impl ProviderAdapter for OpenAiCompatibleAdapter {
 
             let mut resp = send_cancellable(req, request.timeout, cancel).await?;
             let status = resp.status();
+            let req_id_hdr = extract_request_id(resp.headers(), "");
             if !status.is_success() {
                 let retry_after = parse_retry_after_ms(resp.headers());
                 let err_body = read_body_cancellable(resp, deadline, cancel).await.unwrap_or_default();
-                return Err(classify_http_status(status, retry_after, &err_body));
+                let rid = req_id_hdr.or_else(|| extract_request_id(&HeaderMap::new(), &err_body));
+                log_provider_request(
+                    "WARN",
+                    &self.provider_id,
+                    &model,
+                    &url,
+                    Some(status.as_u16()),
+                    rid.as_deref(),
+                    started.elapsed().as_millis() as u64,
+                    "http_error",
+                );
+                return Err(classify_http_status_ctx(
+                    status,
+                    retry_after,
+                    &err_body,
+                    &ProviderErrorContext {
+                        provider_id: &self.provider_id,
+                        provider_name: &self.provider_name,
+                        protocol: &self.protocol,
+                        endpoint_url: &url,
+                        model_id: &model,
+                        request_id: rid,
+                    },
+                ));
             }
+            log_provider_request(
+                "INFO",
+                &self.provider_id,
+                &model,
+                &url,
+                Some(status.as_u16()),
+                req_id_hdr.as_deref(),
+                started.elapsed().as_millis() as u64,
+                "ok",
+            );
 
             let content_type = resp
                 .headers()
@@ -736,6 +1007,7 @@ fn parse_openai_json_response(raw: &str) -> Result<ModelResponse, HarnessError> 
 pub struct AnthropicAdapter {
     pub client: reqwest::Client,
     pub provider_id: String,
+    pub provider_name: String,
     pub base_url: String,
     pub default_model: String,
     pub api_key: String,
@@ -762,13 +1034,14 @@ impl ProviderAdapter for AnthropicAdapter {
         on_delta: DeltaSink,
     ) -> BoxFuture<'a, Result<ModelResponse, HarnessError>> {
         Box::pin(async move {
+            let started = Instant::now();
             let deadline = tokio::time::Instant::now() + request.timeout;
-            let url = format!("{}/messages", self.base_url.trim_end_matches('/'));
             let model = if request.model.trim().is_empty() {
                 self.default_model.clone()
             } else {
-                request.model.clone()
+                request.model.trim().to_string()
             };
+            let url = normalize_endpoint_url(&self.base_url, "anthropic_messages", "chat", Some(&model))?;
             let messages: Vec<Value> = request
                 .messages
                 .iter()
@@ -839,11 +1112,45 @@ impl ProviderAdapter for AnthropicAdapter {
 
             let mut resp = send_cancellable(req, request.timeout, cancel).await?;
             let status = resp.status();
+            let req_id_hdr = extract_request_id(resp.headers(), "");
             if !status.is_success() {
                 let retry_after = parse_retry_after_ms(resp.headers());
                 let err_body = read_body_cancellable(resp, deadline, cancel).await.unwrap_or_default();
-                return Err(classify_http_status(status, retry_after, &err_body));
+                let rid = req_id_hdr.or_else(|| extract_request_id(&HeaderMap::new(), &err_body));
+                log_provider_request(
+                    "WARN",
+                    &self.provider_id,
+                    &model,
+                    &url,
+                    Some(status.as_u16()),
+                    rid.as_deref(),
+                    started.elapsed().as_millis() as u64,
+                    "http_error",
+                );
+                return Err(classify_http_status_ctx(
+                    status,
+                    retry_after,
+                    &err_body,
+                    &ProviderErrorContext {
+                        provider_id: &self.provider_id,
+                        provider_name: &self.provider_name,
+                        protocol: "anthropic_messages",
+                        endpoint_url: &url,
+                        model_id: &model,
+                        request_id: rid,
+                    },
+                ));
             }
+            log_provider_request(
+                "INFO",
+                &self.provider_id,
+                &model,
+                &url,
+                Some(status.as_u16()),
+                req_id_hdr.as_deref(),
+                started.elapsed().as_millis() as u64,
+                "ok",
+            );
 
             let content_type = resp
                 .headers()
@@ -985,6 +1292,7 @@ impl ProviderAdapter for AnthropicAdapter {
 pub struct GeminiAdapter {
     pub client: reqwest::Client,
     pub provider_id: String,
+    pub provider_name: String,
     pub base_url: String,
     pub default_model: String,
     pub api_key: String,
@@ -1011,17 +1319,14 @@ impl ProviderAdapter for GeminiAdapter {
         on_delta: DeltaSink,
     ) -> BoxFuture<'a, Result<ModelResponse, HarnessError>> {
         Box::pin(async move {
+            let started = Instant::now();
             let deadline = tokio::time::Instant::now() + request.timeout;
             let model = if request.model.trim().is_empty() {
                 self.default_model.clone()
             } else {
-                request.model.clone()
+                request.model.trim().to_string()
             };
-            let url = format!(
-                "{}/models/{}:streamGenerateContent?alt=sse",
-                self.base_url.trim_end_matches('/'),
-                model
-            );
+            let url = normalize_endpoint_url(&self.base_url, "gemini_native", "chat", Some(&model))?;
             let contents: Vec<Value> = request
                 .messages
                 .iter()
@@ -1081,11 +1386,45 @@ impl ProviderAdapter for GeminiAdapter {
 
             let mut resp = send_cancellable(req, request.timeout, cancel).await?;
             let status = resp.status();
+            let req_id_hdr = extract_request_id(resp.headers(), "");
             if !status.is_success() {
                 let retry_after = parse_retry_after_ms(resp.headers());
                 let err_body = read_body_cancellable(resp, deadline, cancel).await.unwrap_or_default();
-                return Err(classify_http_status(status, retry_after, &err_body));
+                let rid = req_id_hdr.or_else(|| extract_request_id(&HeaderMap::new(), &err_body));
+                log_provider_request(
+                    "WARN",
+                    &self.provider_id,
+                    &model,
+                    &url,
+                    Some(status.as_u16()),
+                    rid.as_deref(),
+                    started.elapsed().as_millis() as u64,
+                    "http_error",
+                );
+                return Err(classify_http_status_ctx(
+                    status,
+                    retry_after,
+                    &err_body,
+                    &ProviderErrorContext {
+                        provider_id: &self.provider_id,
+                        provider_name: &self.provider_name,
+                        protocol: "gemini_native",
+                        endpoint_url: &url,
+                        model_id: &model,
+                        request_id: rid,
+                    },
+                ));
             }
+            log_provider_request(
+                "INFO",
+                &self.provider_id,
+                &model,
+                &url,
+                Some(status.as_u16()),
+                req_id_hdr.as_deref(),
+                started.elapsed().as_millis() as u64,
+                "ok",
+            );
 
             let mut text = String::new();
             let mut tool_calls = Vec::new();
@@ -1159,6 +1498,7 @@ impl ProviderAdapter for GeminiAdapter {
 pub struct OllamaAdapter {
     pub client: reqwest::Client,
     pub provider_id: String,
+    pub provider_name: String,
     pub base_url: String,
     pub default_model: String,
     pub capabilities: AdapterCapabilities,
@@ -1184,13 +1524,14 @@ impl ProviderAdapter for OllamaAdapter {
         on_delta: DeltaSink,
     ) -> BoxFuture<'a, Result<ModelResponse, HarnessError>> {
         Box::pin(async move {
+            let started = Instant::now();
             let deadline = tokio::time::Instant::now() + request.timeout;
-            let url = format!("{}/api/chat", self.base_url.trim_end_matches('/'));
             let model = if request.model.trim().is_empty() {
                 self.default_model.clone()
             } else {
-                request.model.clone()
+                request.model.trim().to_string()
             };
+            let url = normalize_endpoint_url(&self.base_url, "ollama_native", "chat", Some(&model))?;
             let mut messages = Vec::new();
             if let Some(sys) = request.system_prompt.as_deref().filter(|s| !s.trim().is_empty()) {
                 messages.push(json!({ "role": "system", "content": sys }));
@@ -1206,10 +1547,44 @@ impl ProviderAdapter for OllamaAdapter {
             let req = self.client.post(&url).json(&body);
             let mut resp = send_cancellable(req, request.timeout, cancel).await?;
             let status = resp.status();
+            let req_id_hdr = extract_request_id(resp.headers(), "");
             if !status.is_success() {
                 let err_body = read_body_cancellable(resp, deadline, cancel).await.unwrap_or_default();
-                return Err(classify_http_status(status, None, &err_body));
+                let rid = req_id_hdr.or_else(|| extract_request_id(&HeaderMap::new(), &err_body));
+                log_provider_request(
+                    "WARN",
+                    &self.provider_id,
+                    &model,
+                    &url,
+                    Some(status.as_u16()),
+                    rid.as_deref(),
+                    started.elapsed().as_millis() as u64,
+                    "http_error",
+                );
+                return Err(classify_http_status_ctx(
+                    status,
+                    None,
+                    &err_body,
+                    &ProviderErrorContext {
+                        provider_id: &self.provider_id,
+                        provider_name: &self.provider_name,
+                        protocol: "ollama_native",
+                        endpoint_url: &url,
+                        model_id: &model,
+                        request_id: rid,
+                    },
+                ));
             }
+            log_provider_request(
+                "INFO",
+                &self.provider_id,
+                &model,
+                &url,
+                Some(status.as_u16()),
+                req_id_hdr.as_deref(),
+                started.elapsed().as_millis() as u64,
+                "ok",
+            );
 
             let mut text = String::new();
             let mut usage = TokenUsageDelta::default();
@@ -1262,5 +1637,83 @@ impl ProviderAdapter for OllamaAdapter {
                 raw_finish_reason: raw_finish.or_else(|| Some("stop".to_string())),
             })
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_endpoint_urls_without_duplicate_segments() {
+        assert_eq!(
+            normalize_endpoint_url("https://api.openai.com/v1", "openai_compatible", "chat", Some("gpt-5")).unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_url("https://api.openai.com/v1/v1/chat/completions/", "openai_compatible", "chat", Some("gpt-5")).unwrap(),
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_url("https://api.z.ai/api/paas/v4/", "openai_compatible", "chat", Some("glm-4.7")).unwrap(),
+            "https://api.z.ai/api/paas/v4/chat/completions"
+        );
+        assert_eq!(
+            normalize_endpoint_url("https://router.huggingface.co/v1/", "openai_compatible", "models", None).unwrap(),
+            "https://router.huggingface.co/v1/models"
+        );
+        assert_eq!(
+            normalize_endpoint_url("https://api.anthropic.com/v1/messages", "anthropic_messages", "chat", Some("claude")).unwrap(),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            normalize_endpoint_url("http://127.0.0.1:11434/v1", "ollama_native", "models", None).unwrap(),
+            "http://127.0.0.1:11434/api/tags"
+        );
+        assert_eq!(
+            normalize_endpoint_url("https://generativelanguage.googleapis.com/v1beta", "gemini_native", "chat", Some("models/gemini-2.5-pro")).unwrap(),
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
+        );
+        assert!(normalize_endpoint_url("ftp://bad.host", "openai_compatible", "chat", None).is_err());
+    }
+
+    #[test]
+    fn classifies_404_model_vs_endpoint_and_redacts_secrets() {
+        let ctx = ProviderErrorContext {
+            provider_id: "nararouter",
+            provider_name: "NaraRouter",
+            protocol: "openai_compatible",
+            endpoint_url: "https://router.bynara.id/v1/chat/completions",
+            model_id: "auto/bynara",
+            request_id: Some("req-123".to_string()),
+        };
+        let err_model = classify_http_status_ctx(
+            reqwest::StatusCode::NOT_FOUND,
+            None,
+            r#"{"error":{"code":"model_not_found","message":"Model auto/bynara does not exist"}}"#,
+            &ctx,
+        );
+        let msg = err_model.message();
+        assert!(msg.contains("NaraRouter"));
+        assert!(msg.contains("auto/bynara"));
+        assert!(msg.contains("req-123"));
+        assert!(msg.contains("Discover Models"));
+
+        let err_route = classify_http_status_ctx(
+            reqwest::StatusCode::NOT_FOUND,
+            None,
+            r#"{"error":"route not found"}"#,
+            &ctx,
+        );
+        assert!(err_route.message().contains("Endpoint path"));
+
+        let err_auth = classify_http_status_ctx(
+            reqwest::StatusCode::UNAUTHORIZED,
+            None,
+            "bad key sk-secret-should-hide-123456",
+            &ctx,
+        );
+        assert!(!err_auth.message().contains("sk-secret-should-hide-123456"));
+        assert!(err_auth.message().contains("Authentication failed"));
     }
 }

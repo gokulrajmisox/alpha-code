@@ -305,6 +305,9 @@ pub struct ProviderStatus {
     pub configured: bool,
     pub local: bool,
     pub default_model: String,
+    pub selected_model: Option<String>,
+    pub manual_models: Vec<String>,
+    pub shadowed_builtin: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -324,6 +327,12 @@ pub struct StoredDesktopSettings {
     pub default_provider: String,
     #[serde(default)]
     pub default_model: String,
+    #[serde(default)]
+    pub provider_selected_models: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub manual_models: std::collections::BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub active_conversation_id: Option<String>,
     #[serde(default)]
     pub telemetry_enabled: bool,
     #[serde(default = "default_max_agents")]
@@ -376,6 +385,9 @@ impl Default for StoredDesktopSettings {
             theme: default_theme(),
             default_provider: default_provider(),
             default_model: String::new(),
+            provider_selected_models: std::collections::BTreeMap::new(),
+            manual_models: std::collections::BTreeMap::new(),
+            active_conversation_id: None,
             telemetry_enabled: false,
             swarm_max_concurrent_agents: default_max_agents(),
             swarm_max_delegation_depth: default_depth(),
@@ -396,6 +408,9 @@ pub struct AppSettings {
     pub theme: String,
     pub default_provider: String,
     pub default_model: String,
+    pub provider_selected_models: std::collections::BTreeMap<String, String>,
+    pub manual_models: std::collections::BTreeMap<String, Vec<String>>,
+    pub active_conversation_id: Option<String>,
     pub telemetry_enabled: bool,
     pub swarm_max_concurrent_agents: u32,
     pub swarm_max_delegation_depth: u32,

@@ -7,9 +7,12 @@ import type {
   AgentsSnapshot,
   AppRoute,
   AppSettings,
+  ConversationMessageRecord,
+  ConversationRecord,
   ExecutionEvent,
   ExecutionRecord,
   ExecutionSessionSummary,
+  ExecutionStatus,
   ProjectRecord,
   RuntimeOverview,
   ToastMessage,
@@ -58,6 +61,27 @@ interface AppStoreValue {
   activeSessionId: string;
   setActiveSessionId: (id: string) => void;
   newExecutionSession: () => string;
+  conversations: ConversationRecord[];
+  conversationsLoading: boolean;
+  conversationsError: string | null;
+  activeConversationId: string;
+  activeConversation: ConversationRecord | null;
+  activeMessages: ConversationMessageRecord[];
+  activeMessagesLoading: boolean;
+  refreshConversations: () => Promise<ConversationRecord[]>;
+  loadConversationMessages: (conversationId: string) => Promise<void>;
+  createNewChat: (opts?: {
+    title?: string;
+    projectId?: string | null;
+    providerId?: string | null;
+    modelId?: string | null;
+  }) => Promise<ConversationRecord | null>;
+  selectConversation: (conversationId: string) => Promise<void>;
+  renameConversation: (conversationId: string, title: string) => Promise<ConversationRecord | null>;
+  archiveConversation: (conversationId: string, archived: boolean) => Promise<void>;
+  deleteConversation: (conversationId: string) => Promise<boolean>;
+  searchConversations: (query: string) => Promise<ConversationRecord[]>;
+  setProviderModel: (providerId: string, modelId: string) => Promise<AppSettings | null>;
   executions: ExecutionRecord[];
   executionSessions: ExecutionSessionSummary[];
   executionEvents: Record<string, ExecutionEvent[]>;
@@ -110,19 +134,20 @@ const MAX_BUFFERED_EVENTS_PER_EXEC = 300;
 const VALID_ROUTES: AppRoute[] = ["home", "projects", "workspace", "agents", "vision", "memory", "product", "activity", "settings"];
 
 function createSessionId(): string {
-  return `sess-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `conv-${crypto.randomUUID().replace(/-/g, "")}`;
+  }
+  return `conv-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function loadOrCreateSessionId(): string {
+function loadSavedActiveConversationId(): string {
   try {
     const existing = window.localStorage.getItem(ACTIVE_SESSION_KEY);
-    if (existing && existing.trim()) return existing;
-    const created = createSessionId();
-    window.localStorage.setItem(ACTIVE_SESSION_KEY, created);
-    return created;
+    if (existing && existing.trim()) return existing.trim();
   } catch {
-    return createSessionId();
+    // ignore
   }
+  return "";
 }
 
 function routeFromLocation(): AppRoute {
@@ -161,11 +186,24 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [projectsModalRequest, setProjectsModalRequest] = useState<"create" | "import" | null>(null);
   const [composerPrefill, setComposerPrefill] = useState("");
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [activeSessionId, setActiveSessionIdState] = useState<string>(loadOrCreateSessionId);
+  const [conversations, setConversations] = useState<ConversationRecord[]>([]);
+  const [conversationsLoading, setConversationsLoading] = useState(false);
+  const [conversationsError, setConversationsError] = useState<string | null>(null);
+  const [activeConversationId, setActiveConversationIdState] = useState<string>(loadSavedActiveConversationId);
+  const [activeMessages, setActiveMessages] = useState<ConversationMessageRecord[]>([]);
+  const [activeMessagesLoading, setActiveMessagesLoading] = useState(false);
   const [executions, setExecutions] = useState<ExecutionRecord[]>([]);
   const [executionSessions, setExecutionSessions] = useState<ExecutionSessionSummary[]>([]);
   const [executionEvents, setExecutionEvents] = useState<Record<string, ExecutionEvent[]>>({});
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
+  const activeConversationIdRef = useRef<string>(activeConversationId);
+  const convLoadGenRef = useRef<number>(0);
+  const initialConvHydratedRef = useRef<boolean>(false);
+  const activeSessionId = activeConversationId;
+
+  useEffect(() => {
+    activeConversationIdRef.current = activeConversationId;
+  }, [activeConversationId]);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
   const [commandBarOpen, setCommandBarOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
@@ -332,20 +370,205 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [persistReadIds, pushToast]);
 
-  const setActiveSessionId = useCallback((id: string) => {
-    setActiveSessionIdState(id);
+  const persistLocalActiveConv = useCallback((id: string) => {
     try {
-      window.localStorage.setItem(ACTIVE_SESSION_KEY, id);
+      if (id) window.localStorage.setItem(ACTIVE_SESSION_KEY, id);
+      else window.localStorage.removeItem(ACTIVE_SESSION_KEY);
     } catch {
       // ignore
     }
   }, []);
 
+  const refreshConversations = useCallback(async (): Promise<ConversationRecord[]> => {
+    if (!isTauriRuntime()) return [];
+    setConversationsLoading(true);
+    setConversationsError(null);
+    try {
+      const list = await alphaIpc.listConversations(false, 200);
+      setConversations(list);
+      return list;
+    } catch (e) {
+      setConversationsError(String(e));
+      return [];
+    } finally {
+      setConversationsLoading(false);
+    }
+  }, []);
+
+  const loadConversationMessages = useCallback(async (conversationId: string) => {
+    const cid = conversationId.trim();
+    const gen = ++convLoadGenRef.current;
+    if (!cid || !isTauriRuntime()) {
+      setActiveMessages([]);
+      setActiveMessagesLoading(false);
+      return;
+    }
+    setActiveMessagesLoading(true);
+    try {
+      const rows = await alphaIpc.getConversationMessages(cid);
+      // Strict request-generation & active-conversation guard against stale async overwrites.
+      if (gen !== convLoadGenRef.current || activeConversationIdRef.current !== cid) {
+        return;
+      }
+      setActiveMessages(rows);
+    } catch {
+      if (gen === convLoadGenRef.current && activeConversationIdRef.current === cid) {
+        setActiveMessages([]);
+      }
+    } finally {
+      if (gen === convLoadGenRef.current) {
+        setActiveMessagesLoading(false);
+      }
+    }
+  }, []);
+
+  const selectConversation = useCallback(
+    async (conversationId: string) => {
+      const cid = conversationId.trim();
+      // Bump generation immediately so any in-flight load for the previous chat is discarded.
+      convLoadGenRef.current += 1;
+      activeConversationIdRef.current = cid;
+      setActiveConversationIdState(cid);
+      setActiveMessages([]);
+      persistLocalActiveConv(cid);
+      if (isTauriRuntime()) {
+        void alphaIpc.setActiveConversation(cid || null).catch(() => {});
+        if (cid) {
+          await loadConversationMessages(cid);
+        }
+      }
+    },
+    [loadConversationMessages, persistLocalActiveConv]
+  );
+
+  const setActiveSessionId = useCallback(
+    (id: string) => {
+      void selectConversation(id);
+    },
+    [selectConversation]
+  );
+
+  const createNewChat = useCallback(
+    async (opts?: {
+      title?: string;
+      projectId?: string | null;
+      providerId?: string | null;
+      modelId?: string | null;
+    }): Promise<ConversationRecord | null> => {
+      convLoadGenRef.current += 1;
+      if (!isTauriRuntime()) {
+        const localId = createSessionId();
+        activeConversationIdRef.current = localId;
+        setActiveConversationIdState(localId);
+        setActiveMessages([]);
+        persistLocalActiveConv(localId);
+        return null;
+      }
+      try {
+        const rec = await alphaIpc.createConversation({
+          title: opts?.title ?? null,
+          project_id: opts?.projectId ?? activeProjectId ?? null,
+          provider_id: opts?.providerId ?? settings?.default_provider ?? null,
+          model_id: opts?.modelId ?? null,
+        });
+        // Add immediately to list without duplicating, clear visible messages, switch focus atomically.
+        setConversations((prev) => [rec, ...prev.filter((c) => c.id !== rec.id)]);
+        activeConversationIdRef.current = rec.id;
+        setActiveConversationIdState(rec.id);
+        setActiveMessages([]);
+        setActiveMessagesLoading(false);
+        persistLocalActiveConv(rec.id);
+        return rec;
+      } catch (e) {
+        pushToast({
+          title: "Could not create new chat",
+          description: String(e),
+          tone: "error",
+        });
+        return null;
+      }
+    },
+    [activeProjectId, persistLocalActiveConv, pushToast, settings?.default_provider]
+  );
+
   const newExecutionSession = useCallback(() => {
-    const id = createSessionId();
-    setActiveSessionId(id);
-    return id;
-  }, [setActiveSessionId]);
+    void createNewChat();
+    return activeConversationIdRef.current;
+  }, [createNewChat]);
+
+  const renameConversation = useCallback(
+    async (conversationId: string, title: string): Promise<ConversationRecord | null> => {
+      if (!isTauriRuntime()) return null;
+      const trimmed = title.trim();
+      if (!trimmed) return null;
+      try {
+        const updated = await alphaIpc.renameConversation(conversationId, trimmed);
+        setConversations((prev) => prev.map((c) => (c.id === updated.id ? updated : c)));
+        return updated;
+      } catch (e) {
+        pushToast({ title: "Could not rename chat", description: String(e), tone: "error" });
+        return null;
+      }
+    },
+    [pushToast]
+  );
+
+  const archiveConversation = useCallback(
+    async (conversationId: string, archived: boolean) => {
+      if (!isTauriRuntime()) return;
+      try {
+        await alphaIpc.archiveConversation(conversationId, archived);
+        const list = await refreshConversations();
+        if (archived && activeConversationIdRef.current === conversationId) {
+          const fallback = list[0]?.id ?? "";
+          await selectConversation(fallback);
+        }
+      } catch (e) {
+        pushToast({ title: "Could not update chat", description: String(e), tone: "error" });
+      }
+    },
+    [pushToast, refreshConversations, selectConversation]
+  );
+
+  const deleteConversation = useCallback(
+    async (conversationId: string): Promise<boolean> => {
+      if (!isTauriRuntime()) return false;
+      try {
+        const removed = await alphaIpc.deleteConversation(conversationId);
+        if (removed) {
+          const list = await refreshConversations();
+          if (activeConversationIdRef.current === conversationId) {
+            const fallback = list[0]?.id ?? "";
+            await selectConversation(fallback);
+          }
+        }
+        return removed;
+      } catch (e) {
+        pushToast({ title: "Could not delete chat", description: String(e), tone: "error" });
+        return false;
+      }
+    },
+    [pushToast, refreshConversations, selectConversation]
+  );
+
+  const searchConversations = useCallback(async (query: string): Promise<ConversationRecord[]> => {
+    if (!isTauriRuntime()) return [];
+    const q = query.trim();
+    if (!q) {
+      return alphaIpc.listConversations(false, 200);
+    }
+    return alphaIpc.searchConversations(q, 100);
+  }, []);
+
+  const setProviderModel = useCallback(
+    async (providerId: string, modelId: string): Promise<AppSettings | null> => {
+      if (!isTauriRuntime()) return null;
+      const updated = await alphaIpc.setProviderModel(providerId, modelId);
+      setSettings(updated);
+      return updated;
+    },
+    []
+  );
 
   const upsertExecution = useCallback((rec: ExecutionRecord) => {
     setExecutions((prev) => {
@@ -376,13 +599,19 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const activeConversation = useMemo(
+    () => conversations.find((c) => c.id === activeConversationId) ?? null,
+    [conversations, activeConversationId]
+  );
+
   const activeExecution = useMemo(() => {
+    if (!activeConversationId) return null;
     return (
       executions.find(
-        (e) => e.session_id === activeSessionId && !isTerminalExecutionStatus(e.status)
+        (e) => e.session_id === activeConversationId && !isTerminalExecutionStatus(e.status)
       ) ?? null
     );
-  }, [executions, activeSessionId]);
+  }, [executions, activeConversationId]);
 
   // Keep legacy activeTaskId strictly synchronized with authoritative backend state.
   useEffect(() => {
@@ -410,16 +639,36 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
         alphaIpc.getSettings(),
         isTauriRuntime() ? alphaIpc.listExecutions(null, 150) : Promise.resolve([]),
         isTauriRuntime() ? alphaIpc.listExecutionSessions(50) : Promise.resolve([]),
-      ]).then(([proj, ag, act, set, execs, execSessions]) => {
+        isTauriRuntime() ? alphaIpc.listConversations(false, 200) : Promise.resolve([]),
+      ]).then(([proj, ag, act, set, execs, execSessions, convs]) => {
         setProjects(proj);
         setAgents(ag);
         setActivity(act);
         setSettings(set);
         setExecutions(execs);
         setExecutionSessions(execSessions);
+        setConversations(convs);
         if (isTauriRuntime() && !themeSyncedRef.current && set.theme) {
           themeSyncedRef.current = true;
           setThemeMode(set.theme);
+        }
+        if (isTauriRuntime() && !initialConvHydratedRef.current) {
+          initialConvHydratedRef.current = true;
+          const savedBackend = set.active_conversation_id?.trim() ?? "";
+          const savedLocal = loadSavedActiveConversationId();
+          const chosen =
+            (savedBackend && convs.some((c) => c.id === savedBackend) && savedBackend) ||
+            (savedLocal && convs.some((c) => c.id === savedLocal) && savedLocal) ||
+            convs[0]?.id ||
+            "";
+          activeConversationIdRef.current = chosen;
+          setActiveConversationIdState(chosen);
+          persistLocalActiveConv(chosen);
+          if (chosen) {
+            void loadConversationMessages(chosen);
+          } else {
+            setActiveMessages([]);
+          }
         }
         setActiveProjectIdState((curr) => {
           if (curr && proj.some((p) => p.id === curr)) return curr;
@@ -451,7 +700,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [setThemeMode]);
+  }, [setThemeMode, persistLocalActiveConv, loadConversationMessages]);
 
   useEffect(() => {
     void refreshAll();
@@ -556,7 +805,31 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
 
       if (isTerminalExecutionStatus(ev.status)) {
         void refreshExecutions();
+        void refreshConversations();
         void refreshActivity();
+        if (ev.session_id && ev.session_id === activeConversationIdRef.current) {
+          void loadConversationMessages(ev.session_id);
+        }
+      } else if (ev.session_id && ev.session_id === activeConversationIdRef.current) {
+        if (delta !== undefined || outOverride !== undefined || errMsg !== undefined) {
+          setActiveMessages((prev) => {
+            const idx = prev.findIndex(
+              (m) => m.role === "assistant" && m.execution_id === ev.execution_id
+            );
+            if (idx === -1) return prev;
+            const curr = prev[idx];
+            if (isTerminalExecutionStatus(curr.status as ExecutionStatus)) return prev;
+            const next = prev.slice();
+            next[idx] = {
+              ...curr,
+              status: ev.status,
+              content: outOverride !== undefined ? outOverride : delta !== undefined ? curr.content + delta : curr.content,
+              error_message: errMsg ?? curr.error_message,
+              updated_at: ev.timestamp,
+            };
+            return next;
+          });
+        }
       }
     })
       .then((fn) => {
@@ -568,7 +841,7 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       cancelled = true;
       unlisten?.();
     };
-  }, [refreshExecutions, refreshActivity]);
+  }, [refreshExecutions, refreshConversations, refreshActivity, loadConversationMessages]);
 
   const openProject = useCallback(
     (projectId: string) => {
@@ -626,6 +899,22 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       activeSessionId,
       setActiveSessionId,
       newExecutionSession,
+      conversations,
+      conversationsLoading,
+      conversationsError,
+      activeConversationId,
+      activeConversation,
+      activeMessages,
+      activeMessagesLoading,
+      refreshConversations,
+      loadConversationMessages,
+      createNewChat,
+      selectConversation,
+      renameConversation,
+      archiveConversation,
+      deleteConversation,
+      searchConversations,
+      setProviderModel,
       executions,
       executionSessions,
       executionEvents,
@@ -683,6 +972,22 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       activeSessionId,
       setActiveSessionId,
       newExecutionSession,
+      conversations,
+      conversationsLoading,
+      conversationsError,
+      activeConversationId,
+      activeConversation,
+      activeMessages,
+      activeMessagesLoading,
+      refreshConversations,
+      loadConversationMessages,
+      createNewChat,
+      selectConversation,
+      renameConversation,
+      archiveConversation,
+      deleteConversation,
+      searchConversations,
+      setProviderModel,
       executions,
       executionSessions,
       executionEvents,

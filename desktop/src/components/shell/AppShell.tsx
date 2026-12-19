@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
+  Archive,
   Bell,
   Bot,
   Check,
@@ -15,11 +16,13 @@ import {
   Moon,
   PanelLeft,
   PanelRight,
+  Pencil,
   Plus,
   RefreshCw,
   Search,
   Settings,
   Sun,
+  Trash2,
   WifiOff,
   X,
 } from "lucide-react";
@@ -154,6 +157,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     clearAllActivity,
     settings,
     activeExecution,
+    conversations,
+    conversationsLoading,
+    conversationsError,
+    activeConversationId,
+    createNewChat,
+    selectConversation,
+    renameConversation,
+    archiveConversation,
+    deleteConversation,
+    searchConversations,
+    setProviderModel,
     refreshing,
     refreshAll,
     refreshSettings,
@@ -163,13 +177,42 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     toggleCommandBar,
     setOnboardingOpen,
     pushToast,
+    askConfirm,
   } = useAppStore();
   const { mode: themeMode, resolved, setMode } = useTheme();
   const reduced = useReducedMotion();
 
-  const [railOpen, setRailOpen] = useState<boolean>(() => readBoolPref(RAIL_KEY, false));
+  const [railOpen, setRailOpen] = useState<boolean>(() => readBoolPref(RAIL_KEY, true));
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => readBoolPref(INSPECTOR_KEY, false));
   const [openMenu, setOpenMenu] = useState<null | "notif" | "conn" | "provider" | "theme" | "workspace">(null);
+  const [chatQuery, setChatQuery] = useState("");
+  const [chatSearchResults, setChatSearchResults] = useState<typeof conversations | null>(null);
+  const [renamingChatId, setRenamingChatId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+
+  useEffect(() => {
+    const q = chatQuery.trim();
+    if (!q) {
+      setChatSearchResults(null);
+      return;
+    }
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      void searchConversations(q)
+        .then((rows) => {
+          if (!cancelled) setChatSearchResults(rows);
+        })
+        .catch(() => {
+          if (!cancelled) setChatSearchResults([]);
+        });
+    }, 180);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [chatQuery, searchConversations]);
+
+  const visibleConversations = chatSearchResults ?? conversations;
 
   const toggleRail = () => {
     setRailOpen((prev) => {
@@ -321,20 +364,22 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   const handleSelectDefaultModel = async (providerId: string, model: string) => {
     try {
-      await alphaIpc.saveSettings({ default_provider: providerId, default_model: model });
-      await refreshSettings();
+      await setProviderModel(providerId, model);
       setOpenMenu(null);
-      pushToast({ title: `Default model set to ${model}`, tone: "success" });
+      pushToast({ title: `${providerId} model set to ${model}`, tone: "success" });
     } catch (err) {
       pushToast({ title: "Cannot update model offline", description: String(err), tone: "warning" });
     }
   };
 
-  const currentModelLabel = settings?.default_model || (
-    (overview?.configured_providers_count ?? 0) > 0
+  const activeProviderStatus = providers.find((p) => p.id === settings?.default_provider);
+  const currentModelLabel =
+    activeProviderStatus?.selected_model ||
+    settings?.provider_selected_models?.[settings?.default_provider ?? ""] ||
+    settings?.default_model ||
+    ((overview?.configured_providers_count ?? 0) > 0
       ? `${overview?.configured_providers_count} ready`
-      : "No model"
-  );
+      : "No model");
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--text-body)]">
@@ -630,13 +675,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                               <button
                                 type="button"
                                 disabled={!available}
-                                onClick={() => void handleSelectDefaultModel(p.id, p.default_model)}
+                                onClick={() =>
+                                  void handleSelectDefaultModel(
+                                    p.id,
+                                    p.selected_model || settings?.provider_selected_models?.[p.id] || p.default_model
+                                  )
+                                }
                                 className="flex w-full items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] hover:bg-[var(--bg-hover)] disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                               >
                                 <span className="min-w-0">
                                   <span className="block truncate text-[var(--text-primary)]">{p.name}</span>
                                   <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
-                                    {p.default_model}
+                                    {p.selected_model || settings?.provider_selected_models?.[p.id] || p.default_model}
                                   </span>
                                 </span>
                                 <span className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)]">
@@ -898,13 +948,178 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <motion.aside
               aria-label="Workspaces rail"
               initial={reduced ? false : { width: 0, opacity: 0 }}
-              animate={{ width: 224, opacity: 1 }}
+              animate={{ width: 240, opacity: 1 }}
               exit={reduced ? undefined : { width: 0, opacity: 0 }}
               transition={{ duration: 0.18, ease: EASE }}
               className="hidden shrink-0 overflow-hidden border-r border-[var(--border)] bg-[var(--bg-sidebar)] sm:flex sm:flex-col"
             >
-              <div className="flex h-full w-[224px] flex-col p-3">
+              <div className="flex h-full w-[240px] flex-col p-3">
+                {/* Independent Conversations Sidebar */}
                 <div className="mb-2 flex items-center justify-between px-1">
+                  <span className="type-eyebrow">Chats</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void createNewChat().then(() => setRoute("home"));
+                    }}
+                    aria-label="New chat"
+                    title="New chat"
+                    className="inline-flex h-6 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+                  >
+                    <Plus className="h-3 w-3" aria-hidden="true" />
+                    New
+                  </button>
+                </div>
+                <div className="relative mb-2">
+                  <Search className="pointer-events-none absolute left-2 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  <input
+                    type="text"
+                    value={chatQuery}
+                    onChange={(e) => setChatQuery(e.target.value)}
+                    placeholder="Search chats…"
+                    aria-label="Search conversations"
+                    className="h-7 w-full rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] pl-6 pr-6 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]"
+                  />
+                  {chatQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setChatQuery("")}
+                      aria-label="Clear chat search"
+                      className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  )}
+                </div>
+
+                <div className="mb-3 min-h-[120px] flex-1 overflow-y-auto border-b border-[var(--border-subtle)] pb-2">
+                  {conversationsError ? (
+                    <p className="px-1 py-2 text-[11.5px] text-[var(--danger)]">{conversationsError}</p>
+                  ) : conversationsLoading && visibleConversations.length === 0 ? (
+                    <p className="px-1 py-2 font-mono text-[11px] text-[var(--text-tertiary)]">Loading chats…</p>
+                  ) : visibleConversations.length === 0 ? (
+                    <p className="px-1 py-3 text-[11.5px] text-[var(--text-tertiary)]">
+                      {chatQuery.trim() ? "No matching chats." : "No chats yet. Start one with New."}
+                    </p>
+                  ) : (
+                    <ul className="space-y-0.5" aria-label="Conversation history">
+                      {visibleConversations.map((conv) => {
+                        const isActive = conv.id === activeConversationId;
+                        const isRenaming = renamingChatId === conv.id;
+                        return (
+                          <li key={conv.id} className="group relative">
+                            {isRenaming ? (
+                              <form
+                                onSubmit={(e) => {
+                                  e.preventDefault();
+                                  const next = renameDraft.trim();
+                                  if (next) void renameConversation(conv.id, next);
+                                  setRenamingChatId(null);
+                                }}
+                                className="flex items-center gap-1 px-1 py-0.5"
+                              >
+                                <input
+                                  type="text"
+                                  autoFocus
+                                  value={renameDraft}
+                                  onChange={(e) => setRenameDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === "Escape") setRenamingChatId(null);
+                                  }}
+                                  onBlur={() => setRenamingChatId(null)}
+                                  aria-label="Rename conversation"
+                                  className="h-7 min-w-0 flex-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2 text-[12px] text-[var(--text-primary)]"
+                                />
+                              </form>
+                            ) : (
+                              <div
+                                className={cn(
+                                  "flex items-center gap-1 rounded-[var(--radius-sm)] px-2 py-1.5 transition-colors",
+                                  isActive
+                                    ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void selectConversation(conv.id);
+                                    setRoute("home");
+                                  }}
+                                  aria-current={isActive ? "true" : undefined}
+                                  className="min-w-0 flex-1 text-left cursor-pointer"
+                                  title={`${conv.title}${conv.message_count > 0 ? ` (${conv.message_count} messages)` : ""}`}
+                                >
+                                  <span
+                                    className={cn(
+                                      "block truncate text-[12px]",
+                                      isActive && "font-medium text-[var(--text-primary)]"
+                                    )}
+                                  >
+                                    {conv.title}
+                                  </span>
+                                  <span className="block truncate font-mono text-[10px] text-[var(--text-tertiary)]">
+                                    {conv.message_count} msg · {formatRelativeTime(conv.updated_at)}
+                                  </span>
+                                </button>
+                                <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setRenameDraft(conv.title);
+                                      setRenamingChatId(conv.id);
+                                    }}
+                                    aria-label={`Rename ${conv.title}`}
+                                    title="Rename"
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      void archiveConversation(conv.id, true);
+                                    }}
+                                    aria-label={`Archive ${conv.title}`}
+                                    title="Archive"
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-surface)] hover:text-[var(--text-primary)] cursor-pointer"
+                                  >
+                                    <Archive className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      askConfirm({
+                                        title: "Delete conversation?",
+                                        description: `Permanently delete "${conv.title}" and all its messages?`,
+                                        confirmLabel: "Delete",
+                                        danger: true,
+                                        onConfirm: async () => {
+                                          await deleteConversation(conv.id);
+                                        },
+                                      });
+                                    }}
+                                    aria-label={`Delete ${conv.title}`}
+                                    title="Delete"
+                                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-surface)] hover:text-[var(--danger)] cursor-pointer"
+                                  >
+                                    <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Workspaces Section */}
+                <div className="mb-1.5 flex items-center justify-between px-1">
                   <span className="type-eyebrow">Workspaces</span>
                   <button
                     type="button"
@@ -916,11 +1131,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   </button>
                 </div>
                 {activeWorkspaces.length === 0 ? (
-                  <p className="px-1 py-3 text-[12px] text-[var(--text-tertiary)]">
+                  <p className="px-1 py-2 text-[11.5px] text-[var(--text-tertiary)]">
                     No workspaces added yet.
                   </p>
                 ) : (
-                  <ul className="flex-1 space-y-0.5 overflow-y-auto">
+                  <ul className="max-h-36 space-y-0.5 overflow-y-auto">
                     {activeWorkspaces.map((p) => (
                       <li key={p.id}>
                         <button

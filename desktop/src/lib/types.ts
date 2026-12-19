@@ -522,7 +522,71 @@ export interface ProviderRegistryEntry {
   local: boolean;
   custom: boolean;
   default_model: string;
+  selected_model?: string | null;
+  manual_models?: string[];
+  shadowed_builtin?: boolean;
+  fallback_env_var?: string | null;
   capabilities: ProviderCapabilities;
+}
+
+export interface ProviderDiagnosticReport {
+  provider_id: string;
+  provider_name: string;
+  protocol: string;
+  config_valid: boolean;
+  base_url_valid: boolean;
+  endpoint_url: string;
+  auth_configured: boolean;
+  discovery_status: string;
+  discovered_count: number;
+  selected_model: string;
+  selected_model_in_catalog: boolean | null;
+  http_status: number | null;
+  error_category: string | null;
+  request_id: string | null;
+  message: string;
+  suggested_action: string | null;
+  shadowed_builtin: boolean;
+}
+
+export interface ProviderGenerationTestResult {
+  provider_id: string;
+  model_id: string;
+  ok: boolean;
+  duration_ms: number;
+  output_preview: string | null;
+  error: string | null;
+  endpoint_url: string;
+}
+
+export interface ConversationRecord {
+  id: string;
+  title: string;
+  project_id: string | null;
+  provider_id: string | null;
+  model_id: string | null;
+  archived: boolean;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+  last_message_at: string | null;
+  metadata_json: string;
+}
+
+export interface ConversationMessageRecord {
+  id: string;
+  conversation_id: string;
+  execution_id: string | null;
+  role: "user" | "assistant" | "system" | "tool" | string;
+  content: string;
+  provider_id: string | null;
+  model_id: string | null;
+  status: string;
+  error_message: string | null;
+  seq: number;
+  created_at: string;
+  updated_at: string;
+  metadata_json: string;
 }
 
 export interface CustomProviderConfig {
@@ -556,6 +620,7 @@ export interface DiscoveredModelInfo {
   supports_vision: boolean | null;
   supports_tools: boolean | null;
   supports_streaming: boolean | null;
+  supports_chat?: boolean | null;
   pricing_input_per_m: number | null;
   pricing_output_per_m: number | null;
   inference_providers: string[];
@@ -754,6 +819,9 @@ export interface ProviderStatus {
   configured: boolean;
   local: boolean;
   default_model: string;
+  selected_model?: string | null;
+  manual_models?: string[];
+  shadowed_builtin?: boolean;
 }
 
 export interface McpServerSummary {
@@ -768,6 +836,9 @@ export interface AppSettings {
   theme: ThemeMode;
   default_provider: string;
   default_model: string;
+  provider_selected_models?: Record<string, string>;
+  manual_models?: Record<string, string[]>;
+  active_conversation_id?: string | null;
   telemetry_enabled: boolean;
   swarm_max_concurrent_agents: number;
   swarm_max_delegation_depth: number;

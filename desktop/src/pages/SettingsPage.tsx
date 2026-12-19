@@ -24,6 +24,8 @@ import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useTheme } from "../lib/theme";
 import type {
   ModelDiscoveryResult,
+  ProviderDiagnosticReport,
+  ProviderGenerationTestResult,
   ProviderRegistryEntry,
   SaveSettingsInput,
   ThemeMode,
@@ -66,6 +68,11 @@ export default function SettingsPage() {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [registry, setRegistry] = useState<ProviderRegistryEntry[]>([]);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [diagnosingId, setDiagnosingId] = useState<string | null>(null);
+  const [testingGenId, setTestingGenId] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<Record<string, ProviderDiagnosticReport>>({});
+  const [genTests, setGenTests] = useState<Record<string, ProviderGenerationTestResult>>({});
+  const [manualModelDrafts, setManualModelDrafts] = useState<Record<string, string>>({});
   const [discoveringId, setDiscoveringId] = useState<string | null>(null);
   const [discovered, setDiscovered] = useState<Record<string, ModelDiscoveryResult>>({});
   const [modelFilter, setModelFilter] = useState<Record<string, string>>({});
@@ -165,13 +172,63 @@ export default function SettingsPage() {
     }
   };
 
+  const handleDiagnoseProvider = async (id: string) => {
+    setDiagnosingId(id);
+    try {
+      const report = await alphaIpc.diagnoseProvider(id);
+      setDiagnostics((prev) => ({ ...prev, [id]: report }));
+      pushToast({
+        title: report.config_valid && report.auth_configured ? `Diagnostics: ${id}` : `Issue detected: ${id}`,
+        description: report.message,
+        tone: report.http_status && report.http_status >= 400 ? "warning" : report.auth_configured ? "info" : "warning",
+      });
+    } catch (e) {
+      pushToast({ title: "Diagnostics failed", description: String(e), tone: "error" });
+    } finally {
+      setDiagnosingId(null);
+    }
+  };
+
+  const handleTestGeneration = async (id: string) => {
+    setTestingGenId(id);
+    try {
+      const res = await alphaIpc.testProviderGeneration(id);
+      setGenTests((prev) => ({ ...prev, [id]: res }));
+      pushToast({
+        title: res.ok ? `Generation OK (${res.duration_ms}ms)` : `Generation failed: ${id}`,
+        description: res.ok ? `${res.model_id} responded.` : res.error ?? "Unknown error",
+        tone: res.ok ? "success" : "error",
+      });
+    } catch (e) {
+      pushToast({ title: "Generation test failed", description: String(e), tone: "error" });
+    } finally {
+      setTestingGenId(null);
+    }
+  };
+
+  const handleAddManualModel = async (providerId: string) => {
+    const mid = (manualModelDrafts[providerId] ?? "").trim();
+    if (!mid) return;
+    try {
+      const updated = await alphaIpc.addManualProviderModel(providerId, mid);
+      setRegistry(updated);
+      setManualModelDrafts((prev) => ({ ...prev, [providerId]: "" }));
+      await refreshSettings();
+      pushToast({ title: "Manual model saved", description: `${providerId} · ${mid}`, tone: "success" });
+    } catch (e) {
+      pushToast({ title: "Could not save manual model", description: String(e), tone: "error" });
+    }
+  };
+
   const handleUseDiscoveredModel = async (providerId: string, modelId: string) => {
     try {
-      await alphaIpc.saveSettings({ default_provider: providerId, default_model: modelId });
+      await alphaIpc.setProviderModel(providerId, modelId);
+      const updated = await alphaIpc.listProvidersRegistry();
+      setRegistry(updated);
       await refreshSettings();
-      pushToast({ title: `Default model updated`, description: `${providerId} · ${modelId}`, tone: "success" });
+      pushToast({ title: `Model updated`, description: `${providerId} · ${modelId}`, tone: "success" });
     } catch (e) {
-      pushToast({ title: "Could not set default model", description: String(e), tone: "error" });
+      pushToast({ title: "Could not set model", description: String(e), tone: "error" });
     }
   };
 
@@ -420,20 +477,27 @@ export default function SettingsPage() {
                 <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
                   {(registry.length > 0 ? registry : []).map((p) => {
                     const disc = discovered[p.id];
+                    const diag = diagnostics[p.id];
+                    const genTest = genTests[p.id];
+                    const activeModelForProvider = p.selected_model || p.default_model;
                     return (
                     <li key={p.id} className="py-3 space-y-2.5">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="min-w-0">
                           <p className="text-[13.5px] font-medium text-[var(--text-primary)]">{p.name}</p>
                           <p className="text-[12px] text-[var(--text-secondary)]">{p.description}</p>
-                          <p className="mt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                            {p.protocol}
+                          <p className="mt-1 font-mono text-[10.5px] text-[var(--text-tertiary)] break-all">
+                            {p.protocol} · {p.base_url} · model: {activeModelForProvider || "(unset)"}
                             {p.capabilities.streaming ? " · stream" : ""}
                             {p.capabilities.tool_calling ? " · tools" : ""}
                             {p.capabilities.vision ? " · vision" : ""}
-                            {p.capabilities.structured_output ? " · structured" : ""}
                             {p.local ? " · local" : ""}
                           </p>
+                          {p.shadowed_builtin && (
+                            <p className="mt-1 text-[11.5px] text-[var(--warning)]">
+                              Legacy custom config overrides built-in <span className="font-mono">{p.id}</span>. Verify its base URL, API key, and model ID.
+                            </p>
+                          )}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <Button
@@ -447,16 +511,98 @@ export default function SettingsPage() {
                           <Button
                             size="sm"
                             variant="ghost"
+                            disabled={diagnosingId === p.id}
+                            onClick={() => void handleDiagnoseProvider(p.id)}
+                          >
+                            {diagnosingId === p.id ? "Diagnosing…" : "Diagnose"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={testingGenId === p.id || (!p.configured && !p.local)}
+                            onClick={() => void handleTestGeneration(p.id)}
+                          >
+                            {testingGenId === p.id ? "Testing…" : "Test generation"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
                             disabled={probingId === p.id}
                             onClick={() => void handleProbeProvider(p.id)}
                           >
-                            {probingId === p.id ? "Testing…" : "Test"}
+                            {probingId === p.id ? "Probing…" : "Probe"}
                           </Button>
                           <StatusBadge tone={p.configured ? "success" : "neutral"}>
                             {p.configured ? "Configured" : p.local ? "Local" : "Not configured"}
                           </StatusBadge>
                         </div>
                       </div>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Input
+                          value={manualModelDrafts[p.id] ?? ""}
+                          onChange={(e) =>
+                            setManualModelDrafts((prev) => ({ ...prev, [p.id]: e.target.value }))
+                          }
+                          placeholder={`Add exact manual model ID for ${p.id}…`}
+                          aria-label={`Manual model ID for ${p.name}`}
+                          className="h-7 flex-1 min-w-[200px] font-mono text-[11.5px]"
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={!(manualModelDrafts[p.id] ?? "").trim()}
+                          onClick={() => void handleAddManualModel(p.id)}
+                        >
+                          Use manual ID
+                        </Button>
+                      </div>
+
+                      {diag && (
+                        <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[11.5px] space-y-1">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-medium text-[var(--text-primary)]">
+                              Diagnostic · {diag.discovery_status}
+                              {diag.http_status ? ` (HTTP ${diag.http_status})` : ""}
+                              {diag.error_category ? ` · ${diag.error_category}` : ""}
+                            </span>
+                            {diag.request_id && (
+                              <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
+                                req: {diag.request_id}
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-mono text-[10.5px] text-[var(--text-tertiary)] break-all">
+                            {diag.endpoint_url} · catalog: {diag.discovered_count} · selected in catalog:{" "}
+                            {diag.selected_model_in_catalog === null
+                              ? "unknown"
+                              : diag.selected_model_in_catalog
+                                ? "yes"
+                                : "no"}
+                          </p>
+                          <p className="text-[var(--text-secondary)]">{diag.message}</p>
+                          {diag.suggested_action && (
+                            <p className="text-[var(--text-primary)]">Next step: {diag.suggested_action}</p>
+                          )}
+                        </div>
+                      )}
+
+                      {genTest && (
+                        <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 text-[11.5px] space-y-1">
+                          <p className="font-medium text-[var(--text-primary)]">
+                            Generation test: {genTest.ok ? "Passed" : "Failed"} · {genTest.model_id} · {genTest.duration_ms}ms
+                          </p>
+                          <p className="font-mono text-[10.5px] text-[var(--text-tertiary)] break-all">
+                            {genTest.endpoint_url}
+                          </p>
+                          {genTest.ok && genTest.output_preview && (
+                            <p className="text-[var(--text-secondary)]">Reply: {genTest.output_preview}</p>
+                          )}
+                          {!genTest.ok && genTest.error && (
+                            <p className="text-[var(--danger)]">{genTest.error}</p>
+                          )}
+                        </div>
+                      )}
 
                       {disc && (
                         <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
@@ -492,6 +638,7 @@ export default function SettingsPage() {
                                           {m.supports_vision ? " · vision" : ""}
                                           {m.supports_tools ? " · tools" : ""}
                                           {m.supports_streaming ? " · stream" : ""}
+                                          {m.supports_chat === false ? " · non-chat" : ""}
                                           {m.pricing_input_per_m != null ? ` · $${m.pricing_input_per_m}/M in` : ""}
                                           {m.inference_providers.length > 0 ? ` · ${m.inference_providers.slice(0, 3).join(",")}` : ""}
                                         </span>
@@ -531,7 +678,7 @@ export default function SettingsPage() {
                     <option value="huggingface">Hugging Face Inference</option>
                     <option value="zai">Z.AI GLM</option>
                     <option value="nararouter">NaraRouter</option>
-                    {registry.filter((r) => r.custom).map((r) => (
+                    {registry.filter((r) => r.custom && !r.shadowed_builtin).map((r) => (
                       <option key={r.id} value={r.id}>{r.name}</option>
                     ))}
                   </Select>

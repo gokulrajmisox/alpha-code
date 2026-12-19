@@ -1,10 +1,10 @@
-use anyhow::{Context, Result, bail};
+﻿use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use rusqlite::{Connection, params};
 use std::fs;
 use std::path::Path;
 
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub fn configure_connection(conn: &Connection) -> Result<()> {
     conn.busy_timeout(std::time::Duration::from_secs(10))?;
@@ -292,6 +292,143 @@ pub fn apply_migrations(conn: &Connection) -> Result<()> {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?1, ?2, ?3)",
             params![3, Utc::now().to_rfc3339(), "Deterministic agent harness execution runs, events, and child agents"],
+        )?;
+        tx.commit()?;
+    }
+
+    if current < 4 {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS conversations (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                project_id TEXT,
+                provider_id TEXT,
+                model_id TEXT,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_message_at TEXT,
+                metadata_json TEXT NOT NULL DEFAULT '{}'
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_conversations_updated ON conversations(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_conversations_archived ON conversations(archived, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS conversation_messages (
+                id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                execution_id TEXT,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL,
+                provider_id TEXT,
+                model_id TEXT,
+                status TEXT NOT NULL DEFAULT 'COMPLETED',
+                error_message TEXT,
+                seq INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                metadata_json TEXT NOT NULL DEFAULT '{}',
+                UNIQUE(conversation_id, seq)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_conv_messages_conv_seq ON conversation_messages(conversation_id, seq ASC);
+            CREATE INDEX IF NOT EXISTS idx_conv_messages_exec ON conversation_messages(execution_id);
+
+            -- Non-destructive backfill of existing execution_runs into independent conversations.
+            INSERT OR IGNORE INTO conversations (
+                id, title, project_id, provider_id, model_id, archived,
+                created_at, updated_at, last_message_at, metadata_json
+            )
+            SELECT
+                r.session_id,
+                CASE
+                    WHEN LENGTH(TRIM(r.prompt)) > 56 THEN SUBSTR(TRIM(r.prompt), 1, 56) || 'â€¦'
+                    WHEN LENGTH(TRIM(r.prompt)) > 0 THEN TRIM(r.prompt)
+                    ELSE 'New chat'
+                END,
+                r.project_id,
+                r.provider_id,
+                r.model_id,
+                0,
+                agg.min_created,
+                agg.max_updated,
+                agg.max_updated,
+                '{}'
+            FROM execution_runs r
+            INNER JOIN (
+                SELECT session_id, MIN(created_at) AS min_created, MAX(updated_at) AS max_updated
+                FROM execution_runs
+                GROUP BY session_id
+            ) agg ON r.session_id = agg.session_id AND r.created_at = agg.min_created
+            GROUP BY r.session_id;",
+        )
+        .context("failed applying ALPHA MEMORY schema v4 (conversations)")?;
+
+        // Backfill user + assistant messages deterministically with unique sequence numbers.
+        {
+            let mut stmt = tx.prepare(
+                "SELECT id, session_id, prompt, output_text, provider_id, model_id,
+                        status, error_message, created_at, updated_at
+                 FROM execution_runs
+                 ORDER BY session_id ASC, created_at ASC, id ASC",
+            )?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, Option<String>>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, Option<String>>(7)?,
+                        row.get::<_, String>(8)?,
+                        row.get::<_, String>(9)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+
+            let mut seq_by_conv: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            for (run_id, sid, prompt, output, pid, mid, status, err, created_at, updated_at) in rows {
+                let entry = seq_by_conv.entry(sid.clone()).or_insert(0);
+                *entry += 1;
+                let u_seq = *entry;
+                tx.execute(
+                    "INSERT OR IGNORE INTO conversation_messages (
+                        id, conversation_id, execution_id, role, content, provider_id,
+                        model_id, status, error_message, seq, created_at, updated_at, metadata_json
+                    ) VALUES (?1, ?2, ?3, 'user', ?4, ?5, ?6, 'COMPLETED', NULL, ?7, ?8, ?8, '{}')",
+                    params![format!("msg-u-{run_id}"), sid, run_id, prompt, pid, mid, u_seq, created_at],
+                )?;
+                *entry += 1;
+                let a_seq = *entry;
+                tx.execute(
+                    "INSERT OR IGNORE INTO conversation_messages (
+                        id, conversation_id, execution_id, role, content, provider_id,
+                        model_id, status, error_message, seq, created_at, updated_at, metadata_json
+                    ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, '{}')",
+                    params![
+                        format!("msg-a-{run_id}"),
+                        sid,
+                        run_id,
+                        output,
+                        pid,
+                        mid,
+                        status,
+                        err,
+                        a_seq,
+                        created_at,
+                        updated_at
+                    ],
+                )?;
+            }
+        }
+
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at, description) VALUES (?1, ?2, ?3)",
+            params![4, Utc::now().to_rfc3339(), "Independent conversations and ordered conversation messages"],
         )?;
         tx.commit()?;
     }

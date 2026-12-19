@@ -44,7 +44,7 @@ use provider_registry::{
 };
 use secret_store::{
     env_var_for_provider, is_safe_env_var_name, resolve_provider_env_for_spawn,
-    resolve_provider_env_with_extra, resolve_secret_by_env_name, save_secret_to_keyring,
+    resolve_provider_env_with_extra, save_secret_to_keyring,
     validate_api_key,
 };
 use serde_json::{json, Value};
@@ -184,8 +184,18 @@ fn load_stored_settings() -> StoredDesktopSettings {
         .unwrap_or_default()
 }
 
+fn registry_with_prefs() -> Vec<ProviderRegistryEntry> {
+    let s = load_stored_settings();
+    provider_registry::build_provider_registry_with_prefs(
+        &alpha_home(),
+        &legacy_secrets_path(),
+        &s.provider_selected_models,
+        &s.manual_models,
+    )
+}
+
 fn provider_statuses() -> Vec<ProviderStatus> {
-    build_provider_registry(&alpha_home(), &legacy_secrets_path())
+    registry_with_prefs()
         .into_iter()
         .map(|entry| ProviderStatus {
             id: entry.id,
@@ -195,6 +205,9 @@ fn provider_statuses() -> Vec<ProviderStatus> {
             configured: entry.configured,
             local: entry.local,
             default_model: entry.default_model,
+            selected_model: entry.selected_model,
+            manual_models: entry.manual_models,
+            shadowed_builtin: entry.shadowed_builtin,
         })
         .collect()
 }
@@ -1529,7 +1542,7 @@ async fn dispatch_execution_internal(
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "assist".to_string());
     let settings = load_stored_settings();
-    let registry = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let registry = registry_with_prefs();
     let profiles = load_agent_profiles(&alpha_home().join("desktop-agent-profiles.json"));
 
     let chosen_profile = input
@@ -1537,23 +1550,52 @@ async fn dispatch_execution_internal(
         .as_deref()
         .and_then(|id| profiles.iter().find(|p| p.id == id));
 
-    let chosen_provider = input
+    let explicit_provider_id = input
         .provider_id
         .as_deref()
-        .and_then(|id| registry.iter().find(|e| e.id == id))
-        .or_else(|| {
-            chosen_profile.and_then(|p| registry.iter().find(|e| e.id == p.provider))
-        })
-        .or_else(|| {
-            input.model.as_deref().filter(|m| !m.trim().is_empty()).and_then(|m| {
-                registry
-                    .iter()
-                    .find(|e| e.default_model == m || e.id == m)
-            })
-        })
-        .or_else(|| registry.iter().find(|e| e.id == settings.default_provider))
-        .or_else(|| registry.iter().find(|e| e.configured && !e.local))
-        .or_else(|| registry.first());
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let chosen_provider = if let Some(req_pid) = explicit_provider_id {
+        registry.iter().find(|e| e.id == req_pid)
+    } else {
+        chosen_profile
+            .and_then(|p| registry.iter().find(|e| e.id == p.provider))
+            .or_else(|| registry.iter().find(|e| e.id == settings.default_provider))
+            .or_else(|| registry.iter().find(|e| e.configured && !e.local))
+            .or_else(|| registry.first())
+    };
+
+    if let Some(req_pid) = explicit_provider_id {
+        if chosen_provider.is_none() {
+            let err_cfg = HarnessRunConfig {
+                session_id,
+                prompt: prompt.clone(),
+                project_id: input.project_id.clone(),
+                workspace_root: None,
+                mode,
+                provider_id: req_pid.to_string(),
+                model_id: input.model.clone().unwrap_or_default(),
+                agent_id: "root".to_string(),
+                agent_role: ExecutionRole::Executor,
+                allowed_tools: Vec::new(),
+                system_prompt: None,
+                temperature: None,
+                max_output_tokens: None,
+                budget: input.budget_override.unwrap_or_default().sanitized(),
+                parent_execution_id,
+                multi_agent_nodes: None,
+                prior_messages,
+                client_request_id: input.client_request_id,
+            };
+            return mgr
+                .fail_before_running(
+                    &err_cfg,
+                    &format!("Unknown provider '{req_pid}'. Open Settings → Models & providers to configure it."),
+                )
+                .await;
+        }
+    }
 
     let (workspace_root, project_name) = if let Some(pid) = input.project_id.as_deref() {
         if let Ok(p) = find_project(pid) {
@@ -1576,11 +1618,25 @@ async fn dispatch_execution_internal(
     let formatted_prompt = format_prompt_with_mode_and_attachments(&prompt, &mode, &input.attachments)?;
 
     let provider_id = chosen_provider.map(|p| p.id.clone()).unwrap_or_else(|| "auto".to_string());
+    // Never carry over another provider's global default_model!
     let model_id = input
         .model
         .clone()
-        .filter(|m| !m.trim().is_empty())
-        .or_else(|| chosen_profile.map(|p| p.model.clone()).filter(|m| !m.trim().is_empty()))
+        .map(|m| m.trim().to_string())
+        .filter(|m| !m.is_empty())
+        .or_else(|| {
+            chosen_profile
+                .filter(|p| p.provider == provider_id)
+                .map(|p| p.model.clone())
+                .filter(|m| !m.trim().is_empty())
+        })
+        .or_else(|| {
+            settings
+                .provider_selected_models
+                .get(&provider_id)
+                .cloned()
+                .filter(|m| !m.trim().is_empty())
+        })
         .or_else(|| chosen_provider.map(|p| p.default_model.clone()))
         .unwrap_or_else(|| "default".to_string());
 
@@ -1620,12 +1676,24 @@ async fn dispatch_execution_internal(
     let explicit_local = chosen_provider.is_some_and(|p| p.local)
         && (input.provider_id.is_some() || find_alpha_binary().is_none());
     let direct_key = chosen_provider.and_then(|p| {
-        if p.local {
-            None
-        } else {
-            resolve_secret_by_env_name(&p.env_var, &legacy_secrets_path())
-        }
+        provider_registry::resolve_entry_secret(p, &legacy_secrets_path())
     });
+
+    // If the user explicitly selected a non-local provider without credentials, fail honestly
+    // instead of silently routing to a different provider or the CLI fallback.
+    if let (Some(_), Some(entry)) = (explicit_provider_id, chosen_provider) {
+        if !entry.local && direct_key.is_none() && !multi_agent {
+            return mgr
+                .fail_before_running(
+                    &cfg,
+                    &format!(
+                        "No API key configured for '{}' ({}). Add one in Settings → Models & providers before sending prompts to this provider.",
+                        entry.name, entry.env_var
+                    ),
+                )
+                .await;
+        }
+    }
 
     if multi_agent {
         match build_default_multi_agent_nodes(&formatted_prompt, &profiles, &registry, &legacy_secrets_path()) {
@@ -2677,24 +2745,283 @@ async fn list_daemon_models(state: tauri::State<'_, AppState>) -> Result<Value, 
 
 #[tauri::command]
 fn list_providers_registry() -> Result<Vec<ProviderRegistryEntry>, String> {
-    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+    Ok(registry_with_prefs())
 }
 
 #[tauri::command]
 fn save_custom_provider(config: CustomProviderConfig) -> Result<Vec<ProviderRegistryEntry>, String> {
     save_custom_provider_to(&custom_providers_path(), config)?;
-    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+    Ok(registry_with_prefs())
 }
 
 #[tauri::command]
 fn remove_custom_provider(provider_id: String) -> Result<Vec<ProviderRegistryEntry>, String> {
     remove_custom_provider_from(&custom_providers_path(), &provider_id)?;
-    Ok(build_provider_registry(&alpha_home(), &legacy_secrets_path()))
+    let mut s = load_stored_settings();
+    s.provider_selected_models.remove(&provider_id);
+    s.manual_models.remove(&provider_id);
+    let _ = write_json_atomic(&settings_path(), &s);
+    Ok(registry_with_prefs())
+}
+
+#[tauri::command]
+fn set_provider_model(provider_id: String, model_id: String) -> Result<AppSettings, String> {
+    let pid = provider_id.trim();
+    let mid = model_id.trim();
+    if pid.is_empty() {
+        return Err("Provider ID cannot be empty.".to_string());
+    }
+    let mut s = load_stored_settings();
+    if mid.is_empty() {
+        s.provider_selected_models.remove(pid);
+    } else {
+        s.provider_selected_models.insert(pid.to_string(), mid.to_string());
+    }
+    s.default_provider = pid.to_string();
+    s.default_model = if mid.is_empty() {
+        registry_with_prefs()
+            .into_iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.default_model)
+            .unwrap_or_default()
+    } else {
+        mid.to_string()
+    };
+    write_json_atomic(&settings_path(), &s)?;
+    Ok(build_app_settings())
+}
+
+#[tauri::command]
+fn add_manual_provider_model(provider_id: String, model_id: String) -> Result<Vec<ProviderRegistryEntry>, String> {
+    let pid = provider_id.trim();
+    let mid = model_id.trim();
+    if pid.is_empty() || mid.is_empty() {
+        return Err("Provider ID and model ID are required.".to_string());
+    }
+    let mut s = load_stored_settings();
+    let list = s.manual_models.entry(pid.to_string()).or_default();
+    if !list.iter().any(|existing| existing == mid) {
+        list.push(mid.to_string());
+    }
+    s.provider_selected_models.insert(pid.to_string(), mid.to_string());
+    write_json_atomic(&settings_path(), &s)?;
+    Ok(registry_with_prefs())
+}
+
+#[tauri::command]
+async fn diagnose_provider(
+    provider_id: String,
+    model_id: Option<String>,
+) -> Result<provider_registry::ProviderDiagnosticReport, String> {
+    let entries = registry_with_prefs();
+    let Some(entry) = entries.into_iter().find(|e| e.id == provider_id) else {
+        return Err(format!("Unknown provider '{provider_id}'."));
+    };
+    Ok(provider_registry::diagnose_provider_http(&entry, model_id.as_deref()).await)
+}
+
+#[tauri::command]
+async fn test_provider_generation(
+    provider_id: String,
+    model_id: Option<String>,
+) -> Result<provider_registry::ProviderGenerationTestResult, String> {
+    let entries = registry_with_prefs();
+    let Some(entry) = entries.into_iter().find(|e| e.id == provider_id) else {
+        return Err(format!("Unknown provider '{provider_id}'."));
+    };
+    let chosen_model = model_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| entry.selected_model.clone())
+        .unwrap_or_else(|| entry.default_model.clone());
+    Ok(provider_registry::test_provider_generation_http(&entry, &chosen_model, &legacy_secrets_path()).await)
+}
+
+#[tauri::command]
+fn create_conversation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    title: Option<String>,
+    project_id: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+) -> Result<alpha_memory::ConversationRecord, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    let rec = mem
+        .create_conversation(
+            None,
+            title.as_deref(),
+            project_id.as_deref(),
+            provider_id.as_deref(),
+            model_id.as_deref(),
+        )
+        .map_err(|e| format!("Failed creating conversation: {e}"))?;
+    let mut s = load_stored_settings();
+    s.active_conversation_id = Some(rec.id.clone());
+    let _ = write_json_atomic(&settings_path(), &s);
+    log_event("INFO", &format!("conversation_op op=create conversation_id={}", rec.id));
+    Ok(rec)
+}
+
+#[tauri::command]
+fn list_conversations(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    include_archived: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Vec<alpha_memory::ConversationRecord>, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.list_conversations(include_archived.unwrap_or(false), limit.unwrap_or(100))
+        .map_err(|e| format!("Failed listing conversations: {e}"))
+}
+
+#[tauri::command]
+fn get_conversation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+) -> Result<Option<alpha_memory::ConversationRecord>, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.get_conversation(conversation_id.trim())
+        .map_err(|e| format!("Failed reading conversation: {e}"))
+}
+
+#[tauri::command]
+fn rename_conversation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+    title: String,
+) -> Result<alpha_memory::ConversationRecord, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    let rec = mem
+        .rename_conversation(conversation_id.trim(), &title)
+        .map_err(|e| format!("Failed renaming conversation: {e}"))?;
+    log_event("INFO", &format!("conversation_op op=rename conversation_id={}", rec.id));
+    Ok(rec)
+}
+
+#[tauri::command]
+fn archive_conversation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+    archived: bool,
+) -> Result<alpha_memory::ConversationRecord, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    let rec = mem
+        .archive_conversation(conversation_id.trim(), archived)
+        .map_err(|e| format!("Failed archiving conversation: {e}"))?;
+    log_event("INFO", &format!("conversation_op op=archive conversation_id={} archived={archived}", rec.id));
+    Ok(rec)
+}
+
+#[tauri::command]
+fn delete_conversation(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+) -> Result<bool, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    let removed = mem
+        .delete_conversation(conversation_id.trim())
+        .map_err(|e| format!("Failed deleting conversation: {e}"))?;
+    let mut s = load_stored_settings();
+    if s.active_conversation_id.as_deref() == Some(conversation_id.trim()) {
+        s.active_conversation_id = None;
+        let _ = write_json_atomic(&settings_path(), &s);
+    }
+    log_event("INFO", &format!("conversation_op op=delete conversation_id={} removed={removed}", conversation_id.trim()));
+    Ok(removed)
+}
+
+#[tauri::command]
+fn set_active_conversation(conversation_id: Option<String>) -> Result<Option<String>, String> {
+    let mut s = load_stored_settings();
+    let next = conversation_id.map(|id| id.trim().to_string()).filter(|id| !id.is_empty());
+    s.active_conversation_id = next.clone();
+    write_json_atomic(&settings_path(), &s)?;
+    Ok(next)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn add_conversation_message(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+    role: String,
+    content: String,
+    execution_id: Option<String>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+    status: Option<String>,
+    error_message: Option<String>,
+) -> Result<alpha_memory::ConversationMessageRecord, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.add_conversation_message(
+        conversation_id.trim(),
+        execution_id.as_deref(),
+        &role,
+        &content,
+        provider_id.as_deref(),
+        model_id.as_deref(),
+        status.as_deref().unwrap_or("COMPLETED"),
+        error_message.as_deref(),
+    )
+    .map_err(|e| format!("Failed adding message: {e}"))
+}
+
+#[tauri::command]
+fn update_conversation_message(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    message_id: String,
+    content: String,
+    status: String,
+    error_message: Option<String>,
+) -> Result<bool, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.update_conversation_message(message_id.trim(), &content, &status, error_message.as_deref())
+        .map_err(|e| format!("Failed updating message: {e}"))
+}
+
+#[tauri::command]
+fn get_conversation_messages(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    conversation_id: String,
+) -> Result<Vec<alpha_memory::ConversationMessageRecord>, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.get_conversation_messages(conversation_id.trim())
+        .map_err(|e| format!("Failed loading conversation messages: {e}"))
+}
+
+#[tauri::command]
+fn search_conversations(
+    state: tauri::State<'_, AppState>,
+    app: tauri::AppHandle,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<alpha_memory::ConversationRecord>, String> {
+    let _ = get_or_init_execution_manager(&state, Some(&app))?;
+    let mem = memory_commands::open_memory_engine(&state)?;
+    mem.search_conversations(&query, limit.unwrap_or(50))
+        .map_err(|e| format!("Failed searching conversations: {e}"))
 }
 
 #[tauri::command]
 async fn probe_provider_endpoint(provider_id: String) -> Result<ProviderProbeResult, String> {
-    let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let entries = registry_with_prefs();
     let Some(entry) = entries.into_iter().find(|e| e.id == provider_id) else {
         return Err(format!("Unknown provider '{provider_id}'."));
     };
@@ -3077,6 +3404,9 @@ fn build_app_settings() -> AppSettings {
         theme: s.theme,
         default_provider: s.default_provider,
         default_model: s.default_model,
+        provider_selected_models: s.provider_selected_models,
+        manual_models: s.manual_models,
+        active_conversation_id: s.active_conversation_id,
         telemetry_enabled: s.telemetry_enabled,
         swarm_max_concurrent_agents: s.swarm_max_concurrent_agents,
         swarm_max_delegation_depth: s.swarm_max_delegation_depth,
@@ -3107,11 +3437,33 @@ async fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> 
     if let Some(v) = input.theme {
         s.theme = v;
     }
+    let provider_changed = input
+        .default_provider
+        .as_deref()
+        .is_some_and(|next| next != s.default_provider);
     if let Some(v) = input.default_provider {
-        s.default_provider = v;
+        s.default_provider = v.trim().to_string();
     }
     if let Some(v) = input.default_model {
-        s.default_model = v;
+        let clean_model = v.trim().to_string();
+        s.default_model = clean_model.clone();
+        if !clean_model.is_empty() && !s.default_provider.is_empty() {
+            s.provider_selected_models
+                .insert(s.default_provider.clone(), clean_model);
+        }
+    } else if provider_changed {
+        // Never leak the previous provider's model ID onto the newly selected provider.
+        s.default_model = s
+            .provider_selected_models
+            .get(&s.default_provider)
+            .cloned()
+            .or_else(|| {
+                build_provider_registry(&alpha_home(), &legacy_secrets_path())
+                    .into_iter()
+                    .find(|p| p.id == s.default_provider)
+                    .map(|p| p.default_model)
+            })
+            .unwrap_or_default();
     }
     if let Some(v) = input.telemetry_enabled {
         s.telemetry_enabled = v;
@@ -3299,7 +3651,7 @@ fn start_daemon() -> Result<ActionReply, String> {
 
 #[tauri::command]
 async fn discover_provider_models(provider_id: String) -> Result<ModelDiscoveryResult, String> {
-    let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let entries = registry_with_prefs();
     let entry = entries
         .into_iter()
         .find(|e| e.id == provider_id)
@@ -3940,6 +4292,21 @@ pub fn run() {
             list_providers_registry,
             save_custom_provider,
             remove_custom_provider,
+            set_provider_model,
+            add_manual_provider_model,
+            diagnose_provider,
+            test_provider_generation,
+            create_conversation,
+            list_conversations,
+            get_conversation,
+            rename_conversation,
+            archive_conversation,
+            delete_conversation,
+            set_active_conversation,
+            add_conversation_message,
+            update_conversation_message,
+            get_conversation_messages,
+            search_conversations,
             probe_provider_endpoint,
             discover_provider_models,
             list_agent_profiles,

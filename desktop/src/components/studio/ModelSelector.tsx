@@ -49,11 +49,12 @@ interface ModelRowItem {
   supportsVision: boolean | null;
   supportsTools: boolean | null;
   supportsStreaming: boolean | null;
+  supportsChat: boolean | null;
   pricingInputPerM: number | null;
   pricingOutputPerM: number | null;
   inferenceProviders: string[];
   ownedBy: string | null;
-  source: "default" | "discovered";
+  source: "default" | "selected" | "manual" | "discovered";
 }
 
 function loadRecentModels(): RecentModelEntry[] {
@@ -154,6 +155,9 @@ export function ModelSelector({
   const [recent, setRecent] = useState<RecentModelEntry[]>(() => loadRecentModels());
   const [hoveredRow, setHoveredRow] = useState<ModelRowItem | null>(null);
   const [activeIndex, setActiveIndex] = useState(0);
+  const [manualModelDraft, setManualModelDraft] = useState("");
+  const [savingManual, setSavingManual] = useState(false);
+  const [manualError, setManualError] = useState<string | null>(null);
 
   const effectiveProviders = useMemo<ProviderRegistryEntry[]>(() => {
     if (registry.length > 0) return registry;
@@ -266,33 +270,39 @@ export function ModelSelector({
     for (const p of providersToShow) {
       const available = p.configured || p.local;
       const disc = discoveryMap[p.id];
-      // Always include the provider's configured default model first if present
-      if (p.default_model) {
-        const key = `${p.id}::${p.default_model}`;
-        if (!seen.has(key)) {
-          seen.add(key);
-          const matchedDisc = disc?.models.find((m) => m.id === p.default_model);
-          rows.push({
-            key,
-            providerId: p.id,
-            providerName: p.name,
-            modelId: p.default_model,
-            displayName: matchedDisc?.name || p.default_model,
-            available,
-            isDefault: true,
-            local: p.local,
-            contextLength: matchedDisc?.context_length ?? (p.capabilities.context_window || null),
-            supportsVision: matchedDisc?.supports_vision ?? (p.capabilities.vision || null),
-            supportsTools: matchedDisc?.supports_tools ?? (p.capabilities.tool_calling || null),
-            supportsStreaming: matchedDisc?.supports_streaming ?? (p.capabilities.streaming || null),
-            pricingInputPerM: matchedDisc?.pricing_input_per_m ?? null,
-            pricingOutputPerM: matchedDisc?.pricing_output_per_m ?? null,
-            inferenceProviders: matchedDisc?.inference_providers ?? [],
-            ownedBy: matchedDisc?.owned_by ?? null,
-            source: "default",
-          });
-        }
-      }
+      const pushSimple = (modelId: string, source: "selected" | "manual" | "default") => {
+        const clean = modelId.trim();
+        if (!clean) return;
+        const key = `${p.id}::${clean}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        const matchedDisc = disc?.models.find((m) => m.id === clean);
+        rows.push({
+          key,
+          providerId: p.id,
+          providerName: p.name,
+          modelId: clean,
+          displayName: matchedDisc?.name || clean,
+          available,
+          isDefault: clean === p.default_model,
+          local: p.local,
+          contextLength: matchedDisc?.context_length ?? (p.capabilities.context_window || null),
+          supportsVision: matchedDisc?.supports_vision ?? (p.capabilities.vision || null),
+          supportsTools: matchedDisc?.supports_tools ?? (p.capabilities.tool_calling || null),
+          supportsStreaming: matchedDisc?.supports_streaming ?? (p.capabilities.streaming || null),
+          supportsChat: matchedDisc?.supports_chat ?? null,
+          pricingInputPerM: matchedDisc?.pricing_input_per_m ?? null,
+          pricingOutputPerM: matchedDisc?.pricing_output_per_m ?? null,
+          inferenceProviders: matchedDisc?.inference_providers ?? [],
+          ownedBy: matchedDisc?.owned_by ?? null,
+          source,
+        });
+      };
+
+      // Always prioritize this provider's own saved selection, then manual IDs, then its default.
+      if (p.selected_model) pushSimple(p.selected_model, "selected");
+      for (const mId of p.manual_models ?? []) pushSimple(mId, "manual");
+      if (p.default_model) pushSimple(p.default_model, "default");
 
       if (disc && disc.models.length > 0) {
         for (const m of disc.models as DiscoveredModelInfo[]) {
@@ -306,12 +316,13 @@ export function ModelSelector({
             modelId: m.id,
             displayName: m.name || m.id,
             available,
-            isDefault: false,
+            isDefault: m.id === p.default_model,
             local: p.local,
             contextLength: m.context_length ?? null,
             supportsVision: m.supports_vision ?? null,
             supportsTools: m.supports_tools ?? null,
             supportsStreaming: m.supports_streaming ?? null,
+            supportsChat: m.supports_chat ?? null,
             pricingInputPerM: m.pricing_input_per_m ?? null,
             pricingOutputPerM: m.pricing_output_per_m ?? null,
             inferenceProviders: m.inference_providers ?? [],
@@ -393,6 +404,34 @@ export function ModelSelector({
     );
     return recent.filter((r) => availMap.has(r.providerId));
   }, [recent, effectiveProviders, query]);
+
+  const handleSaveManualModel = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeProviderEntry || !manualModelDraft.trim() || savingManual) return;
+    const mid = manualModelDraft.trim();
+    setSavingManual(true);
+    setManualError(null);
+    try {
+      if (isTauriRuntime()) {
+        const updatedRegistry = await alphaIpc.addManualProviderModel(activeProviderEntry.id, mid);
+        setRegistry(updatedRegistry);
+      }
+      const updatedRecent = recordRecentModel({
+        providerId: activeProviderEntry.id,
+        providerName: activeProviderEntry.name,
+        model: mid,
+        usedAt: Date.now(),
+      });
+      setRecent(updatedRecent);
+      setManualModelDraft("");
+      onSelect({ providerId: activeProviderEntry.id, model: mid });
+      onClose(true);
+    } catch (err) {
+      setManualError(String(err));
+    } finally {
+      setSavingManual(false);
+    }
+  };
 
   return (
     <ContextualPopover
@@ -550,6 +589,13 @@ export function ModelSelector({
                 </div>
               )}
 
+              {/* Shadowed legacy built-in provider warning */}
+              {activeProviderEntry?.shadowed_builtin && (
+                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                  Legacy custom config overrides built-in <span className="font-mono text-[var(--text-primary)]">{activeProviderEntry.id}</span>. Check its base URL and API key in Settings.
+                </div>
+              )}
+
               {/* Provider discovery status notice */}
               {activeProviderEntry && !activeProviderEntry.configured && !activeProviderEntry.local && (
                 <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
@@ -650,9 +696,24 @@ export function ModelSelector({
                               <span className="truncate font-mono text-[12px] font-medium text-[var(--text-primary)]">
                                 {row.modelId}
                               </span>
-                              {row.isDefault && (
+                              {row.source === "manual" && (
+                                <span className="shrink-0 font-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
+                                  manual
+                                </span>
+                              )}
+                              {row.source === "selected" && (
+                                <span className="shrink-0 font-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)]">
+                                  saved
+                                </span>
+                              )}
+                              {row.isDefault && row.source !== "selected" && (
                                 <span className="shrink-0 font-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
                                   default
+                                </span>
+                              )}
+                              {row.supportsChat === false && (
+                                <span className="shrink-0 font-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
+                                  non-chat
                                 </span>
                               )}
                             </div>
@@ -676,6 +737,33 @@ export function ModelSelector({
             </div>
           </div>
         </div>
+
+        {/* Manual Exact Model ID Entry (when scoped to a single provider) */}
+        {activeProviderEntry && (
+          <form
+            onSubmit={(e) => void handleSaveManualModel(e)}
+            className="flex flex-wrap items-center gap-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5"
+          >
+            <input
+              type="text"
+              value={manualModelDraft}
+              onChange={(e) => setManualModelDraft(e.target.value)}
+              placeholder={`Manual model ID for ${activeProviderEntry.id}…`}
+              aria-label={`Manual model ID for ${activeProviderEntry.name}`}
+              className="h-6 min-w-0 flex-1 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-composer)] px-2 font-mono text-[11px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]"
+            />
+            <button
+              type="submit"
+              disabled={savingManual || !manualModelDraft.trim()}
+              className="h-6 shrink-0 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-elevated)] px-2 font-mono text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer"
+            >
+              {savingManual ? "Saving…" : "Use ID"}
+            </button>
+            {manualError && (
+              <span className="w-full text-[10.5px] text-[var(--danger)]">{manualError}</span>
+            )}
+          </form>
+        )}
 
         {/* Hover / Focused Metadata Inspector Footer */}
         <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-[10.5px]">
