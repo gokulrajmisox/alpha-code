@@ -10,6 +10,7 @@ mod logger;
 mod mcp_config;
 mod memory_commands;
 mod models;
+mod opencode_acp;
 mod product_commands;
 mod provider_adapter;
 mod provider_registry;
@@ -75,6 +76,7 @@ struct AppState {
     vision: vision_bridge::EmbeddedVisionState,
     voice: Mutex<Option<Arc<voice_engine::VoiceManager>>>,
     jarvis: Mutex<Option<Arc<jarvis_session::JarvisManager>>>,
+    opencode: Mutex<Option<Arc<opencode_acp::OpenCodeAcpManager>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -1569,7 +1571,7 @@ async fn dispatch_execution_internal(
     };
 
     if let Some(req_pid) = explicit_provider_id {
-        if chosen_provider.is_none() {
+        if req_pid != opencode_acp::OPENCODE_PROVIDER_ID && chosen_provider.is_none() {
             let err_cfg = HarnessRunConfig {
                 session_id,
                 prompt: prompt.clone(),
@@ -1673,6 +1675,47 @@ async fn dispatch_execution_internal(
         prior_messages,
         client_request_id: input.client_request_id,
     };
+
+    // Route 0 (Optional External Agent): Official OpenCode ACP adapter.
+    // Never falls back silently to native direct API providers.
+    if explicit_provider_id == Some(opencode_acp::OPENCODE_PROVIDER_ID) {
+        let oc = get_opencode_manager(&state);
+        let oc_status = oc.status(true).await;
+        if !oc_status.enabled {
+            return mgr
+                .fail_before_running(
+                    &cfg,
+                    "OpenCode ACP external agent is disabled. Enable it in Settings → Agents → External Agents.",
+                )
+                .await;
+        }
+        if !oc_status.install.installed {
+            return mgr
+                .fail_before_running(
+                    &cfg,
+                    "OpenCode CLI is not installed on PATH. Install it via `npm install -g opencode-ai` (see https://opencode.ai/docs/acp/).",
+                )
+                .await;
+        }
+        let cwd = cfg
+            .workspace_root
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| dirs::home_dir())
+            .unwrap_or_else(|| alpha_home());
+        let rec = mgr
+            .start_opencode_acp(cfg, oc, Some(app.clone()), cwd)
+            .await?;
+        append_activity(
+            "task_assigned",
+            "Started task via OpenCode ACP",
+            prompt.chars().take(120).collect::<String>(),
+            project_name,
+            Some("opencode-acp".to_string()),
+            "info",
+        );
+        return Ok(rec);
+    }
 
     // Route 1: Direct HTTP adapter when credentials exist (or explicit local endpoint).
     let explicit_local = chosen_provider.is_some_and(|p| p.local)
@@ -3706,6 +3749,124 @@ fn launch_terminal_in_project(project_id: String) -> Result<(), String> {
     Ok(())
 }
 
+fn get_opencode_manager(state: &AppState) -> Arc<opencode_acp::OpenCodeAcpManager> {
+    let mut guard = state.opencode.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let created = Arc::new(opencode_acp::OpenCodeAcpManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&created));
+    created
+}
+
+#[tauri::command]
+async fn opencode_get_status(
+    state: tauri::State<'_, AppState>,
+    refresh_cli: Option<bool>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    Ok(get_opencode_manager(&state)
+        .status(refresh_cli.unwrap_or(true))
+        .await)
+}
+
+#[tauri::command]
+async fn opencode_set_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .set_enabled(enabled, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_connect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    cwd: Option<String>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    get_opencode_manager(&state).connect(dir, Some(app)).await
+}
+
+#[tauri::command]
+async fn opencode_disconnect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let oc = get_opencode_manager(&state);
+    oc.disconnect(Some(&app)).await;
+    Ok(oc.status(false).await)
+}
+
+#[tauri::command]
+async fn opencode_authenticate(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    method_id: String,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .authenticate(&method_id, Some(&app))
+        .await
+}
+
+#[tauri::command]
+fn opencode_launch_auth_login(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    get_opencode_manager(&state).launch_official_auth_login()
+}
+
+#[tauri::command]
+async fn opencode_new_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    cwd: Option<String>,
+    alpha_conversation_id: Option<String>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir())
+        .ok_or_else(|| "Working directory unavailable.".to_string())?;
+    get_opencode_manager(&state)
+        .ensure_session(&dir, alpha_conversation_id.as_deref(), true, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_select_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .select_model(&model_id, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_cancel_task(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let oc = get_opencode_manager(&state);
+    oc.cancel_active_task(Some(&app)).await?;
+    Ok(oc.status(false).await)
+}
+
+#[tauri::command]
+async fn opencode_respond_permission(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+    option_id: Option<String>,
+) -> Result<bool, String> {
+    get_opencode_manager(&state)
+        .respond_permission(&request_id, option_id)
+        .await
+}
+
 #[tauri::command]
 fn start_daemon() -> Result<ActionReply, String> {
     let Some(alpha_bin) = find_alpha_binary() else {
@@ -5622,6 +5783,16 @@ pub fn run() {
             add_mcp_server,
             remove_mcp_server,
             launch_terminal_in_project,
+            opencode_get_status,
+            opencode_set_enabled,
+            opencode_connect,
+            opencode_disconnect,
+            opencode_authenticate,
+            opencode_launch_auth_login,
+            opencode_new_session,
+            opencode_select_model,
+            opencode_cancel_task,
+            opencode_respond_permission,
             start_daemon,
         ])
         .build(tauri::generate_context!())
@@ -5646,9 +5817,13 @@ pub fn run() {
             }
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let daemon = Arc::clone(&state.daemon);
+            let opencode = state.opencode.lock().ok().and_then(|g| g.clone());
             tauri::async_runtime::block_on(async move {
                 if let Some(mgr) = exec_mgr {
                     mgr.shutdown_all().await;
+                }
+                if let Some(oc) = opencode {
+                    oc.disconnect(None).await;
                 }
                 daemon.disconnect().await;
             });

@@ -543,6 +543,76 @@ export const alphaIpc = {
     return invoke("jarvis_submit_input", { input });
   },
 
+  // --- OFFICIAL OPENCODE ACP EXTERNAL AGENT ---
+  async opencodeGetStatus(
+    refreshCli = true
+  ): Promise<import("./types").OpenCodeStatusSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("opencode_get_status", { refreshCli });
+  },
+
+  async opencodeSetEnabled(
+    enabled: boolean
+  ): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_set_enabled", { enabled });
+  },
+
+  async opencodeConnect(
+    cwd?: string | null
+  ): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_connect", { cwd: cwd ?? null });
+  },
+
+  async opencodeDisconnect(): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_disconnect");
+  },
+
+  async opencodeAuthenticate(
+    methodId: string
+  ): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_authenticate", { methodId });
+  },
+
+  async opencodeLaunchAuthLogin(): Promise<string> {
+    requireTauri();
+    return invoke("opencode_launch_auth_login");
+  },
+
+  async opencodeNewSession(
+    cwd?: string | null,
+    alphaConversationId?: string | null
+  ): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_new_session", {
+      cwd: cwd ?? null,
+      alphaConversationId: alphaConversationId ?? null,
+    });
+  },
+
+  async opencodeSelectModel(
+    modelId: string
+  ): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_select_model", { modelId });
+  },
+
+  async opencodeCancelTask(): Promise<import("./types").OpenCodeStatusSnapshot> {
+    requireTauri();
+    return invoke("opencode_cancel_task");
+  },
+
+  async opencodeRespondPermission(
+    requestId: string,
+    optionId: string | null
+  ): Promise<boolean> {
+    requireTauri();
+    return invoke("opencode_respond_permission", { requestId, optionId });
+  },
+
   // --- UNIFIED LOCAL-FIRST VOICE ENGINE ---
   async voiceGetStatus(): Promise<import("./types").VoiceStatus | null> {
     if (!isTauriRuntime()) return null;

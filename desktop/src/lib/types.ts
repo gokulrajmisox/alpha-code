@@ -1435,3 +1435,98 @@ export interface JarvisInputReply {
   snapshot: JarvisSnapshot;
 }
 
+// --- OFFICIAL OPENCODE ACP EXTERNAL AGENT ---
+export type OpenCodeConnectionState =
+  | "disconnected"
+  | "connecting"
+  | "connected"
+  | "running"
+  | "error";
+
+export interface OpenCodeInstallInfo {
+  installed: boolean;
+  binary_path: string | null;
+  version: string | null;
+  install_guidance: string[];
+  docs_url: string;
+}
+
+export interface OpenCodeAuthMethod {
+  id: string;
+  name: string;
+  description: string | null;
+}
+
+export interface OpenCodeModelOption {
+  id: string;
+  name: string;
+  description: string | null;
+  source: string;
+}
+
+export interface OpenCodeCapabilities {
+  protocol_version: number | null;
+  load_session: boolean;
+  prompt_capabilities: Record<string, unknown>;
+  agent_name: string | null;
+  agent_version: string | null;
+}
+
+export interface OpenCodePermissionOption {
+  option_id: string;
+  name: string;
+  kind: string;
+}
+
+export interface OpenCodePermissionRequest {
+  request_id: string;
+  session_id: string;
+  title: string;
+  tool_kind: string | null;
+  summary: string;
+  options: OpenCodePermissionOption[];
+  created_at_ms: number;
+}
+
+export interface OpenCodeToolActivity {
+  id: string;
+  title: string;
+  kind: string | null;
+  status: string;
+  detail: string | null;
+  timestamp_ms: number;
+}
+
+export interface OpenCodeStatusSnapshot {
+  enabled: boolean;
+  install: OpenCodeInstallInfo;
+  connection_state: OpenCodeConnectionState;
+  auth_status: string;
+  auth_methods: OpenCodeAuthMethod[];
+  auth_note: string | null;
+  capabilities: OpenCodeCapabilities;
+  model_config_option_id: string | null;
+  available_models: OpenCodeModelOption[];
+  selected_model: string | null;
+  active_session_id: string | null;
+  active_alpha_conversation_id: string | null;
+  active_cwd: string | null;
+  current_task: string | null;
+  pending_permissions: OpenCodePermissionRequest[];
+  recent_tools: OpenCodeToolActivity[];
+  stderr_tail: string[];
+  last_error: string | null;
+  inference_owner: string;
+  updated_at_ms: number;
+}
+
+export interface OpenCodeStreamEvent {
+  kind: string;
+  session_id: string | null;
+  text: string | null;
+  tool: OpenCodeToolActivity | null;
+  permission: OpenCodePermissionRequest | null;
+  payload: unknown;
+  timestamp_ms: number;
+}
+
