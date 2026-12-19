@@ -1,10 +1,14 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { motion, useReducedMotion } from "framer-motion";
 import { AppShell } from "./components/shell/AppShell";
 import { CommandPalette } from "./components/shell/CommandPalette";
+import { FloatingCommandBar } from "./components/shell/FloatingCommandBar";
 import { ConfirmDialog, ToastViewport } from "./components/shell/Overlays";
 import { OnboardingModal } from "./onboarding/OnboardingModal";
 import { useAppStore } from "./lib/app-store";
+import { isTauriRuntime } from "./lib/ipc";
+import type { AppRoute } from "./lib/types";
 import { Skeleton } from "./components/ui";
 
 const HomePage = lazy(() => import("./pages/HomePage"));
@@ -32,8 +36,34 @@ function PageFallback() {
 }
 
 export default function App() {
-  const { route } = useAppStore();
+  const { route, setRoute, settings, commandBarOpen, setCommandBarOpen } = useAppStore();
   const reduced = useReducedMotion();
+  const [standaloneBar, setStandaloneBar] = useState(
+    () => typeof window !== "undefined" && window.location.hash === "#command-bar"
+  );
+
+  useEffect(() => {
+    const onHash = () => setStandaloneBar(window.location.hash === "#command-bar");
+    window.addEventListener("hashchange", onHash);
+    return () => window.removeEventListener("hashchange", onHash);
+  }, []);
+
+  useEffect(() => {
+    if (standaloneBar || !isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    void listen<{ route?: AppRoute }>("alpha://open-route", (ev) => {
+      if (ev.payload?.route) setRoute(ev.payload.route);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [standaloneBar, setRoute]);
+
+  if (standaloneBar) {
+    return <FloatingCommandBar standalone defaultModel={settings?.default_model} />;
+  }
 
   return (
     <>
@@ -58,6 +88,12 @@ export default function App() {
           </motion.div>
         </Suspense>
       </AppShell>
+      <FloatingCommandBar
+        open={commandBarOpen}
+        onClose={() => setCommandBarOpen(false)}
+        onExpandToDesktop={() => setRoute("vision")}
+        defaultModel={settings?.default_model}
+      />
       <CommandPalette />
       <OnboardingModal />
       <ConfirmDialog />

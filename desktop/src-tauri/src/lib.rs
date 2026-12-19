@@ -14,6 +14,9 @@ mod provider_adapter;
 mod provider_registry;
 mod secret_store;
 mod swarm_traffic;
+mod vision_bridge;
+mod voice_engine;
+mod voice_intent;
 
 use agent_profiles::{
     load_agent_profiles, remove_agent_profile_from, save_agent_profile_to, AgentRoleProfile,
@@ -34,9 +37,10 @@ use mcp_config::{
 };
 use models::*;
 use provider_registry::{
-    build_provider_registry, probe_provider_endpoint as probe_provider_http,
-    remove_custom_provider_from, save_custom_provider_to, CustomProviderConfig,
-    ProviderProbeResult, ProviderRegistryEntry,
+    build_provider_registry, discover_provider_models as discover_provider_http,
+    probe_provider_endpoint as probe_provider_http, remove_custom_provider_from,
+    save_custom_provider_to, CustomProviderConfig, ModelDiscoveryResult, ProviderProbeResult,
+    ProviderRegistryEntry,
 };
 use secret_store::{
     env_var_for_provider, is_safe_env_var_name, resolve_provider_env_for_spawn,
@@ -67,6 +71,8 @@ struct AppState {
     memory_engine: Mutex<Option<Arc<AlphaMemoryEngine>>>,
     memory_cancel: Arc<AtomicBool>,
     execution_manager: Mutex<Option<Arc<ExecutionManager>>>,
+    vision: vision_bridge::EmbeddedVisionState,
+    voice: Mutex<Option<Arc<voice_engine::VoiceManager>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -3232,6 +3238,588 @@ fn start_daemon() -> Result<ActionReply, String> {
     })
 }
 
+#[tauri::command]
+async fn discover_provider_models(provider_id: String) -> Result<ModelDiscoveryResult, String> {
+    let entries = build_provider_registry(&alpha_home(), &legacy_secrets_path());
+    let entry = entries
+        .into_iter()
+        .find(|e| e.id == provider_id)
+        .ok_or_else(|| format!("Provider '{provider_id}' not found in registry."))?;
+    Ok(discover_provider_http(&entry).await)
+}
+
+#[tauri::command]
+fn vision_list_monitors(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<alpha_vision::platform::MonitorInfo>, String> {
+    vision_bridge::list_monitors_impl(&state.vision)
+}
+
+#[tauri::command]
+fn vision_capture_gated(
+    state: tauri::State<'_, AppState>,
+    monitor_id: Option<String>,
+    force: Option<bool>,
+) -> Result<vision_bridge::GatedCaptureReply, String> {
+    vision_bridge::capture_gated_impl(&state.vision, monitor_id.as_deref(), force.unwrap_or(false))
+}
+
+#[tauri::command]
+fn vision_embedded_status(
+    state: tauri::State<'_, AppState>,
+) -> alpha_vision::VisionRuntimeStatus {
+    state.vision.runtime.status()
+}
+
+#[tauri::command]
+async fn vision_run_mode(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    mode: String,
+    objective: String,
+    monitor_id: Option<String>,
+    target_app: Option<String>,
+    actions: Option<Vec<alpha_vision::computer_use::ExtendedDesktopAction>>,
+) -> Result<alpha_vision::computer_use::VisionModeResult, String> {
+    vision_bridge::run_mode_impl(
+        &app,
+        &state.vision,
+        &mode,
+        objective,
+        monitor_id,
+        target_app,
+        actions,
+    )
+}
+
+#[tauri::command]
+async fn vision_approve_plan(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+    monitor_id: Option<String>,
+) -> Result<alpha_vision::computer_use::VisionModeResult, String> {
+    vision_bridge::approve_plan_impl(&app, &state.vision, &task_id, monitor_id)
+}
+
+#[tauri::command]
+fn vision_take_control(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    reason: Option<String>,
+) -> alpha_vision::VisionRuntimeStatus {
+    let msg = reason
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "User clicked Take Control".to_string());
+    state.vision.runtime.take_control(&msg);
+    state
+        .vision
+        .esc_active
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    vision_bridge::emit_vision_event(&app, "take_control", json!({ "reason": msg }));
+    state.vision.runtime.status()
+}
+
+#[tauri::command]
+fn vision_embedded_action(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    action: String,
+    reason: Option<String>,
+) -> Result<alpha_vision::VisionRuntimeStatus, String> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "pause" => state
+            .vision
+            .runtime
+            .pause("alpha-desktop-ui", reason.as_deref().unwrap_or("Paused by user")),
+        "resume" => state
+            .vision
+            .runtime
+            .resume("alpha-desktop-ui")
+            .map_err(|e| e.to_string())?,
+        "stop" | "emergency_stop" => {
+            state.vision.runtime.emergency_stop(
+                "alpha-desktop-ui",
+                reason.as_deref().unwrap_or("Emergency stop triggered by user"),
+            );
+            state
+                .vision
+                .esc_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        "reset" => state.vision.runtime.reset_after_stop("alpha-desktop-ui"),
+        "deny" => state
+            .vision
+            .runtime
+            .deny_pending_confirmation("alpha-desktop-ui"),
+        other => return Err(format!("Unsupported embedded vision action '{other}'.")),
+    }
+    vision_bridge::emit_vision_event(&app, "state_changed", json!({ "action": action }));
+    Ok(state.vision.runtime.status())
+}
+
+#[tauri::command]
+fn vision_embedded_confirm(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    ticket_id: u64,
+    approved: bool,
+) -> Result<alpha_vision::VisionRuntimeStatus, String> {
+    if !approved {
+        state
+            .vision
+            .runtime
+            .deny_pending_confirmation("physical_user");
+        vision_bridge::emit_vision_event(
+            &app,
+            "confirmation_denied",
+            json!({ "ticket_id": ticket_id }),
+        );
+        return Ok(state.vision.runtime.status());
+    }
+    state
+        .vision
+        .runtime
+        .confirm_pending_physically(ticket_id, true)
+        .map_err(|e| e.to_string())?;
+    vision_bridge::emit_vision_event(
+        &app,
+        "confirmation_approved",
+        json!({ "ticket_id": ticket_id }),
+    );
+    Ok(state.vision.runtime.status())
+}
+
+#[tauri::command]
+fn vision_embedded_set_profile(
+    state: tauri::State<'_, AppState>,
+    profile: String,
+) -> Result<alpha_vision::computer_use::PermissionProfile, String> {
+    vision_bridge::set_permission_profile_impl(&state.vision, &profile)
+}
+
+#[tauri::command]
+fn toggle_command_bar(app: tauri::AppHandle) -> Result<bool, String> {
+    vision_bridge::toggle_command_bar_window(&app, &alpha_home())
+}
+
+#[tauri::command]
+fn get_command_bar_position() -> Option<vision_bridge::CommandBarPosition> {
+    vision_bridge::load_command_bar_pos(&alpha_home())
+}
+
+#[tauri::command]
+fn set_command_bar_position(
+    x: i32,
+    y: i32,
+) -> Result<vision_bridge::CommandBarPosition, String> {
+    vision_bridge::save_command_bar_pos(&alpha_home(), x, y)
+}
+
+fn get_voice_manager(state: &AppState) -> Arc<voice_engine::VoiceManager> {
+    let mut guard = state.voice.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let created = Arc::new(voice_engine::VoiceManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&created));
+    created
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+struct VoiceCommandOutcome {
+    pub intent: voice_intent::VoiceIntentResult,
+    pub handled: bool,
+    pub routed_to: String,
+    pub message: String,
+    pub spoken_feedback: Option<String>,
+    pub navigate_to: Option<String>,
+    pub prompt_to_dispatch: Option<String>,
+    pub vision_mode: Option<String>,
+    pub cancelled_executions: usize,
+}
+
+#[tauri::command]
+fn voice_get_status(state: tauri::State<'_, AppState>) -> voice_engine::VoiceStatus {
+    get_voice_manager(&state).status()
+}
+
+#[tauri::command]
+fn voice_get_settings(state: tauri::State<'_, AppState>) -> voice_engine::VoiceSettings {
+    get_voice_manager(&state).settings()
+}
+
+#[tauri::command]
+fn voice_save_settings(
+    state: tauri::State<'_, AppState>,
+    settings: voice_engine::VoiceSettings,
+) -> Result<voice_engine::VoiceSettings, String> {
+    get_voice_manager(&state).update_settings(settings)
+}
+
+#[tauri::command]
+fn voice_list_devices() -> Vec<voice_engine::VoiceDeviceInfo> {
+    voice_engine::list_input_devices()
+}
+
+#[tauri::command]
+fn voice_list_voices() -> Vec<voice_engine::VoiceTtsVoice> {
+    voice_engine::list_installed_tts_voices()
+}
+
+#[tauri::command]
+fn voice_start_recording(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<voice_engine::VoiceStatus, String> {
+    let vm = get_voice_manager(&state);
+    vm.start_recording(Some(app))?;
+    Ok(vm.status())
+}
+
+#[tauri::command]
+async fn voice_stop_recording(
+    state: tauri::State<'_, AppState>,
+) -> Result<voice_engine::VoiceStopResult, String> {
+    let vm = get_voice_manager(&state);
+    vm.stop_recording_and_transcribe(false).await
+}
+
+#[tauri::command]
+fn voice_cancel_recording(state: tauri::State<'_, AppState>) -> voice_engine::VoiceStatus {
+    let vm = get_voice_manager(&state);
+    vm.cancel_recording();
+    vm.status()
+}
+
+#[tauri::command]
+fn voice_speak(
+    state: tauri::State<'_, AppState>,
+    text: String,
+) -> Result<bool, String> {
+    get_voice_manager(&state).speak(&text)
+}
+
+#[tauri::command]
+fn voice_stop_speaking(state: tauri::State<'_, AppState>) -> voice_engine::VoiceStatus {
+    let vm = get_voice_manager(&state);
+    vm.stop_speaking();
+    vm.status()
+}
+
+#[tauri::command]
+fn voice_set_hands_free(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<voice_engine::VoiceSettings, String> {
+    get_voice_manager(&state).set_hands_free(enabled)
+}
+
+#[tauri::command]
+fn voice_set_wake_word(
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+    phrase: Option<String>,
+) -> Result<voice_engine::VoiceSettings, String> {
+    get_voice_manager(&state).set_wake_word(enabled, phrase)
+}
+
+#[tauri::command]
+async fn voice_interrupt_all(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<Value, String> {
+    let vm = get_voice_manager(&state);
+    vm.cancel_recording();
+    vm.stop_speaking();
+    state
+        .vision
+        .runtime
+        .emergency_stop("voice_interrupt", "Voice interruption emergency stop");
+    state
+        .vision
+        .esc_active
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    vision_bridge::emit_vision_event(
+        &app,
+        "emergency_stop",
+        json!({ "reason": "Voice interruption emergency stop" }),
+    );
+    let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+    let mut cancelled_count = 0usize;
+    if let Some(mgr) = exec_mgr {
+        let active_ids: Vec<String> = mgr
+            .list_executions(None, 50)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !r.status.is_terminal())
+            .map(|r| r.id)
+            .collect();
+        for id in active_ids {
+            if mgr.cancel_execution(&id).await.is_ok() {
+                cancelled_count += 1;
+            }
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "cancelled_executions": cancelled_count,
+        "voice": vm.status(),
+        "vision_state": state.vision.runtime.status().safety.state,
+    }))
+}
+
+#[tauri::command]
+async fn voice_process_transcript(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    transcript: String,
+    vision_mode: Option<String>,
+    speak_reply: Option<bool>,
+) -> Result<VoiceCommandOutcome, String> {
+    let vm = get_voice_manager(&state);
+    if let Some(fg) = state.vision.runtime.foreground_window() {
+        if voice_intent::contains_password_or_secret_context(&fg.title) {
+            return Err("Blocked voice command while a sensitive password or payment window is focused.".to_string());
+        }
+    }
+    let cleaned = transcript.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("Transcript is empty.".to_string());
+    }
+    let intent = voice_intent::classify_voice_intent(&cleaned);
+    let want_speak = speak_reply.unwrap_or(false);
+
+    let outcome = match intent.action.as_str() {
+        "interrupt_all" => {
+            vm.cancel_recording();
+            vm.stop_speaking();
+            state
+                .vision
+                .runtime
+                .emergency_stop("voice_user", "Voice stop command");
+            state
+                .vision
+                .esc_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+            let mut cancelled = 0usize;
+            if let Some(mgr) = exec_mgr {
+                let ids: Vec<String> = mgr
+                    .list_executions(None, 50)
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|r| !r.status.is_terminal())
+                    .map(|r| r.id)
+                    .collect();
+                for id in ids {
+                    if mgr.cancel_execution(&id).await.is_ok() {
+                        cancelled += 1;
+                    }
+                }
+            }
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "interrupt".to_string(),
+                message: format!("Stopped active voice, desktop automation, and {cancelled} running task(s)."),
+                spoken_feedback: Some("Stopped.".to_string()),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: cancelled,
+            }
+        }
+        "pause" => {
+            state.vision.runtime.take_control("Voice pause command");
+            state
+                .vision
+                .esc_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "vision_safety".to_string(),
+                message: "Paused desktop automation — you have control.".to_string(),
+                spoken_feedback: Some("Paused. You have control.".to_string()),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "resume" => {
+            let _ = state.vision.runtime.resume("voice_user");
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "vision_safety".to_string(),
+                message: "Resumed desktop session.".to_string(),
+                spoken_feedback: Some("Resumed.".to_string()),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "repeat_last" => {
+            let last = vm
+                .last_spoken()
+                .unwrap_or_else(|| "Nothing spoken yet in this session.".to_string());
+            let _ = vm.speak(&last);
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "tts".to_string(),
+                message: last.clone(),
+                spoken_feedback: Some(last),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "adjust_speech_rate" => {
+            let delta = intent.speech_rate_delta.unwrap_or(0.0);
+            let updated = vm.adjust_speech_rate(delta)?;
+            let msg = format!("Speech speed set to {:.1}x.", updated.speech_rate);
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "voice_settings".to_string(),
+                message: msg.clone(),
+                spoken_feedback: Some(msg),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "mute_mic" => {
+            vm.cancel_recording();
+            let _ = vm.set_hands_free(false);
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "voice_settings".to_string(),
+                message: "Microphone muted and hands-free listening disabled.".to_string(),
+                spoken_feedback: None,
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "vision_guide" => {
+            let res = vision_bridge::run_mode_impl(
+                &app,
+                &state.vision,
+                "guide",
+                cleaned,
+                Some("primary".to_string()),
+                None,
+                None,
+            )?;
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "alpha_vision".to_string(),
+                message: res.summary.clone(),
+                spoken_feedback: Some(res.summary),
+                navigate_to: Some("vision".to_string()),
+                prompt_to_dispatch: None,
+                vision_mode: Some("guide".to_string()),
+                cancelled_executions: 0,
+            }
+        }
+        "open_app" | "vision_act" => {
+            let chosen_mode = vision_mode
+                .as_deref()
+                .unwrap_or(if intent.requires_confirmation { "dry_run" } else { "dry_run" });
+            let res = vision_bridge::run_mode_impl(
+                &app,
+                &state.vision,
+                chosen_mode,
+                cleaned,
+                Some("primary".to_string()),
+                intent.target_app.clone(),
+                None,
+            )?;
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "alpha_vision".to_string(),
+                message: res.summary.clone(),
+                spoken_feedback: Some(res.summary),
+                navigate_to: Some("vision".to_string()),
+                prompt_to_dispatch: None,
+                vision_mode: Some(chosen_mode.to_string()),
+                cancelled_executions: 0,
+            }
+        }
+        "summarize_agents" => {
+            let snap = get_agents_snapshot(state.clone()).await?;
+            let msg = if snap.agents.is_empty() {
+                "No agents are currently running.".to_string()
+            } else {
+                let parts: Vec<String> = snap
+                    .agents
+                    .iter()
+                    .take(5)
+                    .map(|a| format!("{} is {}", a.label, a.status))
+                    .collect();
+                format!("{}.", parts.join(", "))
+            };
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "agents".to_string(),
+                message: msg.clone(),
+                spoken_feedback: Some(msg),
+                navigate_to: Some("agents".to_string()),
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "switch_model" => {
+            let hint = intent.model_hint.clone().unwrap_or_default();
+            let msg = format!("Opening Settings → Models & providers to match '{hint}'.");
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "providers".to_string(),
+                message: msg.clone(),
+                spoken_feedback: Some(msg),
+                navigate_to: Some("settings".to_string()),
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        _ => VoiceCommandOutcome {
+            handled: false,
+            routed_to: "composer".to_string(),
+            message: format!("Ready to run: {}", intent.cleaned_text),
+            spoken_feedback: None,
+            navigate_to: None,
+            prompt_to_dispatch: Some(intent.cleaned_text.clone()),
+            vision_mode: None,
+            cancelled_executions: 0,
+            intent,
+        },
+    };
+
+    if want_speak {
+        if let Some(ref text) = outcome.spoken_feedback {
+            let _ = vm.speak(text);
+        }
+    }
+    Ok(outcome)
+}
+
 pub fn run() {
     logger::init_logging(&alpha_home());
 
@@ -3253,6 +3841,11 @@ pub fn run() {
             if let Err(e) = get_or_init_execution_manager(&state, Some(app.handle())) {
                 log_event("WARN", &format!("Could not initialize execution manager on startup: {e}"));
             }
+            vision_bridge::start_global_hotkey_thread(
+                app.handle().clone(),
+                alpha_home(),
+                &state.vision,
+            );
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3289,9 +3882,36 @@ pub fn run() {
             save_custom_provider,
             remove_custom_provider,
             probe_provider_endpoint,
+            discover_provider_models,
             list_agent_profiles,
             save_agent_profile,
             remove_agent_profile,
+            vision_list_monitors,
+            vision_capture_gated,
+            vision_embedded_status,
+            vision_run_mode,
+            vision_approve_plan,
+            vision_take_control,
+            vision_embedded_action,
+            vision_embedded_confirm,
+            vision_embedded_set_profile,
+            toggle_command_bar,
+            get_command_bar_position,
+            set_command_bar_position,
+            voice_get_status,
+            voice_get_settings,
+            voice_save_settings,
+            voice_list_devices,
+            voice_list_voices,
+            voice_start_recording,
+            voice_stop_recording,
+            voice_cancel_recording,
+            voice_process_transcript,
+            voice_speak,
+            voice_stop_speaking,
+            voice_interrupt_all,
+            voice_set_hands_free,
+            voice_set_wake_word,
             get_vision_status,
             vision_action,
             vision_confirm,
@@ -3353,6 +3973,19 @@ pub fn run() {
         if matches!(event, tauri::RunEvent::Exit) {
             log_event("INFO", "Shutting down execution harness, daemon client, and managed child processes");
             let state = handle.state::<AppState>();
+            state
+                .vision
+                .hotkey_stop
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state
+                .vision
+                .esc_active
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            if let Ok(guard) = state.voice.lock() {
+                if let Some(vm) = guard.as_ref() {
+                    vm.shutdown();
+                }
+            }
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let daemon = Arc::clone(&state.daemon);
             tauri::async_runtime::block_on(async move {

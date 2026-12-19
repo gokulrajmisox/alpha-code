@@ -14,6 +14,7 @@ import {
 import { Button, EmptyState, PageHeader, Select, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
+import { humanizeEventType } from "../lib/plain-english";
 import type { ActivityEventType, ExecutionDetail } from "../lib/types";
 import { formatRelativeTime } from "../lib/utils";
 
@@ -175,7 +176,7 @@ export default function ActivityPage() {
                 {selectedDetail.events.map((ev) => (
                   <div key={`${ev.execution_id}-${ev.sequence_number}`} className="flex items-baseline justify-between gap-3">
                     <span className="truncate">
-                      #{ev.sequence_number} {ev.event_type}
+                      #{ev.sequence_number} {humanizeEventType(ev.event_type)}
                       {ev.agent_id ? ` [${ev.agent_id}]` : ""}
                     </span>
                     <span className="shrink-0 text-[var(--text-tertiary)]">

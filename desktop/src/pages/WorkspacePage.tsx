@@ -23,10 +23,10 @@ import { alphaIpc } from "../lib/ipc";
 import type { FileEntry, FileReadResult, TestRunResult, WorkspaceSnapshot } from "../lib/types";
 import { cn, formatBytes, friendlyAgentStatus } from "../lib/utils";
 
-type WorkspaceTab = "overview" | "files" | "git" | "tests" | "preview";
+type WorkspaceTab = "overview" | "files" | "git" | "tests" | "conversations" | "preview";
 
 export default function WorkspacePage() {
-  const { activeProjectId, projects, setRoute, agents, pushToast, refreshActivity, refreshProjects } =
+  const { activeProjectId, projects, executions, setRoute, agents, pushToast, refreshActivity, refreshProjects } =
     useAppStore();
   const reduced = useReducedMotion();
   const project = projects.find((p) => p.id === activeProjectId) ?? null;
@@ -274,6 +274,7 @@ export default function WorkspacePage() {
             {(
               [
                 { id: "overview", label: "Overview" },
+                { id: "conversations", label: `History (${executions.filter((e) => e.project_id === project?.id).length})` },
                 { id: "files", label: "Files" },
                 { id: "git", label: `Changes (${snap?.git_files.length ?? 0})` },
                 { id: "tests", label: "Checks" },
@@ -584,6 +585,59 @@ export default function WorkspacePage() {
                   description="Run checks to inspect compiler, linter, and test output directly here."
                 />
               )}
+            </AnimatedContent>
+          ) : tab === "conversations" ? (
+            <AnimatedContent>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <h2 className="type-eyebrow">Project conversation history</h2>
+                <div className="flex items-center gap-3 text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() => setRoute("memory")}
+                    className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Memory
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoute("product")}
+                    className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    Product plan
+                  </button>
+                </div>
+              </div>
+              {(() => {
+                const projectExecs = executions.filter((e) => e.project_id === project?.id);
+                if (projectExecs.length === 0) {
+                  return (
+                    <EmptyState
+                      icon={<Terminal className="h-4 w-4" aria-hidden="true" />}
+                      title="No prompts run in this project yet"
+                      description="Submit a prompt from Home with this workspace selected to track project conversations here."
+                    />
+                  );
+                }
+                return (
+                  <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
+                    {projectExecs.map((ex) => (
+                      <li key={ex.id} className="py-3 space-y-1">
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="truncate text-[13px] font-medium text-[var(--text-primary)]">
+                            {ex.prompt}
+                          </span>
+                          <StatusBadge tone={ex.status === "COMPLETED" ? "success" : ex.status === "FAILED" ? "error" : "neutral"}>
+                            {ex.status}
+                          </StatusBadge>
+                        </div>
+                        <p className="font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                          {ex.stage_label} · {ex.model_id ?? "default model"} · {new Date(ex.created_at).toLocaleString()}
+                        </p>
+                      </li>
+                    ))}
+                  </ul>
+                );
+              })()}
             </AnimatedContent>
           ) : (
             <AnimatedContent>

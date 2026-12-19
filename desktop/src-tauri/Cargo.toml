@@ -28,7 +28,10 @@ sysinfo = "0.33"
 keyring = { version = "3", features = ["windows-native", "apple-native", "sync-secret-service"] }
 sha2 = "0.10"
 hex = "0.4"
+cpal = "0.15"
 alpha-agent-runtime = { path = "../../crates/alpha-agent-runtime" }
 alpha-memory = { path = "../../crates/alpha-memory" }
 alpha-product = { path = "../../crates/alpha-product" }
 alpha-swarm-core = { path = "../../crates/alpha-swarm-core" }
+alpha-sys = { path = "../../crates/alpha-sys" }
+alpha-vision = { path = "../../crates/alpha-vision" }

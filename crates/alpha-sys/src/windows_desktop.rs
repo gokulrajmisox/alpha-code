@@ -407,6 +407,97 @@ pub fn is_escape_key_down() -> bool {
     (unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } as u16 & 0x8000) != 0
 }
 
+/// Spawn a dedicated Win32 listener thread for:
+/// - `Ctrl+Shift+Space` global floating command bar toggle (`RegisterHotKey` with `MOD_NOREPEAT`).
+/// - `Ctrl+Alt+Space` global Push-to-Talk voice toggle (`RegisterHotKey` with `MOD_NOREPEAT`).
+/// - Edge-triggered physical `Esc` emergency stop while `esc_active` is `true`.
+///
+/// Both hotkeys are automatically unregistered when `stop` is set to `true` and
+/// the returned thread handle exits cleanly.
+pub fn spawn_global_hotkey_listener(
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    esc_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_toggle_bar: impl Fn() + Send + 'static,
+    on_ptt: impl Fn() + Send + 'static,
+    on_emergency_esc: impl Fn() + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_SPACE,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_HOTKEY};
+
+    const TOGGLE_HOTKEY_ID: i32 = 0x414C_5048; // "ALPH"
+    const PTT_HOTKEY_ID: i32 = 0x414C_5054; // "ALPT"
+
+    std::thread::Builder::new()
+        .name("alpha-vision-hotkey".to_string())
+        .spawn(move || {
+            // SAFETY: null HWND registers hotkeys on this thread's message queue.
+            let toggle_ok = unsafe {
+                RegisterHotKey(
+                    null_mut(),
+                    TOGGLE_HOTKEY_ID,
+                    MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
+                    VK_SPACE as u32,
+                )
+            } != 0;
+            // SAFETY: distinct hotkey ID on the same thread queue.
+            let ptt_ok = unsafe {
+                RegisterHotKey(
+                    null_mut(),
+                    PTT_HOTKEY_ID,
+                    MOD_CONTROL | MOD_ALT | MOD_NOREPEAT,
+                    VK_SPACE as u32,
+                )
+            } != 0;
+
+            let mut prev_esc_down = false;
+            let mut last_esc_fire = Instant::now() - Duration::from_secs(10);
+            let mut msg: MSG = unsafe { zeroed() };
+
+            while !stop.load(Ordering::Relaxed) {
+                // SAFETY: `msg` is a valid out pointer; `PM_REMOVE` drains queued messages.
+                while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                    if msg.message == WM_HOTKEY {
+                        match msg.wParam as i32 {
+                            TOGGLE_HOTKEY_ID => on_toggle_bar(),
+                            PTT_HOTKEY_ID => on_ptt(),
+                            _ => {}
+                        }
+                    }
+                }
+
+                if esc_active.load(Ordering::Relaxed) {
+                    let down = is_escape_key_down();
+                    if down && !prev_esc_down && last_esc_fire.elapsed() >= Duration::from_millis(250) {
+                        last_esc_fire = Instant::now();
+                        on_emergency_esc();
+                    }
+                    prev_esc_down = down;
+                } else {
+                    prev_esc_down = false;
+                }
+
+                std::thread::sleep(Duration::from_millis(35));
+            }
+
+            if toggle_ok {
+                // SAFETY: called on the same thread that called `RegisterHotKey`.
+                unsafe {
+                    UnregisterHotKey(null_mut(), TOGGLE_HOTKEY_ID);
+                }
+            }
+            if ptt_ok {
+                // SAFETY: called on the same thread that called `RegisterHotKey`.
+                unsafe {
+                    UnregisterHotKey(null_mut(), PTT_HOTKEY_ID);
+                }
+            }
+        })
+}
+
 pub fn focus_window(hwnd: u64) -> io::Result<()> {
     let raw = hwnd as usize as HWND;
     // SAFETY: `ShowWindow` and `SetForegroundWindow` safely validate `HWND`.

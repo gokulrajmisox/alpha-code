@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
@@ -11,6 +12,9 @@ import {
   Cpu,
   FolderGit2,
   FolderPlus,
+  Image as ImageIcon,
+  Mic,
+  MicOff,
   Paperclip,
   Plus,
   Search,
@@ -30,6 +34,27 @@ export interface ComposerAttachment {
   path?: string;
   name: string;
   size: number;
+  previewUrl?: string;
+  isImage?: boolean;
+}
+
+const IMAGE_EXT = /\.(png|jpe?g|gif|webp|bmp|svg)$/i;
+
+type SpeechRecCtor = new () => {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((ev: { error?: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+};
+
+function getSpeechCtor(): SpeechRecCtor | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as { SpeechRecognition?: SpeechRecCtor; webkitSpeechRecognition?: SpeechRecCtor };
+  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
 type PopoverId = "workspace" | "model" | "agent" | "mode" | "limits";
@@ -248,6 +273,11 @@ export function PromptComposer({
   const [attachError, setAttachError] = useState<string | null>(null);
   const [openPopover, setOpenPopover] = useState<PopoverId | null>(null);
   const [modelQuery, setModelQuery] = useState("");
+  const [listening, setListening] = useState(false);
+  const [voiceLevel, setVoiceLevel] = useState(0);
+  const [voiceCloudActive, setVoiceCloudActive] = useState(false);
+  const [voiceStateLabel, setVoiceStateLabel] = useState<string | null>(null);
+  const speechRef = useRef<InstanceType<SpeechRecCtor> | null>(null);
   const [maxAgents, setMaxAgents] = useState(settings?.swarm_max_concurrent_agents ?? 8);
   const [maxDepth, setMaxDepth] = useState(settings?.swarm_max_delegation_depth ?? 2);
   const [tokenBudget, setTokenBudget] = useState(settings?.swarm_default_token_budget ?? 200000);
@@ -345,11 +375,15 @@ export function PromptComposer({
       if (paths.length === 0) return;
       const validated = await alphaIpc.statAttachmentFiles(paths);
       if (validated.length > 0) {
+        const enriched: ComposerAttachment[] = validated.map((v) => ({
+          ...v,
+          isImage: IMAGE_EXT.test(v.name),
+        }));
         onAttachmentsChange((prev) => {
           const seen = new Set(prev.map((p) => p.path ?? p.name));
           return [
             ...prev,
-            ...validated.filter((n) => !seen.has(n.path)),
+            ...enriched.filter((n) => !seen.has(n.path ?? n.name)),
           ];
         });
         pushToast({
@@ -382,7 +416,9 @@ export function PromptComposer({
         continue;
       }
       const maybePath = (f as File & { path?: string }).path;
-      next.push({ path: maybePath, name: f.name, size: f.size });
+      const isImage = f.type.startsWith("image/") || IMAGE_EXT.test(f.name);
+      const previewUrl = isImage ? URL.createObjectURL(f) : undefined;
+      next.push({ path: maybePath, name: f.name, size: f.size, isImage, previewUrl });
     }
     if (next.length > 0) {
       onAttachmentsChange((prev) => {
@@ -401,6 +437,144 @@ export function PromptComposer({
     e.preventDefault();
     setDragging(false);
     if (e.dataTransfer.files?.length) addFiles(e.dataTransfer.files);
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    const files: File[] = [];
+    for (let i = 0; i < items.length; i += 1) {
+      const it = items[i];
+      if (it.kind === "file") {
+        const f = it.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (files.length > 0) {
+      addFiles(files);
+    }
+  };
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlistenVoice: (() => void) | null = null;
+    let unlistenPtt: (() => void) | null = null;
+    void listen<{ state?: string; level?: number; speech_ended?: boolean; error?: string }>(
+      "alpha://voice-event",
+      (ev) => {
+        if (typeof ev.payload?.level === "number") setVoiceLevel(ev.payload.level);
+        if (ev.payload?.error) {
+          setListening(false);
+          setVoiceStateLabel(null);
+          pushToast({ title: "Voice error", description: ev.payload.error, tone: "warning" });
+        }
+      }
+    ).then((fn) => {
+      unlistenVoice = fn;
+    });
+    void listen("alpha://voice-ptt-triggered", () => {
+      void handleVoiceToggle();
+    }).then((fn) => {
+      unlistenPtt = fn;
+    });
+    return () => {
+      unlistenVoice?.();
+      unlistenPtt?.();
+    };
+  });
+
+  const handleCancelVoice = async () => {
+    speechRef.current?.stop();
+    setListening(false);
+    setVoiceLevel(0);
+    setVoiceStateLabel(null);
+    if (isTauriRuntime()) {
+      await alphaIpc.voiceCancelRecording().catch(() => {});
+    }
+  };
+
+  const handleVoiceToggle = async () => {
+    if (listening) {
+      speechRef.current?.stop();
+      setListening(false);
+      setVoiceLevel(0);
+      if (isTauriRuntime()) {
+        setVoiceStateLabel("Transcribing…");
+        try {
+          const stopped = await alphaIpc.voiceStopRecording();
+          setVoiceStateLabel(null);
+          if (stopped.transcript) {
+            onPromptChange(prompt ? `${prompt} ${stopped.transcript}` : stopped.transcript);
+            textareaRef.current?.focus();
+          } else if (stopped.error) {
+            pushToast({ title: "Transcription unavailable", description: stopped.error, tone: "warning" });
+          }
+        } catch (err) {
+          setVoiceStateLabel(null);
+          pushToast({ title: "Voice error", description: String(err), tone: "error" });
+        }
+      }
+      return;
+    }
+
+    if (isTauriRuntime()) {
+      try {
+        const vs = await alphaIpc.voiceGetStatus();
+        setVoiceCloudActive(Boolean(vs?.cloud_stt_active));
+        if (vs && vs.settings.stt_engine !== "web_speech") {
+          await alphaIpc.voiceStartRecording();
+          setListening(true);
+          setVoiceStateLabel("Listening — click mic again or press Esc");
+          return;
+        }
+      } catch (err) {
+        pushToast({ title: "Microphone unavailable", description: String(err), tone: "warning" });
+        return;
+      }
+    }
+
+    const Ctor = getSpeechCtor();
+    if (!Ctor) {
+      pushToast({
+        title: "Voice input unavailable",
+        description: "Configure whisper-cli in Settings → Voice or use a Web Speech-enabled runtime.",
+        tone: "warning",
+      });
+      return;
+    }
+    try {
+      const rec = new Ctor();
+      rec.lang = navigator.language || "en-US";
+      rec.interimResults = false;
+      rec.maxAlternatives = 1;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript?.trim();
+        if (transcript) {
+          onPromptChange(prompt ? `${prompt} ${transcript}` : transcript);
+          textareaRef.current?.focus();
+        }
+      };
+      rec.onerror = (ev) => {
+        pushToast({
+          title: "Voice dictation stopped",
+          description: ev.error ? `Reason: ${ev.error}` : "Microphone permission unavailable.",
+          tone: "warning",
+        });
+        setListening(false);
+        setVoiceStateLabel(null);
+      };
+      rec.onend = () => {
+        setListening(false);
+        setVoiceStateLabel(null);
+      };
+      speechRef.current = rec;
+      setListening(true);
+      setVoiceStateLabel("Dictating into composer…");
+      rec.start();
+    } catch {
+      pushToast({ title: "Could not start microphone", tone: "warning" });
+      setListening(false);
+    }
   };
 
   const saveAgentConfig = async () => {
@@ -461,6 +635,15 @@ export function PromptComposer({
                   title={file.path ?? file.name}
                   className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-elevated)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-body)]"
                 >
+                  {file.previewUrl ? (
+                    <img
+                      src={file.previewUrl}
+                      alt=""
+                      className="h-4 w-4 rounded-[2px] object-cover"
+                    />
+                  ) : file.isImage ? (
+                    <ImageIcon className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  ) : null}
                   <span className="max-w-[180px] truncate">{file.name}</span>
                   <span className="text-[10px] text-[var(--text-tertiary)]">
                     {formatBytes(file.size)}
@@ -488,6 +671,35 @@ export function PromptComposer({
             </p>
           )}
 
+          {(listening || voiceStateLabel) && (
+            <div className="alpha-composer-voice-strip" role="status" aria-live="polite">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="alpha-voice-bars" aria-hidden="true">
+                  {[0.5, 0.9, 1.0, 0.75, 0.45].map((scale, i) => (
+                    <span
+                      key={i}
+                      className="alpha-voice-bar"
+                      style={{ height: `${Math.max(4, Math.round((listening ? Math.max(0.25, voiceLevel) : 0.2) * 14 * scale))}px` }}
+                    />
+                  ))}
+                </span>
+                <span className="truncate">{voiceStateLabel ?? "Listening…"}</span>
+                {voiceCloudActive && (
+                  <span className="shrink-0 rounded border border-[var(--border)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--text-secondary)]">
+                    Cloud STT
+                  </span>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => void handleCancelVoice()}
+                className="shrink-0 rounded px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          )}
+
           {/* Region 2: Dedicated Input Area (zero overlapping buttons) */}
           <div className="alpha-composer-input-region">
             <textarea
@@ -495,13 +707,17 @@ export function PromptComposer({
               value={prompt}
               onFocus={() => setFocused(true)}
               onBlur={() => setFocused(false)}
+              onPaste={handlePaste}
               onChange={(e) => onPromptChange(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   if (canSubmit) onSubmit();
                 } else if (e.key === "Escape") {
-                  if (openPopover) {
+                  if (listening) {
+                    e.preventDefault();
+                    void handleCancelVoice();
+                  } else if (openPopover) {
                     e.preventDefault();
                     closePopover(openPopover, false);
                   } else {
@@ -533,11 +749,29 @@ export function PromptComposer({
               <button
                 type="button"
                 onClick={() => void handlePickAttachments()}
-                aria-label="Attach files"
-                title={isTauriRuntime() ? "Attach files (native picker)" : "Attach files (or drag and drop)"}
+                aria-label="Attach files or images"
+                title={isTauriRuntime() ? "Attach files or images (native picker)" : "Attach files or images (or drag and drop)"}
                 className="alpha-composer-trigger alpha-composer-trigger--icon"
               >
                 <Paperclip className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handleVoiceToggle()}
+                aria-label={listening ? "Stop voice input" : "Start voice input"}
+                title={listening ? "Listening — click to stop" : "Voice dictation / Push-to-Talk (Ctrl+Alt+Space)"}
+                data-active={listening ? "true" : "false"}
+                className={cn(
+                  "alpha-composer-trigger alpha-composer-trigger--icon",
+                  listening && "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                )}
+              >
+                {listening ? (
+                  <MicOff className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
               </button>
 
               <button
@@ -585,19 +819,21 @@ export function PromptComposer({
                 <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
               </button>
 
-              <button
-                ref={agentBtnRef}
-                type="button"
-                onClick={() => togglePopover("agent")}
-                aria-label="Select agent"
-                aria-expanded={openPopover === "agent"}
-                aria-haspopup="dialog"
-                className="alpha-composer-trigger"
-              >
-                <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
-                <span className="truncate">{agentLabel}</span>
-                <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
-              </button>
+              {settings?.advanced_mode && (
+                <button
+                  ref={agentBtnRef}
+                  type="button"
+                  onClick={() => togglePopover("agent")}
+                  aria-label="Select agent"
+                  aria-expanded={openPopover === "agent"}
+                  aria-haspopup="dialog"
+                  className="alpha-composer-trigger"
+                >
+                  <Bot className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  <span className="truncate">{agentLabel}</span>
+                  <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+                </button>
+              )}
 
               <button
                 ref={modeBtnRef}
@@ -630,11 +866,10 @@ export function PromptComposer({
                   type="submit"
                   disabled={!canSubmit}
                   aria-label="Submit prompt"
-                  title={disabledReason ?? "Submit (Enter)"}
+                  title={disabledReason ?? "Send (Enter)"}
                   className="alpha-composer-run"
                 >
-                  <span>Run</span>
-                  <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
                 </button>
               )}
             </div>

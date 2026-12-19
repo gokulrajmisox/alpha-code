@@ -36,6 +36,7 @@ const SETTINGS_LINKS: { id: SettingsSection; label: string }[] = [
   { id: "general", label: "Settings: General" },
   { id: "appearance", label: "Settings: Appearance" },
   { id: "providers", label: "Settings: Models & providers" },
+  { id: "voice", label: "Settings: Voice & speech" },
   { id: "accounts", label: "Settings: Accounts" },
   { id: "mcp", label: "Settings: MCP integrations" },
   { id: "agents", label: "Settings: Agent limits" },
@@ -73,6 +74,7 @@ export function CommandPalette() {
     setSelectedAgentId,
     openSettingsSection,
     requestProjectsModal,
+    toggleCommandBar,
     setOnboardingOpen,
     refreshAll,
   } = useAppStore();
@@ -115,10 +117,11 @@ export function CommandPalette() {
       { id: "nav-projects", group: "Navigate", label: "Go to Projects", hint: "G P", icon: FolderGit2, onSelect: () => setRoute("projects") },
       { id: "nav-product", group: "Navigate", label: "Go to Product Engine", hint: "G O", icon: Layers, onSelect: () => setRoute("product") },
       { id: "nav-agents", group: "Navigate", label: "Go to Agents", hint: "G A", icon: Bot, onSelect: () => setRoute("agents") },
-      { id: "nav-vision", group: "Navigate", label: "Go to Vision", hint: "G V", icon: Eye, onSelect: () => setRoute("vision") },
+      { id: "nav-vision", group: "Navigate", label: "Go to Desktop (ALPHA VISION)", hint: "G D", icon: Eye, onSelect: () => setRoute("vision") },
       { id: "nav-memory", group: "Navigate", label: "Go to Memory", hint: "G M", icon: Database, onSelect: () => setRoute("memory") },
       { id: "nav-activity", group: "Navigate", label: "Go to Activity", hint: "G L", icon: Activity, onSelect: () => setRoute("activity") },
       { id: "nav-settings", group: "Navigate", label: "Go to Settings", hint: "G S", icon: Settings, onSelect: () => setRoute("settings") },
+      { id: "act-cmdbar", group: "Desktop", label: "Toggle Floating Command Bar", hint: "Ctrl+Shift+Space", icon: Eye, onSelect: () => toggleCommandBar() },
       { id: "act-create", group: "Actions", label: "Create new workspace", icon: Plus, onSelect: () => requestProjectsModal("create") },
       { id: "act-import", group: "Actions", label: "Import local repository", icon: FolderPlus, onSelect: () => requestProjectsModal("import") },
       {
@@ -187,6 +190,7 @@ export function CommandPalette() {
     setSelectedAgentId,
     openSettingsSection,
     requestProjectsModal,
+    toggleCommandBar,
     setOnboardingOpen,
     refreshAll,
   ]);

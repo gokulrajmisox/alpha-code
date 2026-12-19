@@ -1,7 +1,7 @@
 import React from "react";
 import { cn } from "../../lib/utils";
 
-export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger";
+export type ButtonVariant = "primary" | "secondary" | "ghost" | "danger" | "icon";
 export type ButtonSize = "sm" | "md" | "lg";
 
 export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElement> {
@@ -20,18 +20,23 @@ export function Button({
     <button
       type={type}
       className={cn(
-        "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] font-medium tracking-[-0.01em] transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] disabled:pointer-events-none cursor-pointer whitespace-nowrap select-none",
+        "inline-flex items-center justify-center gap-1.5 rounded-[var(--radius-sm)] font-medium tracking-[-0.01em] transition-[background-color,border-color,color,transform] duration-150 active:scale-[0.98] disabled:pointer-events-none disabled:opacity-45 cursor-pointer whitespace-nowrap select-none",
         variant === "primary" &&
           "bg-[var(--accent)] text-[var(--accent-ink)] hover:bg-[var(--accent-hover)] border border-transparent disabled:bg-[var(--bg-active)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)]",
         variant === "secondary" &&
-          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-active)] border border-[var(--border)] disabled:text-[var(--text-disabled)] disabled:opacity-70",
+          "bg-[var(--bg-elevated)] text-[var(--text-primary)] hover:bg-[var(--bg-active)] border border-[var(--border)] disabled:text-[var(--text-disabled)]",
         variant === "ghost" &&
           "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent disabled:text-[var(--text-disabled)]",
+        variant === "icon" &&
+          "bg-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--bg-hover)] border border-transparent p-0 shrink-0",
         variant === "danger" &&
-          "bg-transparent text-[var(--text-primary)] hover:bg-[var(--error)] hover:text-[#08090B] hover:border-transparent border border-[var(--error-border)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)]",
-        size === "sm" && "h-7 px-2.5 text-[12px]",
-        size === "md" && "h-8 px-3 text-[13px]",
-        size === "lg" && "h-9 px-4 text-[13.5px]",
+          "bg-transparent text-[var(--text-primary)] hover:bg-[var(--error)] hover:text-[var(--error-ink)] hover:border-transparent border border-[var(--error-border)] disabled:text-[var(--text-disabled)] disabled:border-[var(--border)]",
+        variant !== "icon" && size === "sm" && "h-7 px-2.5 text-[12px]",
+        variant !== "icon" && size === "md" && "h-8 px-3 text-[13px]",
+        variant !== "icon" && size === "lg" && "h-9 px-4 text-[13.5px]",
+        variant === "icon" && size === "sm" && "h-7 w-7",
+        variant === "icon" && size === "md" && "h-8 w-8",
+        variant === "icon" && size === "lg" && "h-9 w-9",
         className
       )}
       {...props}

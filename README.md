@@ -28,9 +28,9 @@ A modular Rust multi-agent coding runtime, shared-daemon TUI environment, MCP cl
 | Environment prefix | `ALPHA_*` |
 
 > **Repository notice:** This README documents the **actual verified state** of
-> the local repository snapshot (no `.git` history is attached, and no live
-> badges, star counts, download counters, or release claims are displayed until
-> a canonical public repository is published).
+> the ALPHA CODE repository, including the Rust CLI/daemon/TUI, the monochrome
+> Tauri 2 + React 19 **ALPHA CODE Desktop** application, embedded **ALPHA VISION**,
+> and the unified local-first **Voice Engine**.
 
 ---
 
@@ -79,7 +79,11 @@ Every capability is classified honestly based on direct source inspection:
 | Local embeddings (`embeddings` Cargo feature) | **Experimental / Opt-in** | `tract-onnx` + `tokenizers` behind `--features embeddings` |
 | Memory graph & MCP skills | **Planned** | Design docs in `docs/plans/MEMORY_GRAPH_PLAN.md` and `docs/plans/MCP_SKILLS_PLAN.md` |
 | Cross-device Git worktree sync | **Planned** | Proposal in `docs/proposals/CROSS_DEVICE_WORKTREE_SYNC.md` |
-| ALPHA CODE Desktop app | **Not in this repository** | Separate repository per [AGENTS.md](AGENTS.md) |
+| ALPHA CODE Desktop app (Monochrome UI) | **Implemented** | Tauri 2 + React 19 + TypeScript + Geist Sans/Mono monochrome shell with floating dual-brand header (**ALPHA CODE** / **ALPHA VISION**), rebuilt chat composer w/ code cards & image paste (`desktop/`) |
+| Deterministic SQLite v3 Agent Harness | **Implemented** | Authoritative execution lifecycle, bounded loops, retries, cancellation tree, immutable terminal states, and startup reconciliation (`crates/alpha-memory/src/executions.rs`, `desktop/src-tauri/src/execution_harness.rs`) |
+| Embedded ALPHA VISION (4 Modes + Command Bar) | **Implemented** | Embedded `Arc<AlphaVisionRuntime>`, change-gated capture w/ DPI metadata, `Guide` / `Dry Run` / `Act` / `Background` (honest availability disclosure), `Take Control`, `Esc` emergency stop, and floating command bar `Ctrl+Shift+Space` (`desktop/src-tauri/src/vision_bridge.rs`, `crates/alpha-vision/`) |
+| Unified Local-First Voice Engine | **Implemented** | Native `cpal` 16 kHz PCM16 capture (bounded 60 s), RMS `VadDetector`, zero-retention `whisper-cli` / privacy-gated HTTP STT, interruptible Windows SAPI / Piper TTS, Push-to-Talk (`Ctrl+Alt+Space`), opt-in local wake word, and 9-category intent routing (`desktop/src-tauri/src/{voice_engine,voice_intent}.rs`) |
+| ALPHA MEMORY & Product Engine | **Implemented** | SQLite FTS5 + hybrid semantic search + exclusion rules (`crates/alpha-memory/`) and grounded repository roadmap / release evaluation (`crates/alpha-product/`) |
 
 ---
 
@@ -156,6 +160,19 @@ cargo build --config "build.rustc-wrapper=''" --locked --release --bin alpha
 .\target\release\alpha.exe --version
 ```
 
+### ALPHA CODE Desktop (Tauri 2 + React 19)
+
+```powershell
+# Typecheck and build the monochrome React frontend
+cd desktop
+npm run typecheck
+npm run build
+
+# Build the native Windows release binary (embedded ALPHA VISION + Voice)
+cd ..
+cargo build --offline --release --config "build.rustc-wrapper=''" --manifest-path desktop/src-tauri/Cargo.toml --features tauri/custom-protocol
+```
+
 See [docs/INSTALLATION.md](docs/INSTALLATION.md) and
 [docs/WINDOWS.md](docs/WINDOWS.md) for platform prerequisites, optional Nix
 shell (`nix develop`), and Cargo feature flags (`pdf`, `bedrock`, `jemalloc`,
@@ -218,10 +235,13 @@ See [docs/CONFIGURATION.md](docs/CONFIGURATION.md) for the complete reference.
 
 ## Provider Integrations
 
-Workspace provider crates cover Anthropic Claude, OpenAI / Codex, Google Gemini,
-AWS Bedrock, GitHub Copilot, OpenRouter, Cursor, Antigravity, Grok-build, plus
-local/self-hosted Ollama, LM Studio, and OpenAI-compatible endpoints. See
-[docs/PROVIDERS.md](docs/PROVIDERS.md) and [OAUTH.md](OAUTH.md).
+Workspace provider crates and the Desktop provider registry cover OpenAI / Codex,
+Anthropic Claude, Google Gemini, DeepSeek, Mistral, OpenRouter, Groq, Together AI,
+Fireworks AI, **Hugging Face Inference** (with live `/v1/models` capability & pricing
+discovery), **Z.AI GLM**, **NaraRouter**, AWS Bedrock, GitHub Copilot, Cursor,
+Antigravity, Grok-build, plus local/self-hosted Ollama, LM Studio, and custom
+OpenAI-compatible endpoints. See [docs/PROVIDERS.md](docs/PROVIDERS.md) and
+[OAUTH.md](OAUTH.md).
 
 ---
 
@@ -248,6 +268,9 @@ a sandbox).
 
 - **Getting Started & Usage:** [GETTING_STARTED.md](docs/GETTING_STARTED.md) · [INSTALLATION.md](docs/INSTALLATION.md) · [CONFIGURATION.md](docs/CONFIGURATION.md) · [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) · [FAQ.md](docs/FAQ.md)
 - **Architecture & Subsystems:** [ARCHITECTURE.md](docs/ARCHITECTURE.md) · [AGENTS.md](docs/AGENTS.md) · [PROVIDERS.md](docs/PROVIDERS.md) · [MCP.md](docs/MCP.md) · [SECURITY.md](docs/SECURITY.md)
+- **Desktop Redesign & Agent Harness:** [REDESIGN_IMPLEMENTATION_REPORT.md](docs/REDESIGN_IMPLEMENTATION_REPORT.md) · [UX_TEST_REPORT.md](docs/UX_TEST_REPORT.md) · [AGENT_HARNESS_ARCHITECTURE.md](docs/AGENT_HARNESS_ARCHITECTURE.md) · [EXECUTION_LIFECYCLE.md](docs/EXECUTION_LIFECYCLE.md) · [PROVIDER_ADAPTERS.md](docs/PROVIDER_ADAPTERS.md)
+- **ALPHA VISION:** [ALPHA_VISION_ARCHITECTURE.md](docs/ALPHA_VISION_ARCHITECTURE.md) · [ALPHA_VISION_UX.md](docs/ALPHA_VISION_UX.md) · [DESKTOP_AUTOMATION_SAFETY.md](docs/DESKTOP_AUTOMATION_SAFETY.md) · [ALPHA_VISION_OPEN_SOURCE_RESEARCH.md](docs/ALPHA_VISION_OPEN_SOURCE_RESEARCH.md) · [OPEN_SOURCE_ATTRIBUTION.md](docs/OPEN_SOURCE_ATTRIBUTION.md)
+- **Voice System:** [VOICE_SYSTEM_AUDIT.md](docs/VOICE_SYSTEM_AUDIT.md) · [VOICE_SYSTEM_ARCHITECTURE.md](docs/VOICE_SYSTEM_ARCHITECTURE.md) · [VOICE_COMMAND_REFERENCE.md](docs/VOICE_COMMAND_REFERENCE.md) · [VOICE_PRIVACY_AND_SECURITY.md](docs/VOICE_PRIVACY_AND_SECURITY.md) · [VOICE_SETUP_GUIDE.md](docs/VOICE_SETUP_GUIDE.md) · [VOICE_TEST_REPORT.md](docs/VOICE_TEST_REPORT.md)
 - **Development & Release:** [DEVELOPMENT.md](docs/DEVELOPMENT.md) · [RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md) · [RELEASING.md](RELEASING.md) · [DEPENDENCIES.md](docs/DEPENDENCIES.md)
 - **Legal & Compliance:** [LICENSE-MIT](LICENSE-MIT) · [LICENSE-APACHE](LICENSE-APACHE) · [NOTICE](NOTICE) · [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) · [LICENSE_COMPATIBILITY.md](docs/LICENSE_COMPATIBILITY.md)
 - **Community:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SUPPORT.md](SUPPORT.md) · [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) · [AUTHORS.md](AUTHORS.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)

@@ -549,6 +549,187 @@ export interface ProviderProbeResult {
   message: string;
 }
 
+export interface DiscoveredModelInfo {
+  id: string;
+  name: string;
+  context_length: number | null;
+  supports_vision: boolean | null;
+  supports_tools: boolean | null;
+  supports_streaming: boolean | null;
+  pricing_input_per_m: number | null;
+  pricing_output_per_m: number | null;
+  inference_providers: string[];
+  owned_by: string | null;
+}
+
+export interface ModelDiscoveryResult {
+  provider_id: string;
+  endpoint: string;
+  reachable: boolean;
+  status_code: number | null;
+  models: DiscoveredModelInfo[];
+  message: string;
+}
+
+export type VisionExecutionMode = "guide" | "dry_run" | "act" | "background";
+
+export interface VisionMonitorInfo {
+  id: string;
+  name: string;
+  rect: { x: number; y: number; width: number; height: number };
+  work_area: { x: number; y: number; width: number; height: number };
+  is_primary: boolean;
+  scale_factor: number;
+}
+
+export interface GatedCaptureReply {
+  frame_id: number;
+  captured_at_ms: number;
+  width: number;
+  height: number;
+  orig_width: number;
+  orig_height: number;
+  scale_x: number;
+  scale_y: number;
+  monitor_id: string | null;
+  active_window_title: string | null;
+  hud_excluded: boolean;
+  redacted_count: number;
+  byte_len: number;
+  changed: boolean;
+  data_url: string | null;
+}
+
+export interface DesktopPlanStep {
+  index: number;
+  description: string;
+  action_kind: string;
+  target_app: string | null;
+  risk_level: "low" | "medium" | "high" | "critical";
+  requires_confirmation: boolean;
+  reason: string;
+}
+
+export interface DesktopPlan {
+  task_id: string;
+  objective: string;
+  mode: VisionExecutionMode;
+  target_apps: string[];
+  steps: DesktopPlanStep[];
+  requires_any_confirmation: boolean;
+  background_available: boolean;
+  background_note: string;
+}
+
+export interface VisionModeResult {
+  task_id: string;
+  mode: VisionExecutionMode;
+  status: string;
+  summary: string;
+  actions_executed: number;
+  plan: DesktopPlan | null;
+  observation: VisionObservation | null;
+  task_result: Record<string, unknown> | null;
+  background_available: boolean;
+  background_fallback_mode: VisionExecutionMode | null;
+  error: string | null;
+}
+
+export interface CommandBarPosition {
+  x: number;
+  y: number;
+}
+
+export interface VoiceSettings {
+  enabled: boolean;
+  microphone_name: string | null;
+  input_language: string;
+  output_language: string;
+  stt_engine: string;
+  whisper_model: string;
+  stt_endpoint: string;
+  tts_engine: string;
+  tts_voice: string | null;
+  speech_rate: number;
+  volume: number;
+  ptt_shortcut: string;
+  hands_free_enabled: boolean;
+  wake_word_enabled: boolean;
+  wake_phrase: string;
+  vad_sensitivity: number;
+  auto_submit: boolean;
+  privacy_mode: string;
+}
+
+export interface VoiceDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface VoiceTtsVoice {
+  name: string;
+  language: string;
+  engine: string;
+}
+
+export interface VoiceStatus {
+  enabled: boolean;
+  state: string;
+  recording: boolean;
+  speaking: boolean;
+  hands_free_active: boolean;
+  wake_word_active: boolean;
+  cloud_stt_active: boolean;
+  local_whisper_available: boolean;
+  local_piper_available: boolean;
+  windows_sapi_available: boolean;
+  native_mic_available: boolean;
+  last_transcript: string | null;
+  last_spoken: string | null;
+  last_error: string | null;
+  settings: VoiceSettings;
+}
+
+export interface VoiceStopResult {
+  duration_ms: number;
+  sample_count: number;
+  transcript: string | null;
+  engine_used: string;
+  used_cloud: boolean;
+  error: string | null;
+}
+
+export interface VoiceIntentResult {
+  category: string;
+  action: string;
+  cleaned_text: string;
+  target_app: string | null;
+  requested_agents: string[];
+  model_hint: string | null;
+  deterministic: boolean;
+  requires_confirmation: boolean;
+  speech_rate_delta: number | null;
+}
+
+export interface VoiceCommandOutcome {
+  intent: VoiceIntentResult;
+  handled: boolean;
+  routed_to: string;
+  message: string;
+  spoken_feedback: string | null;
+  navigate_to: string | null;
+  prompt_to_dispatch: string | null;
+  vision_mode: string | null;
+  cancelled_executions: number;
+}
+
+export interface VoiceEventPayload {
+  state?: string;
+  level?: number;
+  speech_ended?: boolean;
+  error?: string;
+}
+
 export interface AgentRoleProfile {
   id: string;
   name: string;

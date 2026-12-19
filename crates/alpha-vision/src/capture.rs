@@ -50,6 +50,53 @@ pub struct CaptureManager {
     next_frame_id: Mutex<u64>,
 }
 
+/// Tracks adaptive change-gated frame capture so idle desktops avoid redundant
+/// preview redraws, IPC serialization, and vision model calls.
+#[derive(Clone, Debug)]
+pub struct ChangeGatedCaptureState {
+    pub last_fingerprint: Option<String>,
+    pub last_capture_ms: u64,
+    pub min_interval_ms: u64,
+    pub max_interval_ms: u64,
+    pub skipped_unchanged_count: u64,
+}
+
+impl Default for ChangeGatedCaptureState {
+    fn default() -> Self {
+        Self::new(250, 5000)
+    }
+}
+
+impl ChangeGatedCaptureState {
+    pub fn new(min_interval_ms: u64, max_interval_ms: u64) -> Self {
+        Self {
+            last_fingerprint: None,
+            last_capture_ms: 0,
+            min_interval_ms: min_interval_ms.max(50),
+            max_interval_ms: max_interval_ms.max(min_interval_ms.max(50)),
+            skipped_unchanged_count: 0,
+        }
+    }
+
+    pub fn should_capture(&self, now: u64) -> bool {
+        if self.last_fingerprint.is_none() {
+            return true;
+        }
+        now.saturating_sub(self.last_capture_ms) >= self.min_interval_ms
+    }
+
+    pub fn record_fingerprint(&mut self, fingerprint: &str, now: u64) -> bool {
+        let changed = self.last_fingerprint.as_deref() != Some(fingerprint);
+        self.last_capture_ms = now;
+        if changed {
+            self.last_fingerprint = Some(fingerprint.to_string());
+        } else {
+            self.skipped_unchanged_count += 1;
+        }
+        changed
+    }
+}
+
 impl Default for CaptureManager {
     fn default() -> Self {
         Self::new()
@@ -76,6 +123,22 @@ impl CaptureManager {
         let windows = backend.list_windows().unwrap_or_default();
         let active_window = backend.foreground_window();
         self.process_raw_frame(raw, &windows, active_window, cfg, privacy)
+    }
+
+    /// Capture a frame and report whether its content fingerprint changed since
+    /// the previous observation tracked in `gate`.
+    pub fn capture_if_changed(
+        &self,
+        backend: &dyn DesktopBackend,
+        target: &CaptureTarget,
+        roi: Option<Rect>,
+        cfg: &CaptureConfig,
+        privacy: &PrivacyPolicy,
+        gate: &mut ChangeGatedCaptureState,
+    ) -> Result<(CapturedFrame, bool)> {
+        let frame = self.capture_on_demand(backend, target, roi, cfg, privacy)?;
+        let changed = gate.record_fingerprint(&frame.sha_fingerprint, frame.captured_at_ms);
+        Ok((frame, changed))
     }
 
     pub fn process_raw_frame(
@@ -219,4 +282,22 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn change_gate_tracks_unchanged_and_changed_fingerprints() {
+        let mut gate = ChangeGatedCaptureState::new(200, 4000);
+        assert!(gate.should_capture(100));
+        assert!(gate.record_fingerprint("aaa", 100));
+        assert!(!gate.should_capture(250));
+        assert!(gate.should_capture(300));
+        assert!(!gate.record_fingerprint("aaa", 350));
+        assert_eq!(gate.skipped_unchanged_count, 1);
+        assert!(gate.record_fingerprint("bbb", 600));
+        assert_eq!(gate.last_fingerprint.as_deref(), Some("bbb"));
+    }
 }

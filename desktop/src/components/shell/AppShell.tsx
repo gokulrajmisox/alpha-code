@@ -1,19 +1,16 @@
 import React, { useEffect, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
-  Activity,
   Bell,
   Bot,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
-  Database,
-  Eye,
   FolderGit2,
   FolderPlus,
   Home,
-  Layers,
+  Mic,
   Monitor,
   Moon,
   PanelLeft,
@@ -26,7 +23,7 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import { AlphaWordmark } from "../brand/AlphaMark";
+import { AlphaVisionWordmark, AlphaWordmark } from "../brand/AlphaMark";
 import { useAppStore } from "../../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
 import { useTheme } from "../../lib/theme";
@@ -34,7 +31,7 @@ import type { AppRoute, ThemeMode } from "../../lib/types";
 import { cn, formatRelativeTime } from "../../lib/utils";
 import { Kbd, StatusBadge } from "../ui";
 
-const NAV_ITEMS: {
+const CENTER_NAV: {
   id: AppRoute;
   label: string;
   icon: React.ComponentType<{ className?: string }>;
@@ -42,16 +39,12 @@ const NAV_ITEMS: {
 }[] = [
   { id: "home", label: "Home", icon: Home, shortcut: "H" },
   { id: "projects", label: "Projects", icon: FolderGit2, shortcut: "P" },
-  { id: "product", label: "Product", icon: Layers, shortcut: "O" },
   { id: "agents", label: "Agents", icon: Bot, shortcut: "A" },
-  { id: "vision", label: "Vision", icon: Eye, shortcut: "V" },
-  { id: "memory", label: "Memory", icon: Database, shortcut: "M" },
-  { id: "activity", label: "Activity", icon: Activity, shortcut: "L" },
-  { id: "settings", label: "Settings", icon: Settings, shortcut: "S" },
+  { id: "vision", label: "Desktop", icon: Monitor, shortcut: "D" },
 ];
 
 const EASE = [0.22, 1, 0.36, 1] as const;
-const SIDEBAR_KEY = "alpha-desktop-sidebar-collapsed";
+const RAIL_KEY = "alpha-desktop-workspace-rail-open";
 const INSPECTOR_KEY = "alpha-desktop-inspector-open";
 
 function readBoolPref(key: string, fallback: boolean): boolean {
@@ -73,7 +66,7 @@ function CopyMetaButton({ value, label }: { value: string; label: string }) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
     } catch {
-      // ignore clipboard restrictions
+      // ignore
     }
   };
   return (
@@ -160,27 +153,29 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     markAllActivityRead,
     clearAllActivity,
     settings,
+    activeExecution,
     refreshing,
     refreshAll,
     refreshSettings,
     openSettingsSection,
     requestProjectsModal,
     setCommandPaletteOpen,
+    toggleCommandBar,
     setOnboardingOpen,
     pushToast,
   } = useAppStore();
   const { mode: themeMode, resolved, setMode } = useTheme();
   const reduced = useReducedMotion();
 
-  const [collapsed, setCollapsed] = useState<boolean>(() => readBoolPref(SIDEBAR_KEY, false));
+  const [railOpen, setRailOpen] = useState<boolean>(() => readBoolPref(RAIL_KEY, false));
   const [inspectorOpen, setInspectorOpen] = useState<boolean>(() => readBoolPref(INSPECTOR_KEY, false));
   const [openMenu, setOpenMenu] = useState<null | "notif" | "conn" | "provider" | "theme" | "workspace">(null);
 
-  const toggleCollapsed = () => {
-    setCollapsed((prev) => {
+  const toggleRail = () => {
+    setRailOpen((prev) => {
       const next = !prev;
       try {
-        window.localStorage.setItem(SIDEBAR_KEY, next ? "1" : "0");
+        window.localStorage.setItem(RAIL_KEY, next ? "1" : "0");
       } catch {
         // ignore
       }
@@ -208,6 +203,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     Boolean(vision?.pending_approval) ||
     activeAgents.some((a) => a.status === "waiting_approval");
   const unreadCount = activity.filter((ev) => !readActivityIds.has(ev.id)).length;
+  const isVisionProduct = route === "vision";
 
   useEffect(() => {
     let awaitingGo = false;
@@ -221,6 +217,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         target?.tagName === "SELECT" ||
         target?.isContentEditable;
 
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.code === "Space") {
+        e.preventDefault();
+        setOpenMenu(null);
+        toggleCommandBar();
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setOpenMenu(null);
@@ -229,7 +231,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b") {
         e.preventDefault();
-        toggleCollapsed();
+        toggleRail();
         return;
       }
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "i") {
@@ -262,6 +264,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           w: "workspace",
           a: "agents",
           v: "vision",
+          d: "vision",
           m: "memory",
           l: "activity",
           s: "settings",
@@ -280,9 +283,15 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       window.removeEventListener("keydown", onKeyDown);
       if (goTimer) window.clearTimeout(goTimer);
     };
-  }, [setCommandPaletteOpen, setRoute]);
+  }, [setCommandPaletteOpen, setRoute, toggleCommandBar]);
 
-  const activeNavRoute: AppRoute = route === "workspace" ? "projects" : route;
+  const activeNavRoute: AppRoute =
+    route === "workspace" || route === "product" || route === "memory"
+      ? "projects"
+      : route === "activity"
+        ? "agents"
+        : route;
+
   const recentNotifs = activity.slice(0, 8);
   const isMac = /Mac|iPhone|iPad/i.test(navigator.platform);
   const activeWorkspaces = projects.filter((p) => !p.archived);
@@ -321,269 +330,155 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const currentModelLabel = settings?.default_model || (
+    (overview?.configured_providers_count ?? 0) > 0
+      ? `${overview?.configured_providers_count} ready`
+      : "No model"
+  );
+
   return (
-    <div className="flex h-full w-full overflow-hidden bg-[var(--bg-app)] text-[var(--text-body)]">
-      {/* Compact Architectural Sidebar */}
-      <motion.aside
-        aria-label="Primary navigation"
-        initial={false}
-        animate={{ width: collapsed ? 56 : 216 }}
-        transition={reduced ? { duration: 0 } : { duration: 0.2, ease: EASE }}
-        className="relative flex shrink-0 flex-col border-r border-[var(--border)] bg-[var(--bg-sidebar)]"
-      >
-        <div
-          className={cn(
-            "flex h-[var(--topbar-height)] shrink-0 items-center px-3 overflow-hidden",
-            collapsed ? "justify-center" : "justify-between"
-          )}
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--text-body)]">
+      {/* Floating Dual-Brand Monochrome Header */}
+      <div className="shrink-0 px-3 pt-2.5 pb-1">
+        <header
+          aria-label="Global product header"
+          className="relative z-40 flex h-[var(--topbar-height)] w-full items-center justify-between gap-2 rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)]/95 px-2.5 backdrop-blur-sm sm:px-3"
+          style={{ boxShadow: "var(--shadow-sm)" }}
         >
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              setRoute("home");
-            }}
-            className="flex items-center rounded-[var(--radius-xs)] py-1 hover:opacity-80 transition-opacity cursor-pointer"
-            aria-label="ALPHA CODE Home"
-            title="Home (G then H)"
-          >
-            <AlphaWordmark collapsed={collapsed} />
-          </button>
-          {!collapsed && (
+          {/* LEFT: Dual Product Switcher (ALPHA CODE / ALPHA VISION) + Optional Rail Toggle */}
+          <div className="flex min-w-0 items-center gap-1.5">
             <button
               type="button"
-              onClick={toggleCollapsed}
-              aria-label="Collapse sidebar"
-              title={`Collapse sidebar (${isMac ? "⌘" : "Ctrl"}+B)`}
-              className="flex h-6 w-6 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+              onClick={toggleRail}
+              aria-label={railOpen ? "Hide workspaces rail" : "Show workspaces rail"}
+              aria-expanded={railOpen}
+              title={`Workspaces (${isMac ? "⌘" : "Ctrl"}+B)`}
+              className="hidden h-7 w-7 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer sm:inline-flex"
             >
               <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
-          )}
-        </div>
 
-        <nav className="flex-1 space-y-0.5 overflow-y-auto px-2 pt-3 pb-2">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = activeNavRoute === item.id;
-            const showDot =
-              (item.id === "agents" && workingAgents > 0) ||
-              (item.id === "vision" && Boolean(vision?.mic_streaming || vision?.pending_approval));
-            return (
+            <div
+              role="group"
+              aria-label="Product switcher"
+              className="flex items-center rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-0.5"
+            >
               <button
-                key={item.id}
                 type="button"
                 onClick={() => {
                   setOpenMenu(null);
-                  setRoute(item.id);
+                  setRoute("home");
                 }}
-                aria-current={active ? "page" : undefined}
-                title={collapsed ? `${item.label} (G ${item.shortcut})` : `${item.label} (G then ${item.shortcut})`}
+                aria-current={!isVisionProduct ? "true" : undefined}
                 className={cn(
-                  "group relative flex h-8 w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 text-[13px] tracking-[-0.01em] transition-colors cursor-pointer active:scale-[0.985]",
-                  collapsed && "justify-center px-0",
-                  active
-                    ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
-                    : "font-normal text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  "flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
+                  !isVisionProduct
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
+                title="ALPHA CODE (G then H)"
               >
-                {active && (
-                  <motion.span
-                    layoutId="alpha-nav-rail"
-                    transition={reduced ? { duration: 0 } : { duration: 0.22, ease: EASE }}
-                    aria-hidden="true"
-                    className="absolute left-0 top-1.5 bottom-1.5 w-[2px] rounded-full bg-[var(--accent)]"
-                  />
-                )}
-                <Icon
-                  className={cn(
-                    "h-[15px] w-[15px] shrink-0 transition-colors",
-                    active
-                      ? "text-[var(--accent)]"
-                      : "text-[var(--text-tertiary)] group-hover:text-[var(--text-secondary)]"
-                  )}
-                  aria-hidden="true"
-                />
-                {!collapsed && <span className="truncate flex-1 text-left">{item.label}</span>}
-                {!collapsed && item.id === "agents" && workingAgents > 0 && (
-                  <span className="font-mono text-[10.5px] text-[var(--text-secondary)]">
-                    {workingAgents}
-                  </span>
-                )}
-                {!collapsed && item.id === "vision" && vision?.mic_streaming && (
-                  <span className="h-1.5 w-1.5 rounded-full bg-[var(--error)]" title="Microphone live" />
-                )}
-                {collapsed && showDot && (
-                  <span
-                    aria-hidden="true"
-                    className={cn(
-                      "absolute right-2 top-1.5 h-1.5 w-1.5 rounded-full",
-                      vision?.pending_approval || vision?.mic_streaming
-                        ? "bg-[var(--error)]"
-                        : "bg-[var(--accent)]"
-                    )}
-                  />
-                )}
+                <AlphaWordmark compact />
               </button>
-            );
-          })}
-        </nav>
 
-        {/* Bottom Workspace Selector Popover */}
-        <div className="relative shrink-0 border-t border-[var(--border-subtle)] p-2">
-          {!collapsed ? (
-            <button
-              type="button"
-              onClick={() => setOpenMenu((m) => (m === "workspace" ? null : "workspace"))}
-              aria-expanded={openMenu === "workspace"}
-              aria-label="Switch or manage workspace"
-              className="group flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left hover:bg-[var(--bg-hover)] transition-colors cursor-pointer"
-            >
-              <span
-                aria-hidden="true"
+              <button
+                type="button"
+                onClick={() => {
+                  setOpenMenu(null);
+                  setRoute("vision");
+                }}
+                aria-current={isVisionProduct ? "true" : undefined}
                 className={cn(
-                  "h-1.5 w-1.5 shrink-0 rounded-full",
-                  overview?.connection === "connected"
-                    ? "bg-[var(--success)]"
-                    : overview?.connection === "degraded"
-                      ? "bg-[var(--warning)]"
-                      : "bg-[var(--text-tertiary)]"
+                  "flex h-7 items-center rounded-[var(--radius-xs)] px-2 transition-colors cursor-pointer",
+                  isVisionProduct
+                    ? "bg-[var(--bg-active)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
-              />
-              <span className="min-w-0 flex-1">
-                <span className="block truncate text-[12px] font-medium text-[var(--text-primary)]">
-                  {activeProject ? activeProject.name : "No workspace"}
-                </span>
-                <span className="block truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                  {activeProject?.branch
-                    ? activeProject.branch
-                    : overview?.daemon_alive
-                      ? "daemon connected"
-                      : overview?.alpha_binary_path
-                        ? "binary ready"
-                        : overview?.vision_reachable
-                          ? "vision only"
-                          : "offline"}
-                </span>
-              </span>
-              <ChevronRight className="h-3 w-3 text-[var(--text-tertiary)] group-hover:text-[var(--text-primary)] transition-colors" aria-hidden="true" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={toggleCollapsed}
-              aria-label="Expand sidebar"
-              title={`Expand sidebar (${isMac ? "⌘" : "Ctrl"}+B)`}
-              className="flex h-8 w-full items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <PanelLeft className="h-3.5 w-3.5" aria-hidden="true" />
-            </button>
-          )}
-
-          {openMenu === "workspace" && !collapsed && (
-            <>
-              <div className="fixed inset-0 z-30" onClick={() => setOpenMenu(null)} aria-hidden="true" />
-              <div
-                role="menu"
-                aria-label="Workspace selector"
-                className="absolute bottom-[calc(100%+6px)] left-2 z-40 w-60 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-2"
-                style={{ boxShadow: "var(--shadow-lg)" }}
+                title="ALPHA VISION (G then D)"
               >
-                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-2 pb-1.5 mb-1.5">
-                  <span className="type-eyebrow">Workspaces</span>
-                  <span className="font-mono text-[10px] text-[var(--text-tertiary)]">
-                    {overview?.connection ?? "offline"}
-                  </span>
-                </div>
-                {activeWorkspaces.length === 0 ? (
-                  <p className="px-2 py-2.5 text-[12px] text-[var(--text-tertiary)]">
-                    No workspaces added yet.
-                  </p>
-                ) : (
-                  <ul className="max-h-44 space-y-0.5 overflow-y-auto mb-1.5">
-                    {activeWorkspaces.map((p) => (
-                      <li key={p.id}>
-                        <button
-                          type="button"
-                          role="menuitem"
-                          onClick={() => {
-                            setOpenMenu(null);
-                            openProject(p.id);
-                          }}
-                          className={cn(
-                            "flex w-full items-center justify-between gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] hover:bg-[var(--bg-hover)] cursor-pointer",
-                            p.id === activeProjectId ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]" : "text-[var(--text-secondary)]"
-                          )}
-                        >
-                          <span className="truncate">{p.name}</span>
-                          {p.branch && <span className="shrink-0 font-mono text-[10px] text-[var(--text-tertiary)]">{p.branch}</span>}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <div className="border-t border-[var(--border-subtle)] pt-1.5 space-y-0.5">
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      requestProjectsModal("create");
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                  >
-                    <Plus className="h-3.5 w-3.5 text-[var(--accent)]" aria-hidden="true" />
-                    Create workspace
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setOpenMenu(null);
-                      requestProjectsModal("import");
-                    }}
-                    className="flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-left text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-                    Import repository
-                  </button>
-                </div>
-              </div>
-            </>
-          )}
-        </div>
-      </motion.aside>
+                <AlphaVisionWordmark compact />
+              </button>
+            </div>
 
-      {/* Main Column */}
-      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Ultra-minimal 48px Header */}
-        <header className="flex h-[var(--topbar-height)] shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] px-5">
-          <div className="flex min-w-0 items-center gap-3">
-            <span className="truncate text-[12.5px] text-[var(--text-secondary)]">
-              {route === "workspace" && activeProject ? (
-                <span className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setRoute("projects")}
-                    className="hover:text-[var(--text-primary)] transition-colors cursor-pointer"
-                  >
-                    Projects
-                  </button>
-                  <span aria-hidden="true" className="text-[var(--text-tertiary)]">/</span>
-                  <span className="font-medium text-[var(--text-primary)]">{activeProject.name}</span>
-                </span>
-              ) : (
-                <span className="capitalize font-medium text-[var(--text-primary)]">{route}</span>
-              )}
-            </span>
+            {activeProject && (
+              <button
+                type="button"
+                onClick={() => setRoute("workspace")}
+                className="hidden max-w-[140px] truncate rounded-[var(--radius-xs)] px-2 py-1 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer xl:inline-flex"
+                title={`Active workspace: ${activeProject.path}`}
+              >
+                {activeProject.name}
+              </button>
+            )}
+          </div>
 
+          {/* CENTER: Primary Navigation */}
+          <nav
+            aria-label="Primary navigation"
+            className="hidden items-center gap-0.5 md:flex"
+          >
+            {CENTER_NAV.map((item) => {
+              const Icon = item.icon;
+              const active = activeNavRoute === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    setRoute(item.id);
+                  }}
+                  aria-current={active ? "page" : undefined}
+                  title={`${item.label} (G then ${item.shortcut})`}
+                  className={cn(
+                    "relative flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] px-2.5 text-[12.5px] transition-colors cursor-pointer whitespace-nowrap",
+                    active
+                      ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  <span>{item.label}</span>
+                  {item.id === "agents" && workingAgents > 0 && (
+                    <span className="ml-0.5 font-mono text-[10px] text-[var(--text-primary)]">
+                      {workingAgents}
+                    </span>
+                  )}
+                  {active && (
+                    <motion.span
+                      layoutId="alpha-header-pill"
+                      transition={reduced ? { duration: 0 } : { duration: 0.18, ease: EASE }}
+                      aria-hidden="true"
+                      className="absolute inset-x-2.5 bottom-0 h-[1.5px] rounded-full bg-[var(--text-primary)]"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* RIGHT: Status, Model, Voice/Command Bar, Search, Theme, Notifs, Settings, Inspector */}
+          <div className="flex shrink-0 items-center gap-1">
             {waitingApproval && (
-              <button type="button" onClick={() => setRoute("vision")} className="cursor-pointer">
-                <StatusBadge tone="warning">Approval pending</StatusBadge>
+              <button
+                type="button"
+                onClick={() => setRoute("vision")}
+                className="hidden sm:inline-flex cursor-pointer"
+              >
+                <StatusBadge tone="warning">Approval</StatusBadge>
               </button>
             )}
 
-            {/* Clickable Connection Diagnostics Trigger */}
+            {activeExecution && (
+              <span
+                className="hidden items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono text-[10.5px] text-[var(--text-primary)] xl:inline-flex"
+                title={activeExecution.stage_label}
+              >
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--text-primary)]" aria-hidden="true" />
+                Running
+              </span>
+            )}
+
             {overview?.connection !== "connected" && (
               <div className="relative">
                 <button
@@ -591,26 +486,27 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   onClick={() => setOpenMenu((m) => (m === "conn" ? null : "conn"))}
                   aria-expanded={openMenu === "conn"}
                   aria-label="Connection diagnostics"
-                  className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--radius-sm)] px-1.5 font-mono text-[10.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <WifiOff className="h-3 w-3" aria-hidden="true" />
-                  <span>{overview?.connection === "degraded" ? "Degraded" : "Offline"}</span>
+                  <span className="hidden lg:inline">
+                    {overview?.connection === "degraded" ? "Degraded" : "Offline"}
+                  </span>
                 </button>
-
                 {openMenu === "conn" && (
                   <>
                     <div className="fixed inset-0 z-30" onClick={() => setOpenMenu(null)} aria-hidden="true" />
                     <div
                       role="dialog"
                       aria-label="Connection diagnostics"
-                      className="absolute left-0 top-8 z-40 w-80 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-4"
+                      className="absolute right-0 top-9 z-50 w-80 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-4"
                       style={{ boxShadow: "var(--shadow-lg)" }}
                     >
                       <div className="mb-2.5 flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
                         <span className="text-[12.5px] font-medium text-[var(--text-primary)]">
                           Connection diagnostics
                         </span>
-                        <StatusBadge tone="neutral">Offline</StatusBadge>
+                        <StatusBadge tone="neutral">{overview?.connection ?? "offline"}</StatusBadge>
                       </div>
                       <dl className="space-y-1.5 text-[11.5px]">
                         <div className="flex justify-between gap-2">
@@ -623,12 +519,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                           <dt className="text-[var(--text-secondary)]">Alpha home</dt>
                           <dd className="truncate font-mono text-[var(--text-primary)]">
                             {overview?.alpha_home_path ?? "~/.alpha"}
-                          </dd>
-                        </div>
-                        <div className="flex justify-between gap-2">
-                          <dt className="text-[var(--text-secondary)]">Vision bind</dt>
-                          <dd className="font-mono text-[var(--text-primary)]">
-                            {overview?.vision_bind ?? "127.0.0.1:8791"}
                           </dd>
                         </div>
                       </dl>
@@ -663,53 +553,26 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 )}
               </div>
             )}
-          </div>
 
-          {/* Center Command Trigger */}
-          <button
-            type="button"
-            onClick={() => {
-              setOpenMenu(null);
-              setCommandPaletteOpen(true);
-            }}
-            className="hidden md:flex h-7 w-full max-w-[300px] items-center justify-between gap-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-[12px] text-[var(--text-tertiary)] hover:border-[var(--border)] hover:text-[var(--text-secondary)] transition-colors cursor-pointer"
-            aria-label="Open command search"
-          >
-            <span className="flex items-center gap-2 truncate">
-              <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
-              <span>Jump or search…</span>
-            </span>
-            <span className="flex items-center gap-0.5 shrink-0">
-              <Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd>
-              <Kbd>K</Kbd>
-            </span>
-          </button>
-
-          {/* Right Controls */}
-          <div className="flex items-center gap-1 shrink-0">
-            {/* Provider Selector Popover */}
+            {/* Model Selector Popover */}
             <div className="relative hidden lg:block">
               <button
                 type="button"
                 onClick={() => setOpenMenu((m) => (m === "provider" ? null : "provider"))}
                 aria-expanded={openMenu === "provider"}
                 aria-label="Models and providers"
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--radius-sm)] px-2 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+                className="inline-flex h-7 max-w-[140px] items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-[10.5px] text-[var(--text-secondary)] hover:border-[var(--border)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
               >
                 <span
                   aria-hidden="true"
                   className={cn(
-                    "h-[5px] w-[5px] rounded-full",
+                    "h-[5px] w-[5px] shrink-0 rounded-full",
                     (overview?.configured_providers_count ?? 0) > 0
                       ? "bg-[var(--success)]"
                       : "bg-[var(--text-tertiary)]"
                   )}
                 />
-                <span>
-                  {(overview?.configured_providers_count ?? 0) > 0
-                    ? `${overview?.configured_providers_count} ready`
-                    : "no provider"}
-                </span>
+                <span className="truncate">{currentModelLabel}</span>
               </button>
 
               {openMenu === "provider" && (
@@ -718,28 +581,28 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <div
                     role="dialog"
                     aria-label="Provider availability"
-                    className="absolute right-0 top-9 z-40 w-72 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-3"
+                    className="absolute right-0 top-9 z-50 w-72 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-3"
                     style={{ boxShadow: "var(--shadow-lg)" }}
                   >
                     <div className="mb-2 flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
-                      <span className="text-[12px] font-medium text-[var(--text-primary)]">Providers</span>
+                      <span className="text-[12px] font-medium text-[var(--text-primary)]">Models & providers</span>
                       <button
                         type="button"
                         onClick={() => {
                           setOpenMenu(null);
                           openSettingsSection("providers");
                         }}
-                        className="text-[11.5px] text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
+                        className="text-[11.5px] text-[var(--text-primary)] underline underline-offset-4 cursor-pointer"
                       >
                         Manage
                       </button>
                     </div>
                     {providers.length === 0 ? (
                       <p className="py-3 text-[12px] text-[var(--text-tertiary)]">
-                        Connect through the Tauri desktop shell to detect configured API keys and local models.
+                        Connect through the Tauri desktop shell to detect configured providers and models.
                       </p>
                     ) : (
-                      <ul className="space-y-0.5">
+                      <ul className="max-h-60 space-y-0.5 overflow-y-auto">
                         {providers.map((p) => {
                           const available = p.configured || p.local;
                           return (
@@ -770,7 +633,33 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
-            {/* Theme Switcher Popover (Dark / Light / System) */}
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMenu(null);
+                setCommandPaletteOpen(true);
+              }}
+              aria-label="Open command search"
+              title={`Search & commands (${isMac ? "⌘" : "Ctrl"}+K)`}
+              className="flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setOpenMenu(null);
+                toggleCommandBar();
+              }}
+              aria-label="Toggle floating voice and command bar"
+              title={`Floating command bar (${isMac ? "⌘" : "Ctrl"}+Shift+Space)`}
+              className="hidden h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer sm:flex"
+            >
+              <Mic className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            {/* Theme Switcher */}
             <div className="relative">
               <button
                 type="button"
@@ -786,14 +675,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   <Moon className="h-3.5 w-3.5" aria-hidden="true" />
                 )}
               </button>
-
               {openMenu === "theme" && (
                 <>
                   <div className="fixed inset-0 z-30" onClick={() => setOpenMenu(null)} aria-hidden="true" />
                   <div
                     role="menu"
                     aria-label="Select theme"
-                    className="absolute right-0 top-9 z-40 w-36 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-1"
+                    className="absolute right-0 top-9 z-50 w-36 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-1"
                     style={{ boxShadow: "var(--shadow-lg)" }}
                   >
                     {(
@@ -821,7 +709,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                             <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                             {opt.label}
                           </span>
-                          {active && <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent)]" aria-hidden="true" />}
+                          {active && <Check className="h-3 w-3 text-[var(--text-primary)]" aria-hidden="true" />}
                         </button>
                       );
                     })}
@@ -830,7 +718,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               )}
             </div>
 
-            {/* Notifications Popover */}
+            {/* Notifications */}
             <div className="relative">
               <button
                 type="button"
@@ -845,19 +733,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                     aria-hidden="true"
                     className={cn(
                       "absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full",
-                      waitingApproval ? "bg-[var(--warning)]" : "bg-[var(--accent)]"
+                      waitingApproval ? "bg-[var(--warning)]" : "bg-[var(--text-primary)]"
                     )}
                   />
                 )}
               </button>
-
               {openMenu === "notif" && (
                 <>
                   <div className="fixed inset-0 z-30" onClick={() => setOpenMenu(null)} aria-hidden="true" />
                   <div
                     role="dialog"
                     aria-label="Notifications"
-                    className="absolute right-0 top-9 z-40 w-80 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-3"
+                    className="absolute right-0 top-9 z-50 w-80 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] p-3"
                     style={{ boxShadow: "var(--shadow-lg)" }}
                   >
                     <div className="mb-2 flex items-center justify-between border-b border-[var(--border-subtle)] pb-2">
@@ -866,20 +753,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                       </span>
                       <div className="flex items-center gap-2.5 text-[11px]">
                         {unreadCount > 0 && (
-                          <button
-                            type="button"
-                            onClick={markAllActivityRead}
-                            className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
+                          <button type="button" onClick={markAllActivityRead} className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer">
                             Mark read
                           </button>
                         )}
                         {recentNotifs.length > 0 && (
-                          <button
-                            type="button"
-                            onClick={() => void clearAllActivity()}
-                            className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                          >
+                          <button type="button" onClick={() => void clearAllActivity()} className="text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer">
                             Clear
                           </button>
                         )}
@@ -889,7 +768,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                             setOpenMenu(null);
                             setRoute("activity");
                           }}
-                          className="text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
+                          className="text-[var(--text-primary)] underline underline-offset-4 cursor-pointer"
                         >
                           All
                         </button>
@@ -921,7 +800,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                                   aria-hidden="true"
                                   className={cn(
                                     "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-                                    unread ? "bg-[var(--accent)]" : "bg-transparent"
+                                    unread ? "bg-[var(--text-primary)]" : "bg-transparent"
                                   )}
                                 />
                                 <span className="min-w-0 flex-1">
@@ -957,14 +836,32 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
             <button
               type="button"
+              onClick={() => {
+                setOpenMenu(null);
+                setRoute("settings");
+              }}
+              aria-label="Settings"
+              title="Settings (G then S)"
+              className={cn(
+                "flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] transition-colors cursor-pointer",
+                route === "settings"
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <Settings className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+
+            <button
+              type="button"
               onClick={toggleInspector}
               aria-label={inspectorOpen ? "Close inspector" : "Open inspector"}
               aria-expanded={inspectorOpen}
               title={`Toggle inspector (${isMac ? "⌘" : "Ctrl"}+I)`}
               className={cn(
-                "flex h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] transition-colors cursor-pointer",
+                "hidden h-7 w-7 items-center justify-center rounded-[var(--radius-sm)] transition-colors cursor-pointer lg:flex",
                 inspectorOpen
-                  ? "bg-[var(--bg-elevated)] text-[var(--accent)]"
+                  ? "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
                   : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
               )}
             >
@@ -972,180 +869,249 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
         </header>
+      </div>
 
-        {/* Main Workspace + Dynamic Contextual Inspector */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
-          <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden">
-            {children}
-          </main>
+      {/* Body Row: Optional Collapsible Workspace Rail + Main Canvas + Inspector */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <AnimatePresence initial={false}>
+          {railOpen && (
+            <motion.aside
+              aria-label="Workspaces rail"
+              initial={reduced ? false : { width: 0, opacity: 0 }}
+              animate={{ width: 224, opacity: 1 }}
+              exit={reduced ? undefined : { width: 0, opacity: 0 }}
+              transition={{ duration: 0.18, ease: EASE }}
+              className="hidden shrink-0 overflow-hidden border-r border-[var(--border)] bg-[var(--bg-sidebar)] sm:flex sm:flex-col"
+            >
+              <div className="flex h-full w-[224px] flex-col p-3">
+                <div className="mb-2 flex items-center justify-between px-1">
+                  <span className="type-eyebrow">Workspaces</span>
+                  <button
+                    type="button"
+                    onClick={() => requestProjectsModal("create")}
+                    aria-label="Create workspace"
+                    className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                {activeWorkspaces.length === 0 ? (
+                  <p className="px-1 py-3 text-[12px] text-[var(--text-tertiary)]">
+                    No workspaces added yet.
+                  </p>
+                ) : (
+                  <ul className="flex-1 space-y-0.5 overflow-y-auto">
+                    {activeWorkspaces.map((p) => (
+                      <li key={p.id}>
+                        <button
+                          type="button"
+                          onClick={() => openProject(p.id)}
+                          className={cn(
+                            "flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2 py-1.5 text-left text-[12.5px] transition-colors cursor-pointer",
+                            p.id === activeProjectId
+                              ? "bg-[var(--bg-elevated)] font-medium text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+                          )}
+                        >
+                          <span className="truncate">{p.name}</span>
+                          {p.branch && (
+                            <span className="shrink-0 font-mono text-[10px] text-[var(--text-tertiary)]">
+                              {p.branch}
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                <div className="mt-2 space-y-1 border-t border-[var(--border-subtle)] pt-2">
+                  <button
+                    type="button"
+                    onClick={() => requestProjectsModal("import")}
+                    className="flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Import repository
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoute("memory")}
+                    className="flex w-full items-center justify-between rounded-[var(--radius-xs)] px-2 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>Memory</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoute("product")}
+                    className="flex w-full items-center justify-between rounded-[var(--radius-xs)] px-2 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>Product</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRoute("activity")}
+                    className="flex w-full items-center justify-between rounded-[var(--radius-xs)] px-2 py-1.5 text-[12px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <span>Activity</span>
+                  </button>
+                </div>
+              </div>
+            </motion.aside>
+          )}
+        </AnimatePresence>
 
-          <AnimatePresence initial={false}>
-            {inspectorOpen && (
-              <motion.aside
-                aria-label="Context inspector"
-                initial={reduced ? false : { width: 0, opacity: 0 }}
-                animate={{ width: 304, opacity: 1 }}
-                exit={reduced ? undefined : { width: 0, opacity: 0 }}
-                transition={{ duration: 0.2, ease: EASE }}
-                className="hidden shrink-0 overflow-hidden border-l border-[var(--border)] bg-[var(--bg-sidebar)] lg:flex lg:flex-col"
-              >
-                <div className="w-[304px] flex-1 overflow-y-auto px-5 py-5">
-                  <div className="mb-4 flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
-                    <span className="type-eyebrow">Inspector</span>
-                    <button
-                      type="button"
-                      onClick={toggleInspector}
-                      aria-label="Close inspector"
-                      className="rounded-[var(--radius-xs)] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  </div>
+        <main className="min-w-0 flex-1 overflow-y-auto overflow-x-hidden pb-14 md:pb-0">
+          {children}
+        </main>
 
-                  {selectedAgent && (
-                    <InspectorSection title="Selected agent" defaultOpen>
-                      <div className="space-y-1.5 text-[12px]">
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-medium text-[var(--text-primary)]">{selectedAgent.label}</span>
-                          <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{selectedAgent.status}</span>
-                        </div>
-                        <p className="text-[11.5px] text-[var(--text-secondary)]">
-                          {selectedAgent.assigned_task ?? "No task assigned"}
-                        </p>
-                        <div className="flex items-center justify-between gap-2 pt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                          <span className="truncate">{selectedAgent.id}</span>
-                          <CopyMetaButton value={selectedAgent.id} label="agent ID" />
-                        </div>
+        <AnimatePresence initial={false}>
+          {inspectorOpen && (
+            <motion.aside
+              aria-label="Context inspector"
+              initial={reduced ? false : { width: 0, opacity: 0 }}
+              animate={{ width: 304, opacity: 1 }}
+              exit={reduced ? undefined : { width: 0, opacity: 0 }}
+              transition={{ duration: 0.2, ease: EASE }}
+              className="hidden shrink-0 overflow-hidden border-l border-[var(--border)] bg-[var(--bg-sidebar)] lg:flex lg:flex-col"
+            >
+              <div className="w-[304px] flex-1 overflow-y-auto px-5 py-5">
+                <div className="mb-4 flex items-center justify-between border-b border-[var(--border-subtle)] pb-3">
+                  <span className="type-eyebrow">Inspector</span>
+                  <button
+                    type="button"
+                    onClick={toggleInspector}
+                    aria-label="Close inspector"
+                    className="rounded-[var(--radius-xs)] p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+
+                {selectedAgent && (
+                  <InspectorSection title="Selected agent" defaultOpen>
+                    <div className="space-y-1.5 text-[12px]">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate font-medium text-[var(--text-primary)]">{selectedAgent.label}</span>
+                        <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{selectedAgent.status}</span>
                       </div>
-                    </InspectorSection>
-                  )}
+                      <p className="text-[11.5px] text-[var(--text-secondary)]">
+                        {selectedAgent.assigned_task ?? "No task assigned"}
+                      </p>
+                      <div className="flex items-center justify-between gap-2 pt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                        <span className="truncate">{selectedAgent.id}</span>
+                        <CopyMetaButton value={selectedAgent.id} label="agent ID" />
+                      </div>
+                    </div>
+                  </InspectorSection>
+                )}
 
-                  {vision?.pending_approval && (
-                    <InspectorSection title="Approvals" count={1} defaultOpen>
-                      <p className="text-[12px] text-[var(--text-primary)]">
-                        {vision.pending_approval.action_summary}
+                <InspectorSection title="Runtime" defaultOpen>
+                  <dl className="space-y-2 text-[12px]">
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-[var(--text-secondary)]">Connection</dt>
+                      <dd className="font-mono text-[11px] text-[var(--text-primary)]">
+                        {overview?.connection ?? "offline"}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-[var(--text-secondary)]">Providers</dt>
+                      <dd className="font-mono text-[11px] text-[var(--text-primary)]">
+                        {overview?.configured_providers_count ?? 0}
+                      </dd>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="shrink-0 whitespace-nowrap text-[var(--text-secondary)]">Alpha home</dt>
+                      <dd className="flex min-w-0 items-center gap-1">
+                        <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">
+                          {overview?.alpha_home_path ?? "~/.alpha"}
+                        </span>
+                        <CopyMetaButton value={overview?.alpha_home_path ?? "~/.alpha"} label="Alpha home path" />
+                      </dd>
+                    </div>
+                  </dl>
+                </InspectorSection>
+
+                <InspectorSection title="Workspace" defaultOpen>
+                  {activeProject ? (
+                    <div className="space-y-1.5 text-[12px]">
+                      <p className="font-medium text-[var(--text-primary)]">{activeProject.name}</p>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                          {activeProject.path}
+                        </span>
+                        <CopyMetaButton value={activeProject.path} label="workspace path" />
+                      </div>
+                      <p className="font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                        {activeProject.branch ?? "no branch"} · {formatRelativeTime(activeProject.last_activity)}
                       </p>
                       <button
                         type="button"
-                        onClick={() => setRoute("vision")}
-                        className="mt-2 text-[11.5px] text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
+                        onClick={() => setRoute("workspace")}
+                        className="mt-1 inline-block text-[11.5px] text-[var(--text-primary)] underline underline-offset-4 cursor-pointer"
                       >
-                        Review in Vision
+                        Open workspace
                       </button>
-                    </InspectorSection>
+                    </div>
+                  ) : (
+                    <p className="text-[12px] text-[var(--text-tertiary)]">No project selected.</p>
                   )}
+                </InspectorSection>
 
-                  <InspectorSection title="Runtime" defaultOpen>
-                    <dl className="space-y-2 text-[12px]">
-                      <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--text-secondary)]">Connection</dt>
-                        <dd className="font-mono text-[11px] text-[var(--text-primary)]">
-                          {overview?.connection ?? "offline"}
-                        </dd>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--text-secondary)]">Providers</dt>
-                        <dd className="font-mono text-[11px] text-[var(--text-primary)]">
-                          {overview?.configured_providers_count ?? 0}
-                        </dd>
-                      </div>
-                      <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--text-secondary)]">Daemons</dt>
-                        <dd className="font-mono text-[11px] text-[var(--text-primary)]">
-                          {overview?.active_servers.filter((s) => s.alive).length ?? 0}
-                        </dd>
-                      </div>
-                      {overview?.available_memory_gb != null && (
-                        <div className="flex items-center justify-between gap-2">
-                          <dt className="text-[var(--text-secondary)]">Memory free</dt>
-                          <dd className="font-mono text-[11px] text-[var(--text-primary)]">
-                            {overview.available_memory_gb.toFixed(1)} GB
-                          </dd>
-                        </div>
-                      )}
-                      <div className="flex items-center justify-between gap-2">
-                        <dt className="shrink-0 whitespace-nowrap text-[var(--text-secondary)]">Alpha home</dt>
-                        <dd className="flex min-w-0 items-center gap-1">
-                          <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">
-                            {overview?.alpha_home_path ?? "~/.alpha"}
-                          </span>
-                          <CopyMetaButton value={overview?.alpha_home_path ?? "~/.alpha"} label="Alpha home path" />
-                        </dd>
-                      </div>
-                    </dl>
-                  </InspectorSection>
-
-                  <InspectorSection title="Workspace" defaultOpen>
-                    {activeProject ? (
-                      <div className="space-y-1.5 text-[12px]">
-                        <p className="font-medium text-[var(--text-primary)]">{activeProject.name}</p>
-                        <div className="flex items-center justify-between gap-1.5">
-                          <span className="truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                            {activeProject.path}
-                          </span>
-                          <CopyMetaButton value={activeProject.path} label="workspace path" />
-                        </div>
-                        <p className="font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                          {activeProject.branch ?? "no branch"} · {formatRelativeTime(activeProject.last_activity)}
-                        </p>
-                        <button
-                          type="button"
-                          onClick={() => setRoute("workspace")}
-                          className="mt-1 inline-block text-[11.5px] text-[var(--text-primary)] underline decoration-[var(--accent)] underline-offset-4 cursor-pointer"
-                        >
-                          Open workspace
-                        </button>
-                      </div>
-                    ) : (
-                      <p className="text-[12px] text-[var(--text-tertiary)]">No project selected.</p>
-                    )}
-                  </InspectorSection>
-
-                  <InspectorSection title="Agents" count={activeAgents.length} defaultOpen={activeAgents.length > 0}>
-                    {activeAgents.length === 0 ? (
-                      <p className="text-[12px] text-[var(--text-tertiary)]">Idle — no active sessions.</p>
-                    ) : (
-                      <ul className="space-y-2">
-                        {activeAgents.slice(0, 5).map((a) => (
-                          <li key={a.id} className="flex items-center justify-between gap-2 text-[12px]">
-                            <span className="truncate text-[var(--text-primary)]">{a.label}</span>
-                            <span className="font-mono text-[10.5px] text-[var(--text-tertiary)]">{a.status}</span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
-                  </InspectorSection>
-
-                  <InspectorSection title="Shortcuts" defaultOpen={false}>
-                    <dl className="space-y-2 text-[12px] text-[var(--text-secondary)]">
-                      <div className="flex items-center justify-between">
-                        <dt>Command palette</dt>
-                        <dd className="flex gap-1"><Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd><Kbd>K</Kbd></dd>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <dt>Toggle sidebar</dt>
-                        <dd className="flex gap-1"><Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd><Kbd>B</Kbd></dd>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <dt>Toggle inspector</dt>
-                        <dd className="flex gap-1"><Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd><Kbd>I</Kbd></dd>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <dt>Submit prompt</dt>
-                        <dd><Kbd>↵</Kbd></dd>
-                      </div>
-                      <div className="flex items-center justify-between">
-                        <dt>New line</dt>
-                        <dd className="flex gap-1"><Kbd>Shift</Kbd><Kbd>↵</Kbd></dd>
-                      </div>
-                    </dl>
-                  </InspectorSection>
-                </div>
-              </motion.aside>
-            )}
-          </AnimatePresence>
-        </div>
+                <InspectorSection title="Shortcuts" defaultOpen={false}>
+                  <dl className="space-y-2 text-[12px] text-[var(--text-secondary)]">
+                    <div className="flex items-center justify-between">
+                      <dt>Floating command bar</dt>
+                      <dd className="flex gap-1"><Kbd>Ctrl</Kbd><Kbd>⇧</Kbd><Kbd>Space</Kbd></dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt>Push-to-Talk voice</dt>
+                      <dd className="flex gap-1"><Kbd>Ctrl</Kbd><Kbd>Alt</Kbd><Kbd>Space</Kbd></dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt>Command palette</dt>
+                      <dd className="flex gap-1"><Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd><Kbd>K</Kbd></dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt>Workspaces rail</dt>
+                      <dd className="flex gap-1"><Kbd>{isMac ? "⌘" : "Ctrl"}</Kbd><Kbd>B</Kbd></dd>
+                    </div>
+                    <div className="flex items-center justify-between">
+                      <dt>Emergency stop</dt>
+                      <dd><Kbd>Esc</Kbd></dd>
+                    </div>
+                  </dl>
+                </InspectorSection>
+              </div>
+            </motion.aside>
+          )}
+        </AnimatePresence>
       </div>
+
+      {/* Compact / Mobile Bottom Nav (< 768px) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="fixed inset-x-0 bottom-0 z-30 flex h-12 items-center justify-around border-t border-[var(--border)] bg-[var(--bg-sidebar)] md:hidden"
+      >
+        {[...CENTER_NAV, { id: "settings" as AppRoute, label: "Settings", icon: Settings, shortcut: "S" }].map((item) => {
+          const Icon = item.icon;
+          const active = activeNavRoute === item.id;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setRoute(item.id)}
+              aria-current={active ? "page" : undefined}
+              className={cn(
+                "flex flex-col items-center gap-0.5 px-2 py-1 text-[10px] cursor-pointer",
+                active ? "font-medium text-[var(--text-primary)]" : "text-[var(--text-tertiary)]"
+              )}
+            >
+              <Icon className="h-4 w-4" aria-hidden="true" />
+              <span>{item.label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 }

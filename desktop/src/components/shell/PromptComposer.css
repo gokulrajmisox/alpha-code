@@ -1,17 +1,16 @@
-/* ALPHA CODE — Prompt Composer Layout & Portal Popovers */
+/* ALPHA CODE — Monochrome Chat Composer (Codex / Claude Code inspired) */
 
 .alpha-composer-shell {
   position: relative;
   flex-shrink: 0;
   width: 100%;
-  padding: 10px 24px 14px;
+  padding: 10px 20px 14px;
   background: var(--bg-app);
-  border-top: 1px solid transparent;
 }
 
 @media (min-width: 768px) {
   .alpha-composer-shell {
-    padding: 10px 40px 16px;
+    padding: 10px 36px 16px;
   }
 }
 
@@ -27,7 +26,7 @@
   flex-direction: column;
   width: 100%;
   background: var(--bg-composer);
-  border-radius: var(--radius-xl);
+  border-radius: 16px;
   box-shadow: var(--shadow-composer);
   transition: box-shadow 180ms var(--ease-out-quint), background-color 180ms var(--ease-out-quint);
   overflow: hidden;
@@ -38,7 +37,7 @@
 }
 
 .alpha-composer-card[data-dragging="true"] {
-  outline: 2px dashed var(--accent);
+  outline: 1.5px dashed var(--text-primary);
   outline-offset: 2px;
 }
 
@@ -47,6 +46,34 @@
   flex-wrap: wrap;
   gap: 6px;
   padding: 12px 14px 0;
+}
+
+.alpha-composer-voice-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 10px 14px 0;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-surface);
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.alpha-voice-bars {
+  display: inline-flex;
+  align-items: center;
+  gap: 2.5px;
+  height: 16px;
+}
+
+.alpha-voice-bar {
+  width: 2.5px;
+  border-radius: 999px;
+  background: var(--text-primary);
+  transition: height 90ms linear;
 }
 
 .alpha-composer-error {
@@ -65,8 +92,8 @@
 .alpha-composer-textarea {
   display: block;
   width: 100%;
-  min-height: 52px;
-  max-height: 200px;
+  min-height: 54px;
+  max-height: 210px;
   padding: 0;
   margin: 0;
   border: 0;
@@ -75,7 +102,7 @@
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 14.5px;
-  line-height: 1.52;
+  line-height: 1.54;
   letter-spacing: -0.011em;
   overflow-y: auto;
 }
@@ -121,9 +148,9 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   padding: 0 8px;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   border: 1px solid transparent;
   background: transparent;
   color: var(--text-secondary);
@@ -132,7 +159,7 @@
   font-weight: 400;
   line-height: 1;
   white-space: nowrap;
-  max-width: 170px;
+  max-width: 168px;
   min-width: 0;
   cursor: pointer;
   transition: background-color 140ms var(--ease-out-quint), color 140ms var(--ease-out-quint), border-color 140ms var(--ease-out-quint);
@@ -151,11 +178,11 @@
 }
 
 .alpha-composer-trigger:active {
-  transform: scale(0.985);
+  transform: scale(0.97);
 }
 
 .alpha-composer-trigger--icon {
-  width: 28px;
+  width: 30px;
   padding: 0;
   flex-shrink: 0;
 }
@@ -167,7 +194,7 @@
 
 .alpha-composer-divider {
   width: 1px;
-  height: 14px;
+  height: 16px;
   background: var(--border-subtle);
   flex-shrink: 0;
   margin: 0 2px;
@@ -180,30 +207,26 @@
   gap: 12px;
   padding: 6px 4px 0;
   font-family: var(--font-mono);
-  font-size: 11px;
+  font-size: 10.5px;
   line-height: 1.35;
   color: var(--text-tertiary);
 }
 
+/* Monochrome circular Send & Stop buttons */
 .alpha-composer-run {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 12px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border-radius: 999px;
   border: 1px solid transparent;
   background: var(--accent);
   color: var(--accent-ink);
-  font-family: var(--font-sans);
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1;
-  white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms var(--ease-out-quint), transform 120ms var(--ease-out-quint);
+  transition: background-color 140ms var(--ease-out-quint), transform 120ms var(--ease-out-quint), opacity 140ms ease;
 }
 
 .alpha-composer-run:hover:not(:disabled) {
@@ -211,7 +234,7 @@
 }
 
 .alpha-composer-run:active:not(:disabled) {
-  transform: scale(0.97);
+  transform: scale(0.94);
 }
 
 .alpha-composer-run:disabled {
@@ -226,11 +249,11 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
-  height: 28px;
+  height: 30px;
   padding: 0 11px;
   border-radius: 999px;
   border: 1px solid var(--border-strong);
-  background: var(--bg-elevated);
+  background: var(--bg-active);
   color: var(--text-primary);
   font-family: var(--font-sans);
   font-size: 12px;
@@ -239,11 +262,12 @@
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms var(--ease-out-quint);
+  transition: background-color 140ms var(--ease-out-quint), transform 120ms var(--ease-out-quint);
 }
 
 .alpha-composer-stop:hover {
-  background: var(--bg-active);
+  background: var(--text-primary);
+  color: var(--text-inverse);
 }
 
 .alpha-composer-popover-backdrop {
@@ -264,8 +288,8 @@
   overflow: hidden;
 }
 
-/* Narrow-window safety: keep Run accessible and prevent overlap */
-@media (max-width: 900px) {
+/* Compact window safety */
+@media (max-width: 780px) {
   .alpha-composer-toolbar {
     flex-wrap: wrap;
     row-gap: 6px;
@@ -280,7 +304,7 @@
     flex-wrap: wrap;
   }
   .alpha-composer-trigger {
-    max-width: 150px;
+    max-width: 145px;
   }
 }
 
@@ -288,7 +312,8 @@
   .alpha-composer-card,
   .alpha-composer-trigger,
   .alpha-composer-run,
-  .alpha-composer-stop {
+  .alpha-composer-stop,
+  .alpha-voice-bar {
     transition: none !important;
   }
 }

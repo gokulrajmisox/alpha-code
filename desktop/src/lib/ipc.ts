@@ -307,6 +307,180 @@ export const alphaIpc = {
     return invoke<ProviderProbeResult>("probe_provider_endpoint", { providerId });
   },
 
+  async discoverProviderModels(providerId: string): Promise<import("./types").ModelDiscoveryResult> {
+    requireTauri();
+    return invoke("discover_provider_models", { providerId });
+  },
+
+  // --- EMBEDDED ALPHA VISION & FLOATING COMMAND BAR ---
+  async visionListMonitors(): Promise<import("./types").VisionMonitorInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_list_monitors");
+  },
+
+  async visionCaptureGated(
+    monitorId?: string | null,
+    force = false
+  ): Promise<import("./types").GatedCaptureReply> {
+    requireTauri();
+    return invoke("vision_capture_gated", {
+      monitorId: monitorId ?? null,
+      force,
+    });
+  },
+
+  async visionEmbeddedStatus(): Promise<Record<string, unknown> | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("vision_embedded_status");
+  },
+
+  async visionRunMode(
+    mode: import("./types").VisionExecutionMode,
+    objective: string,
+    monitorId?: string | null,
+    targetApp?: string | null,
+    actions?: Record<string, unknown>[]
+  ): Promise<import("./types").VisionModeResult> {
+    requireTauri();
+    return invoke("vision_run_mode", {
+      mode,
+      objective,
+      monitorId: monitorId ?? null,
+      targetApp: targetApp ?? null,
+      actions: actions ?? null,
+    });
+  },
+
+  async visionApprovePlan(
+    taskId: string,
+    monitorId?: string | null
+  ): Promise<import("./types").VisionModeResult> {
+    requireTauri();
+    return invoke("vision_approve_plan", { taskId, monitorId: monitorId ?? null });
+  },
+
+  async visionTakeControl(reason?: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("vision_take_control", { reason: reason ?? null });
+  },
+
+  async visionEmbeddedAction(
+    action: "pause" | "resume" | "stop" | "emergency_stop" | "reset" | "deny",
+    reason?: string
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("vision_embedded_action", { action, reason: reason ?? null });
+  },
+
+  async visionEmbeddedConfirm(ticketId: number, approved: boolean): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("vision_embedded_confirm", { ticketId, approved });
+  },
+
+  async visionEmbeddedSetProfile(profile: "read_only" | "approval_required" | "trusted"): Promise<string> {
+    requireTauri();
+    return invoke("vision_embedded_set_profile", { profile });
+  },
+
+  async toggleCommandBar(): Promise<boolean> {
+    requireTauri();
+    return invoke("toggle_command_bar");
+  },
+
+  async getCommandBarPosition(): Promise<import("./types").CommandBarPosition | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("get_command_bar_position");
+  },
+
+  async setCommandBarPosition(x: number, y: number): Promise<import("./types").CommandBarPosition> {
+    requireTauri();
+    return invoke("set_command_bar_position", { x, y });
+  },
+
+  // --- UNIFIED LOCAL-FIRST VOICE ENGINE ---
+  async voiceGetStatus(): Promise<import("./types").VoiceStatus | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("voice_get_status");
+  },
+
+  async voiceGetSettings(): Promise<import("./types").VoiceSettings | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("voice_get_settings");
+  },
+
+  async voiceSaveSettings(
+    settings: import("./types").VoiceSettings
+  ): Promise<import("./types").VoiceSettings> {
+    requireTauri();
+    return invoke("voice_save_settings", { settings });
+  },
+
+  async voiceListDevices(): Promise<import("./types").VoiceDeviceInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("voice_list_devices");
+  },
+
+  async voiceListVoices(): Promise<import("./types").VoiceTtsVoice[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("voice_list_voices");
+  },
+
+  async voiceStartRecording(): Promise<import("./types").VoiceStatus> {
+    requireTauri();
+    return invoke("voice_start_recording");
+  },
+
+  async voiceStopRecording(): Promise<import("./types").VoiceStopResult> {
+    requireTauri();
+    return invoke("voice_stop_recording");
+  },
+
+  async voiceCancelRecording(): Promise<import("./types").VoiceStatus> {
+    requireTauri();
+    return invoke("voice_cancel_recording");
+  },
+
+  async voiceProcessTranscript(
+    transcript: string,
+    visionMode?: string,
+    speakReply = false
+  ): Promise<import("./types").VoiceCommandOutcome> {
+    requireTauri();
+    return invoke("voice_process_transcript", {
+      transcript,
+      visionMode: visionMode ?? null,
+      speakReply,
+    });
+  },
+
+  async voiceSpeak(text: string): Promise<boolean> {
+    requireTauri();
+    return invoke("voice_speak", { text });
+  },
+
+  async voiceStopSpeaking(): Promise<import("./types").VoiceStatus> {
+    requireTauri();
+    return invoke("voice_stop_speaking");
+  },
+
+  async voiceInterruptAll(): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("voice_interrupt_all");
+  },
+
+  async voiceSetHandsFree(enabled: boolean): Promise<import("./types").VoiceSettings> {
+    requireTauri();
+    return invoke("voice_set_hands_free", { enabled });
+  },
+
+  async voiceSetWakeWord(
+    enabled: boolean,
+    phrase?: string
+  ): Promise<import("./types").VoiceSettings> {
+    requireTauri();
+    return invoke("voice_set_wake_word", { enabled, phrase: phrase ?? null });
+  },
+
   async listAgentProfiles(): Promise<AgentRoleProfile[]> {
     if (!isTauriRuntime()) return [];
     return invoke<AgentRoleProfile[]>("list_agent_profiles");

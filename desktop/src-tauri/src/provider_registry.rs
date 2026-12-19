@@ -77,6 +77,30 @@ pub struct ProviderProbeResult {
     pub message: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DiscoveredModelInfo {
+    pub id: String,
+    pub name: String,
+    pub context_length: Option<usize>,
+    pub supports_vision: Option<bool>,
+    pub supports_tools: Option<bool>,
+    pub supports_streaming: Option<bool>,
+    pub pricing_input_per_m: Option<f64>,
+    pub pricing_output_per_m: Option<f64>,
+    pub inference_providers: Vec<String>,
+    pub owned_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ModelDiscoveryResult {
+    pub provider_id: String,
+    pub endpoint: String,
+    pub reachable: bool,
+    pub status_code: Option<u16>,
+    pub models: Vec<DiscoveredModelInfo>,
+    pub message: String,
+}
+
 struct BuiltinProviderSpec {
     id: &'static str,
     name: &'static str,
@@ -552,10 +576,264 @@ pub async fn probe_provider_endpoint(entry: &ProviderRegistryEntry) -> ProviderP
     }
 }
 
+/// Parse real live model discovery payloads from OpenAI-compatible `/v1/models`
+/// (including Hugging Face Inference Providers `router.huggingface.co/v1/models`),
+/// Anthropic/Gemini `/models`, or Ollama `/api/tags`. Never fabricates model IDs.
+pub fn parse_discovered_models_json(body: &Value) -> Vec<DiscoveredModelInfo> {
+    let mut out = Vec::new();
+    let arr = body
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| body.get("models").and_then(Value::as_array));
+    let Some(items) = arr else {
+        return out;
+    };
+
+    for item in items.iter().take(128) {
+        let id = item
+            .get("id")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("name").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(id) = id else {
+            continue;
+        };
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| item.get("displayName").and_then(Value::as_str))
+            .unwrap_or(id)
+            .to_string();
+
+        let owned_by = item
+            .get("owned_by")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        let context_length = item
+            .get("context_length")
+            .or_else(|| item.get("inputTokenLimit"))
+            .or_else(|| item.get("max_context_length"))
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .or_else(|| {
+                item.get("providers")
+                    .and_then(Value::as_array)
+                    .and_then(|ps| {
+                        ps.iter()
+                            .filter_map(|p| p.get("context_length").and_then(Value::as_u64))
+                            .max()
+                    })
+                    .map(|n| n as usize)
+            });
+
+        let mut supports_vision = None;
+        let mut supports_tools = None;
+        let mut supports_streaming = None;
+        let mut inference_providers = Vec::new();
+        let mut pricing_input_per_m = None;
+        let mut pricing_output_per_m = None;
+
+        // Hugging Face Router `architecture.input_modalities`
+        if let Some(mods) = item
+            .pointer("/architecture/input_modalities")
+            .and_then(Value::as_array)
+        {
+            supports_vision = Some(mods.iter().any(|m| {
+                m.as_str()
+                    .map(|s| s.eq_ignore_ascii_case("image") || s.eq_ignore_ascii_case("vision"))
+                    .unwrap_or(false)
+            }));
+        }
+        // OpenAI-compatible / Hugging Face `providers[]` metadata
+        if let Some(providers) = item.get("providers").and_then(Value::as_array) {
+            for p in providers {
+                if let Some(pname) = p.get("provider").and_then(Value::as_str) {
+                    inference_providers.push(pname.to_string());
+                }
+                if p.get("supports_tools").and_then(Value::as_bool) == Some(true) {
+                    supports_tools = Some(true);
+                } else if supports_tools.is_none() {
+                    if let Some(v) = p.get("supports_tools").and_then(Value::as_bool) {
+                        supports_tools = Some(v);
+                    }
+                }
+                if p.get("supports_structured_output").and_then(Value::as_bool).is_some()
+                    && supports_streaming.is_none()
+                {
+                    supports_streaming = Some(true);
+                }
+                if pricing_input_per_m.is_none() {
+                    pricing_input_per_m = p.pointer("/pricing/input").and_then(Value::as_f64);
+                }
+                if pricing_output_per_m.is_none() {
+                    pricing_output_per_m = p.pointer("/pricing/output").and_then(Value::as_f64);
+                }
+            }
+        }
+        if let Some(params) = item.get("supported_parameters").and_then(Value::as_array) {
+            if supports_tools.is_none() {
+                supports_tools = Some(params.iter().any(|p| p.as_str() == Some("tools")));
+            }
+        }
+        if pricing_input_per_m.is_none() {
+            pricing_input_per_m = item
+                .pointer("/pricing/input")
+                .or_else(|| item.pointer("/pricing/prompt"))
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+        }
+        if pricing_output_per_m.is_none() {
+            pricing_output_per_m = item
+                .pointer("/pricing/output")
+                .or_else(|| item.pointer("/pricing/completion"))
+                .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+        }
+        if item.get("details").is_some() && supports_streaming.is_none() {
+            // Ollama `/api/tags` models support streaming by default.
+            supports_streaming = Some(true);
+        }
+
+        out.push(DiscoveredModelInfo {
+            id: id.to_string(),
+            name,
+            context_length,
+            supports_vision,
+            supports_tools,
+            supports_streaming,
+            pricing_input_per_m,
+            pricing_output_per_m,
+            inference_providers,
+            owned_by,
+        });
+    }
+    out
+}
+
+/// Live model discovery against the configured provider endpoint.
+pub async fn discover_provider_models(entry: &ProviderRegistryEntry) -> ModelDiscoveryResult {
+    let url = if entry.protocol == "ollama_native" {
+        format!("{}/api/tags", entry.base_url.trim_end_matches('/'))
+    } else {
+        format!("{}/models", entry.base_url.trim_end_matches('/'))
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return ModelDiscoveryResult {
+                provider_id: entry.id.clone(),
+                endpoint: url,
+                reachable: false,
+                status_code: None,
+                models: Vec::new(),
+                message: format!("HTTP client error: {e}"),
+            };
+        }
+    };
+
+    let mut req = client.get(&url);
+    if !entry.local {
+        if let Some(key) = crate::secret_store::get_secret_from_keyring(&entry.env_var)
+            .or_else(|| std::env::var(&entry.env_var).ok().filter(|v| !v.trim().is_empty()))
+        {
+            if entry.protocol == "anthropic_messages" {
+                req = req.header("x-api-key", key).header("anthropic-version", "2023-06-01");
+            } else if entry.protocol == "gemini_native" {
+                req = req.header("x-goog-api-key", key);
+            } else {
+                req = req.bearer_auth(key);
+            }
+        }
+    }
+
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            return ModelDiscoveryResult {
+                provider_id: entry.id.clone(),
+                endpoint: url,
+                reachable: false,
+                status_code: None,
+                models: Vec::new(),
+                message: format!("Could not reach provider endpoint: {e}"),
+            };
+        }
+    };
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        return ModelDiscoveryResult {
+            provider_id: entry.id.clone(),
+            endpoint: url,
+            reachable: true,
+            status_code: Some(code),
+            models: Vec::new(),
+            message: format!("Provider returned HTTP {code}. Verify API key and endpoint permissions."),
+        };
+    }
+
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    let models = parse_discovered_models_json(&body);
+    ModelDiscoveryResult {
+        provider_id: entry.id.clone(),
+        endpoint: url,
+        reachable: true,
+        status_code: Some(code),
+        message: if models.is_empty() {
+            format!("Connected (HTTP {code}), but endpoint returned zero models.")
+        } else {
+            format!("Discovered {} live model(s) (HTTP {code}).", models.len())
+        },
+        models,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use uuid::Uuid;
+
+    #[test]
+    fn parses_huggingface_and_ollama_model_discovery_payloads() {
+        let hf_payload = serde_json::json!({
+            "data": [
+                {
+                    "id": "Qwen/Qwen2.5-VL-72B-Instruct",
+                    "owned_by": "Qwen",
+                    "architecture": { "input_modalities": ["text", "image"] },
+                    "providers": [
+                        {
+                            "provider": "hyperbolic",
+                            "context_length": 131072,
+                            "supports_tools": true,
+                            "supports_structured_output": true,
+                            "pricing": { "input": 0.4, "output": 0.8 }
+                        }
+                    ]
+                }
+            ]
+        });
+        let hf_models = parse_discovered_models_json(&hf_payload);
+        assert_eq!(hf_models.len(), 1);
+        assert_eq!(hf_models[0].id, "Qwen/Qwen2.5-VL-72B-Instruct");
+        assert_eq!(hf_models[0].supports_vision, Some(true));
+        assert_eq!(hf_models[0].supports_tools, Some(true));
+        assert_eq!(hf_models[0].context_length, Some(131072));
+        assert_eq!(hf_models[0].pricing_input_per_m, Some(0.4));
+        assert_eq!(hf_models[0].inference_providers, vec!["hyperbolic"]);
+
+        let ollama_payload = serde_json::json!({
+            "models": [
+                { "name": "qwen2.5-coder:7b", "details": { "family": "qwen2" } }
+            ]
+        });
+        let ollama_models = parse_discovered_models_json(&ollama_payload);
+        assert_eq!(ollama_models.len(), 1);
+        assert_eq!(ollama_models[0].id, "qwen2.5-coder:7b");
+        assert_eq!(ollama_models[0].supports_streaming, Some(true));
+    }
 
     #[test]
     fn registry_includes_all_required_providers_and_custom_roundtrip() {

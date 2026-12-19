@@ -26,6 +26,54 @@ pub enum PermissionProfile {
     Trusted,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VisionExecutionMode {
+    #[default]
+    Guide,
+    DryRun,
+    Act,
+    Background,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesktopPlanStep {
+    pub index: usize,
+    pub description: String,
+    pub action_kind: String,
+    pub target_app: Option<String>,
+    pub risk_level: RiskLevel,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DesktopPlan {
+    pub task_id: String,
+    pub objective: String,
+    pub mode: VisionExecutionMode,
+    pub target_apps: Vec<String>,
+    pub steps: Vec<DesktopPlanStep>,
+    pub requires_any_confirmation: bool,
+    pub background_available: bool,
+    pub background_note: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VisionModeResult {
+    pub task_id: String,
+    pub mode: VisionExecutionMode,
+    pub status: String,
+    pub summary: String,
+    pub actions_executed: usize,
+    pub plan: Option<DesktopPlan>,
+    pub observation: Option<DesktopObservation>,
+    pub task_result: Option<VisionTaskResult>,
+    pub background_available: bool,
+    pub background_fallback_mode: Option<VisionExecutionMode>,
+    pub error: Option<String>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WindowOperation {
@@ -55,10 +103,17 @@ pub fn classify_action_risk(
         || lower_title.contains("bitwarden")
         || lower_title.contains("keepass")
         || lower_title.contains("keychain")
+        || lower_title.contains("password")
+        || lower_title.contains("credential")
+        || lower_title.contains("vault")
+        || lower_title.contains("bank")
+        || lower_title.contains("checkout")
+        || lower_title.contains("billing")
+        || lower_title.contains("payment")
     {
         return (
             RiskLevel::Critical,
-            "Target window matches credential/password manager policy.".to_string(),
+            "Target window matches credential, password, or financial policy.".to_string(),
         );
     }
 
@@ -75,18 +130,60 @@ pub fn classify_action_risk(
         },
         ExtendedDesktopAction::LaunchApp { program, .. } => {
             let p = program.to_ascii_lowercase();
-            if p.contains("installer") || p.contains("setup") || p.contains("winget") || p.contains("choco") {
+            if p.contains("installer")
+                || p.contains("setup")
+                || p.contains("winget")
+                || p.contains("choco")
+                || p.contains("msiexec")
+            {
                 (RiskLevel::High, format!("Launches software installation binary '{program}'."))
+            } else if p.contains("regedit") || p.contains("secpol") || p.contains("firewall") {
+                (RiskLevel::Critical, format!("Launches system security tool '{program}'."))
             } else {
                 (RiskLevel::Medium, format!("Launches application '{program}'."))
             }
         }
         ExtendedDesktopAction::FindAndClickElement { label, .. } => {
             let l = label.to_ascii_lowercase();
-            if l.contains("delete") || l.contains("remove") || l.contains("publish") || l.contains("drop") {
-                (RiskLevel::Critical, format!("Element '{label}' implies destructive/irreversible action."))
-            } else if l.contains("install") || l.contains("settings") || l.contains("apply") {
-                (RiskLevel::High, format!("Element '{label}' may alter application/system state."))
+            if l.contains("password")
+                || l.contains("passwd")
+                || l.contains("secret")
+                || l.contains("api key")
+                || l.contains("token")
+                || l.contains("credit card")
+            {
+                (
+                    RiskLevel::Critical,
+                    format!("Element '{label}' references a password or sensitive credential field."),
+                )
+            } else if l.contains("delete")
+                || l.contains("remove")
+                || l.contains("erase")
+                || l.contains("wipe")
+                || l.contains("publish")
+                || l.contains("drop")
+                || l.contains("pay ")
+                || l.contains("purchase")
+                || l.contains("confirm order")
+                || l.contains("transfer")
+                || l.contains("buy now")
+                || l.contains("send message")
+                || l.contains("send email")
+            {
+                (RiskLevel::Critical, format!("Element '{label}' implies irreversible, financial, or outbound action."))
+            } else if l.contains("install")
+                || l.contains("uninstall")
+                || l.contains("security")
+                || l.contains("permission")
+                || l.contains("settings")
+                || l.contains("submit")
+                || l.contains("send")
+                || l.contains("reply")
+                || l.contains("post")
+                || l.contains("apply")
+                || l.contains("deploy")
+            {
+                (RiskLevel::High, format!("Element '{label}' may submit a form, send data, or alter system state."))
             } else {
                 (RiskLevel::Medium, format!("Navigates/clicks grounded UI element '{label}'."))
             }
@@ -109,12 +206,22 @@ pub fn classify_action_risk(
                     || l.contains("drop table")
                     || l.contains("format ")
                     || l.contains("mkfs")
+                    || l.contains("wipe")
+                    || l.contains("truncate ")
                     || l.contains("cargo publish")
                     || l.contains("npm publish")
+                    || l.contains("shutdown ")
                 {
                     (RiskLevel::Critical, "Text contains destructive or release-publishing command.".to_string())
-                } else if l.contains("install") || l.contains("git push") || l.contains("reg add") {
-                    (RiskLevel::High, "Text alters project/system state.".to_string())
+                } else if l.contains("install")
+                    || l.contains("uninstall")
+                    || l.contains("git push")
+                    || l.contains("reg add")
+                    || l.contains("sudo ")
+                    || l.contains("firewall")
+                    || l.contains("defender")
+                {
+                    (RiskLevel::High, "Text alters software, security, or remote repository state.".to_string())
                 } else {
                     (RiskLevel::Medium, "Keyboard text input.".to_string())
                 }
@@ -759,5 +866,390 @@ impl ObservePlanActVerifyEngine {
             observation: Some(obs_after),
             error: None,
         }
+    }
+
+    /// Execute a request under one of the four user-facing ALPHA VISION modes:
+    /// - `Guide`: screenshot + OCR + UIA inspection, zero mouse/keyboard actions.
+    /// - `DryRun`: observation + reviewed action plan, zero mouse/keyboard actions.
+    /// - `Act`: SafetyController-gated execution + post-action verification.
+    /// - `Background`: honestly checks whether isolated non-foreground control is
+    ///   available; never fakes background execution by moving the physical cursor.
+    pub fn run_mode_task(
+        runtime: &AlphaVisionRuntime,
+        mode: VisionExecutionMode,
+        req: &VisionTaskRequest,
+        target: CaptureTarget,
+        profile: PermissionProfile,
+        ocr_engine: &dyn OcrEngine,
+        a11y_inspector: &dyn AccessibilityInspector,
+    ) -> VisionModeResult {
+        let fg_title = runtime.foreground_window().map(|w| w.title);
+        let plan = build_desktop_plan(
+            &req.task_id,
+            &req.objective,
+            req.target_app.as_deref().or(fg_title.as_deref()),
+            &req.permitted_actions,
+            mode,
+            profile,
+            &runtime.capabilities(),
+        );
+
+        match mode {
+            VisionExecutionMode::Guide => {
+                match Self::build_observation(runtime, &req.requester_agent_id, target, ocr_engine, a11y_inspector) {
+                    Ok((obs, _)) => VisionModeResult {
+                        task_id: req.task_id.clone(),
+                        mode,
+                        status: "completed".to_string(),
+                        summary: format!(
+                            "Guide inspection finished without moving your mouse or keyboard ({} element(s) identified).",
+                            obs.ui_elements.len()
+                        ),
+                        actions_executed: 0,
+                        plan: Some(plan),
+                        observation: Some(obs),
+                        task_result: None,
+                        background_available: false,
+                        background_fallback_mode: None,
+                        error: None,
+                    },
+                    Err(e) => VisionModeResult {
+                        task_id: req.task_id.clone(),
+                        mode,
+                        status: "error".to_string(),
+                        summary: format!("Could not inspect desktop: {e}"),
+                        actions_executed: 0,
+                        plan: Some(plan),
+                        observation: None,
+                        task_result: None,
+                        background_available: false,
+                        background_fallback_mode: None,
+                        error: Some(e.to_string()),
+                    },
+                }
+            }
+            VisionExecutionMode::DryRun => {
+                let obs = Self::build_observation(runtime, &req.requester_agent_id, target, ocr_engine, a11y_inspector)
+                    .ok()
+                    .map(|(o, _)| o);
+                let step_count = plan.steps.len();
+                let confirm_note = if plan.requires_any_confirmation {
+                    " One or more steps require your explicit confirmation before running."
+                } else {
+                    ""
+                };
+                VisionModeResult {
+                    task_id: req.task_id.clone(),
+                    mode,
+                    status: "plan_ready".to_string(),
+                    summary: format!(
+                        "Prepared a {step_count}-step dry-run plan with zero desktop actions performed.{confirm_note}"
+                    ),
+                    actions_executed: 0,
+                    plan: Some(plan),
+                    observation: obs,
+                    task_result: None,
+                    background_available: false,
+                    background_fallback_mode: None,
+                    error: None,
+                }
+            }
+            VisionExecutionMode::Background => {
+                VisionModeResult {
+                    task_id: req.task_id.clone(),
+                    mode,
+                    status: "background_unavailable".to_string(),
+                    summary: plan.background_note.clone(),
+                    actions_executed: 0,
+                    plan: Some(plan),
+                    observation: None,
+                    task_result: None,
+                    background_available: false,
+                    background_fallback_mode: Some(VisionExecutionMode::Act),
+                    error: None,
+                }
+            }
+            VisionExecutionMode::Act => {
+                let task_res = Self::run_task(runtime, req, profile, ocr_engine, a11y_inspector);
+                let actions_executed = task_res
+                    .steps
+                    .iter()
+                    .filter(|s| s.phase == WorkflowStepPhase::Execute && s.ok)
+                    .count();
+                let summary = match task_res.status.as_str() {
+                    "completed" => format!("Completed with {actions_executed} verified desktop action(s)."),
+                    "needs_approval" => "Paused for your confirmation before continuing.".to_string(),
+                    "stopped" => "Stopped immediately by emergency stop.".to_string(),
+                    "paused" => "Paused — you have control of the desktop.".to_string(),
+                    _ => task_res
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| format!("Ended with status: {}.", task_res.status)),
+                };
+                VisionModeResult {
+                    task_id: req.task_id.clone(),
+                    mode,
+                    status: task_res.status.clone(),
+                    summary,
+                    actions_executed,
+                    plan: Some(plan),
+                    observation: task_res.observation.clone(),
+                    error: task_res.error.clone(),
+                    task_result: Some(task_res),
+                    background_available: false,
+                    background_fallback_mode: None,
+                }
+            }
+        }
+    }
+}
+
+fn extended_action_kind_and_label(action: &ExtendedDesktopAction) -> (String, String) {
+    match action {
+        ExtendedDesktopAction::Core { action: inner } => (
+            inner.kind_name().to_string(),
+            format!("Perform {} action", inner.kind_name()),
+        ),
+        ExtendedDesktopAction::WindowManage { operation, window_id } => (
+            "window_manage".to_string(),
+            format!("{operation:?} window #{window_id}"),
+        ),
+        ExtendedDesktopAction::LaunchApp { program, .. } => (
+            "launch_app".to_string(),
+            format!("Launch application '{program}'"),
+        ),
+        ExtendedDesktopAction::ClipboardRead => (
+            "clipboard_read".to_string(),
+            "Read clipboard text".to_string(),
+        ),
+        ExtendedDesktopAction::ClipboardWrite { .. } => (
+            "clipboard_write".to_string(),
+            "Write text to clipboard".to_string(),
+        ),
+        ExtendedDesktopAction::FindAndClickElement { label, .. } => (
+            "find_and_click".to_string(),
+            format!("Find and click '{label}'"),
+        ),
+    }
+}
+
+/// Build an auditable dry-run or preflight plan without triggering any desktop input.
+pub fn build_desktop_plan(
+    task_id: &str,
+    objective: &str,
+    target_app: Option<&str>,
+    requested_actions: &[ExtendedDesktopAction],
+    mode: VisionExecutionMode,
+    profile: PermissionProfile,
+    _capabilities: &crate::platform::PlatformCapabilities,
+) -> DesktopPlan {
+    let mut target_apps = Vec::new();
+    if let Some(app) = target_app.map(str::trim).filter(|s| !s.is_empty()) {
+        target_apps.push(app.to_string());
+    }
+
+    let mut steps = Vec::with_capacity(requested_actions.len());
+    let mut requires_any_confirmation = false;
+    for (idx, act) in requested_actions.iter().enumerate() {
+        let validation = validate_action_against_profile(act, profile, target_app);
+        let (action_kind, description) = extended_action_kind_and_label(act);
+        if validation.requires_approval {
+            requires_any_confirmation = true;
+        }
+        steps.push(DesktopPlanStep {
+            index: idx + 1,
+            description,
+            action_kind,
+            target_app: target_app.map(str::to_string),
+            risk_level: validation.risk_level,
+            requires_confirmation: validation.requires_approval,
+            reason: validation.reason,
+        });
+    }
+
+    let background_available = false;
+    let background_note = "Isolated background GUI automation is not available on this desktop session. ALPHA CODE will not move your foreground mouse or keyboard while in Background mode. Switch to Act mode with your permission to control the active desktop, or use project terminal/file tools instead.".to_string();
+
+    DesktopPlan {
+        task_id: task_id.to_string(),
+        objective: objective.to_string(),
+        mode,
+        target_apps,
+        steps,
+        requires_any_confirmation,
+        background_available,
+        background_note,
+    }
+}
+
+#[cfg(test)]
+mod mode_tests {
+    use super::*;
+    use crate::config::AlphaVisionConfig;
+    use crate::perception::{AccessibilitySnapshot, OcrResult};
+    use crate::platform::mock::MockDesktopBackend;
+    use std::sync::Arc;
+
+    struct NoopOcr;
+    impl OcrEngine for NoopOcr {
+        fn name(&self) -> &str { "noop" }
+        fn recognize_png(&self, _bytes: &[u8]) -> OcrResult {
+            OcrResult::unavailable("noop", "test")
+        }
+    }
+
+    struct NoopA11y;
+    impl AccessibilityInspector for NoopA11y {
+        fn name(&self) -> &str { "noop" }
+        fn inspect_window(&self, _window: Option<&crate::platform::WindowInfo>) -> AccessibilitySnapshot {
+            AccessibilitySnapshot::unavailable("noop", "test")
+        }
+    }
+
+    #[test]
+    fn risk_classification_blocks_sensitive_and_outbound_actions() {
+        let (pw_risk, _) = classify_action_risk(
+            &ExtendedDesktopAction::FindAndClickElement {
+                label: "Password input".into(),
+                prefer_accessibility: true,
+            },
+            Some("Login"),
+        );
+        assert_eq!(pw_risk, RiskLevel::Critical);
+
+        let (pay_risk, _) = classify_action_risk(
+            &ExtendedDesktopAction::FindAndClickElement {
+                label: "Confirm Order".into(),
+                prefer_accessibility: true,
+            },
+            Some("Shop"),
+        );
+        assert_eq!(pay_risk, RiskLevel::Critical);
+
+        let (msg_risk, _) = classify_action_risk(
+            &ExtendedDesktopAction::FindAndClickElement {
+                label: "Send Email".into(),
+                prefer_accessibility: true,
+            },
+            Some("Mail"),
+        );
+        assert_eq!(msg_risk, RiskLevel::Critical);
+
+        let (sec_risk, _) = classify_action_risk(
+            &ExtendedDesktopAction::LaunchApp {
+                program: "firewall.cpl".into(),
+                args: vec![],
+            },
+            None,
+        );
+        assert_eq!(sec_risk, RiskLevel::Critical);
+
+        let (bank_risk, _) = classify_action_risk(
+            &ExtendedDesktopAction::ClipboardRead,
+            Some("My Bank Checkout"),
+        );
+        assert_eq!(bank_risk, RiskLevel::Critical);
+    }
+
+    #[test]
+    fn guide_dry_run_and_background_never_execute_actions() {
+        let mock = Arc::new(MockDesktopBackend::new());
+        let rt = AlphaVisionRuntime::with_backend(AlphaVisionConfig::default(), mock.clone());
+        let req = VisionTaskRequest {
+            task_id: "t-mode".into(),
+            objective: "Inspect window and plan delete click".into(),
+            target_app: None,
+            preconditions: vec![],
+            permitted_actions: vec![ExtendedDesktopAction::FindAndClickElement {
+                label: "Delete item".into(),
+                prefer_accessibility: true,
+            }],
+            expected_result: String::new(),
+            timeout_ms: 5000,
+            verification_strategy: "diff".into(),
+            requester_agent_id: "desktop-test".into(),
+        };
+
+        let guide = ObservePlanActVerifyEngine::run_mode_task(
+            &rt,
+            VisionExecutionMode::Guide,
+            &req,
+            CaptureTarget::PrimaryMonitor,
+            PermissionProfile::ApprovalRequired,
+            &NoopOcr,
+            &NoopA11y,
+        );
+        assert_eq!(guide.status, "completed");
+        assert_eq!(guide.actions_executed, 0);
+
+        let dry = ObservePlanActVerifyEngine::run_mode_task(
+            &rt,
+            VisionExecutionMode::DryRun,
+            &req,
+            CaptureTarget::PrimaryMonitor,
+            PermissionProfile::ApprovalRequired,
+            &NoopOcr,
+            &NoopA11y,
+        );
+        assert_eq!(dry.status, "plan_ready");
+        assert_eq!(dry.actions_executed, 0);
+        assert!(dry.plan.as_ref().unwrap().requires_any_confirmation);
+
+        let bg = ObservePlanActVerifyEngine::run_mode_task(
+            &rt,
+            VisionExecutionMode::Background,
+            &req,
+            CaptureTarget::PrimaryMonitor,
+            PermissionProfile::ApprovalRequired,
+            &NoopOcr,
+            &NoopA11y,
+        );
+        assert_eq!(bg.status, "background_unavailable");
+        assert!(!bg.background_available);
+        assert_eq!(bg.background_fallback_mode, Some(VisionExecutionMode::Act));
+        assert_eq!(bg.actions_executed, 0);
+    }
+
+    #[test]
+    fn act_mode_blocks_critical_and_respects_emergency_stop() {
+        let mock = Arc::new(MockDesktopBackend::new());
+        let rt = AlphaVisionRuntime::with_backend(AlphaVisionConfig::default(), mock.clone());
+        let req = VisionTaskRequest {
+            task_id: "t-act".into(),
+            objective: "Click delete".into(),
+            target_app: None,
+            preconditions: vec![],
+            permitted_actions: vec![ExtendedDesktopAction::FindAndClickElement {
+                label: "Delete file".into(),
+                prefer_accessibility: true,
+            }],
+            expected_result: String::new(),
+            timeout_ms: 5000,
+            verification_strategy: "diff".into(),
+            requester_agent_id: "desktop-test".into(),
+        };
+        let res = ObservePlanActVerifyEngine::run_mode_task(
+            &rt,
+            VisionExecutionMode::Act,
+            &req,
+            CaptureTarget::PrimaryMonitor,
+            PermissionProfile::Trusted,
+            &NoopOcr,
+            &NoopA11y,
+        );
+        assert_eq!(res.status, "needs_approval");
+        assert_eq!(res.actions_executed, 0);
+
+        rt.emergency_stop("user", "Esc pressed");
+        let stopped = ObservePlanActVerifyEngine::run_mode_task(
+            &rt,
+            VisionExecutionMode::Act,
+            &req,
+            CaptureTarget::PrimaryMonitor,
+            PermissionProfile::ApprovalRequired,
+            &NoopOcr,
+            &NoopA11y,
+        );
+        assert_eq!(stopped.status, "stopped");
     }
 }

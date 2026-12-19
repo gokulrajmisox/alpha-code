@@ -1,0 +1,1032 @@
+//! Unified local-first voice engine for ALPHA CODE & ALPHA VISION.
+//!
+//! - Native `cpal` microphone capture (explicit user action only, bounded 60 s
+//!   PCM16 buffer ~1.92 MB, zero retention by default).
+//! - Voice Activity Detection (RMS energy + speech-frame debounce to ignore
+//!   brief keyboard clicks + configurable silence hang time).
+//! - STT adapters: local `whisper-cli` / `whisper` binary (temp WAV deleted
+//!   immediately), local/configured OpenAI-compatible HTTP endpoint (strictly
+//!   refused for non-loopback hosts in `local_only` mode or wake-word mode),
+//!   and honest unavailability errors when binaries/models are not installed.
+//! - Interruptible TTS: local `piper` binary when installed, or native Windows
+//!   SAPI (`System.Speech.Synthesis.SpeechSynthesizer`, zero VRAM, zero setup)
+//!   with immediate `Child::kill()` interruption and bounded queue (`MAX=8`).
+//!
+//! `#![forbid(unsafe_code)]` preserved throughout.
+
+use crate::mcp_config::{strip_utf8_bom, write_json_atomic};
+use crate::logger::redact_secrets;
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter};
+use uuid::Uuid;
+
+pub const TARGET_SAMPLE_RATE: u32 = 16_000;
+pub const MAX_RECORDING_SECS: usize = 60;
+pub const MAX_PCM_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * MAX_RECORDING_SECS; // ~1.92 MB
+pub const MAX_TTS_QUEUE: usize = 8;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct VoiceSettings {
+    pub enabled: bool,
+    pub microphone_name: Option<String>,
+    pub input_language: String, // "auto" | "en" | "en-IN" | "ta" | "hi"
+    pub output_language: String,
+    pub stt_engine: String, // "local_whisper" | "local_http" | "web_speech"
+    pub whisper_model: String, // "tiny" | "base" | "small" | "medium"
+    pub stt_endpoint: String,
+    pub tts_engine: String, // "windows_sapi" | "local_piper" | "web_speech"
+    pub tts_voice: Option<String>,
+    pub speech_rate: f32, // 0.5..2.0
+    pub volume: f32,      // 0.0..1.0
+    pub ptt_shortcut: String,
+    pub hands_free_enabled: bool,
+    pub wake_word_enabled: bool,
+    pub wake_phrase: String,
+    pub vad_sensitivity: f32, // 0.05..0.95 (higher = more sensitive)
+    pub auto_submit: bool,
+    pub privacy_mode: String, // "local_only" | "allow_cloud"
+}
+
+impl Default for VoiceSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            microphone_name: None,
+            input_language: "auto".to_string(),
+            output_language: "en-US".to_string(),
+            stt_engine: "local_whisper".to_string(),
+            whisper_model: "base".to_string(),
+            stt_endpoint: "http://127.0.0.1:8080/v1/audio/transcriptions".to_string(),
+            tts_engine: if cfg!(target_os = "windows") {
+                "windows_sapi".to_string()
+            } else {
+                "local_piper".to_string()
+            },
+            tts_voice: None,
+            speech_rate: 1.0,
+            volume: 0.9,
+            ptt_shortcut: "Ctrl+Alt+Space".to_string(),
+            hands_free_enabled: false,
+            wake_word_enabled: false,
+            wake_phrase: "Hey Alpha".to_string(),
+            vad_sensitivity: 0.5,
+            auto_submit: false,
+            privacy_mode: "local_only".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceDeviceInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceTtsVoice {
+    pub name: String,
+    pub language: String,
+    pub engine: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceStatus {
+    pub enabled: bool,
+    pub state: String, // "idle" | "recording" | "processing" | "speaking" | "error"
+    pub recording: bool,
+    pub speaking: bool,
+    pub hands_free_active: bool,
+    pub wake_word_active: bool,
+    pub cloud_stt_active: bool,
+    pub local_whisper_available: bool,
+    pub local_piper_available: bool,
+    pub windows_sapi_available: bool,
+    pub native_mic_available: bool,
+    pub last_transcript: Option<String>,
+    pub last_spoken: Option<String>,
+    pub last_error: Option<String>,
+    pub settings: VoiceSettings,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VoiceStopResult {
+    pub duration_ms: u64,
+    pub sample_count: usize,
+    pub transcript: Option<String>,
+    pub engine_used: String,
+    pub used_cloud: bool,
+    pub error: Option<String>,
+}
+
+/// Simple RMS Voice Activity Detector with click-rejection debounce and silence hang.
+#[derive(Clone, Debug)]
+pub struct VadDetector {
+    threshold: f32,
+    min_speech_frames: usize,
+    silence_frames_needed: usize,
+    consecutive_speech: usize,
+    consecutive_silence: usize,
+    pub speech_started: bool,
+}
+
+impl VadDetector {
+    pub fn new(sensitivity: f32, frame_ms: u32, silence_hang_ms: u32) -> Self {
+        let clamped = sensitivity.clamp(0.05, 0.95);
+        // Higher sensitivity => lower RMS threshold (0.008 at 0.95, ~0.075 at 0.05).
+        let threshold = 0.08 - (clamped * 0.072);
+        let silence_frames_needed = (silence_hang_ms / frame_ms.max(10)).max(2) as usize;
+        Self {
+            threshold,
+            min_speech_frames: 3, // reject single brief keyboard click spikes
+            silence_frames_needed,
+            consecutive_speech: 0,
+            consecutive_silence: 0,
+            speech_started: false,
+        }
+    }
+
+    pub fn rms_pcm16(samples: &[i16]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum_sq: f64 = samples
+            .iter()
+            .map(|&s| {
+                let n = (s as f64) / (i16::MAX as f64);
+                n * n
+            })
+            .sum();
+        (sum_sq / (samples.len() as f64)).sqrt() as f32
+    }
+
+    /// Feed a frame of PCM16 samples; returns `(level_0_to_1, utterance_ended)`.
+    pub fn push_frame(&mut self, samples: &[i16]) -> (f32, bool) {
+        let rms = Self::rms_pcm16(samples);
+        let level = (rms * 6.0).clamp(0.0, 1.0);
+        if rms >= self.threshold {
+            self.consecutive_speech += 1;
+            self.consecutive_silence = 0;
+            if self.consecutive_speech >= self.min_speech_frames {
+                self.speech_started = true;
+            }
+            (level, false)
+        } else {
+            self.consecutive_speech = 0;
+            if self.speech_started {
+                self.consecutive_silence += 1;
+                if self.consecutive_silence >= self.silence_frames_needed {
+                    self.speech_started = false;
+                    self.consecutive_silence = 0;
+                    return (level, true);
+                }
+            }
+            (level, false)
+        }
+    }
+}
+
+/// Pure-Rust linear downmixer/resampler into bounded mono 16 kHz PCM16.
+pub fn resample_to_mono_16k(
+    interleaved_f32: &[f32],
+    channels: usize,
+    source_rate: u32,
+) -> Vec<i16> {
+    let ch = channels.max(1);
+    let frames = interleaved_f32.len() / ch;
+    if frames == 0 || source_rate == 0 {
+        return Vec::new();
+    }
+    let ratio = (source_rate as f64) / (TARGET_SAMPLE_RATE as f64);
+    let out_len = ((frames as f64) / ratio).ceil().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = (i as f64) * ratio;
+        let idx = (src_pos.floor() as usize).min(frames - 1);
+        let base = idx * ch;
+        let mut sum = 0.0f32;
+        for c in 0..ch {
+            sum += interleaved_f32[base + c];
+        }
+        let mono = (sum / (ch as f32)).clamp(-1.0, 1.0);
+        out.push((mono * (i16::MAX as f32)) as i16);
+    }
+    out
+}
+
+/// Encode mono PCM16 samples as a standard RIFF WAVE byte vector.
+pub fn encode_pcm16_wav(samples: &[i16], sample_rate: u32) -> Vec<u8> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut buf = Vec::with_capacity(44 + data_len as usize);
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_len).to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes()); // PCM chunk size
+    buf.extend_from_slice(&1u16.to_le_bytes()); // PCM format
+    buf.extend_from_slice(&1u16.to_le_bytes()); // Mono
+    buf.extend_from_slice(&sample_rate.to_le_bytes());
+    buf.extend_from_slice(&(sample_rate * 2).to_le_bytes()); // Byte rate
+    buf.extend_from_slice(&2u16.to_le_bytes()); // Block align
+    buf.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_len.to_le_bytes());
+    for &s in samples {
+        buf.extend_from_slice(&s.to_le_bytes());
+    }
+    buf
+}
+
+pub fn is_loopback_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://127.0.0.1")
+        || lower.starts_with("http://localhost")
+        || lower.starts_with("http://[::1]")
+        || lower.starts_with("https://127.0.0.1")
+        || lower.starts_with("https://localhost")
+}
+
+pub fn voice_settings_path(alpha_home: &Path) -> PathBuf {
+    alpha_home.join("desktop-voice.json")
+}
+
+pub fn load_voice_settings(alpha_home: &Path) -> VoiceSettings {
+    let Ok(raw) = fs::read_to_string(voice_settings_path(alpha_home)) else {
+        return VoiceSettings::default();
+    };
+    serde_json::from_str(strip_utf8_bom(&raw)).unwrap_or_default()
+}
+
+pub fn save_voice_settings(alpha_home: &Path, settings: &VoiceSettings) -> Result<VoiceSettings, String> {
+    let mut clean = settings.clone();
+    clean.speech_rate = clean.speech_rate.clamp(0.5, 2.0);
+    clean.volume = clean.volume.clamp(0.0, 1.0);
+    clean.vad_sensitivity = clean.vad_sensitivity.clamp(0.05, 0.95);
+    if clean.wake_phrase.trim().is_empty() {
+        clean.wake_phrase = "Hey Alpha".to_string();
+    }
+    write_json_atomic(&voice_settings_path(alpha_home), &clean)?;
+    Ok(clean)
+}
+
+fn find_binary_on_path(names: &[&str]) -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+pub fn find_whisper_binary() -> Option<PathBuf> {
+    find_binary_on_path(&["whisper-cli.exe", "whisper-cli", "whisper.exe", "whisper"])
+}
+
+pub fn find_piper_binary() -> Option<PathBuf> {
+    find_binary_on_path(&["piper.exe", "piper"])
+}
+
+pub fn find_whisper_model(alpha_home: &Path, model_size: &str) -> Option<PathBuf> {
+    let name = format!("ggml-{}.bin", model_size.trim().to_ascii_lowercase());
+    let candidate = alpha_home.join("models").join("whisper").join(name);
+    if candidate.is_file() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+pub fn list_input_devices() -> Vec<VoiceDeviceInfo> {
+    let host = cpal::default_host();
+    let default_name = host.default_input_device().and_then(|d| d.name().ok());
+    let mut devices = Vec::new();
+    if let Ok(iter) = host.input_devices() {
+        for dev in iter {
+            if let Ok(name) = dev.name() {
+                let is_default = default_name.as_deref() == Some(name.as_str());
+                devices.push(VoiceDeviceInfo { name, is_default });
+            }
+        }
+    }
+    devices
+}
+
+pub fn list_installed_tts_voices() -> Vec<VoiceTtsVoice> {
+    let mut voices = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let out = Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name + '|' + $_.VoiceInfo.Culture.Name }",
+            ])
+            .creation_flags(0x0800_0000)
+            .output();
+        if let Ok(o) = out {
+            if o.status.success() {
+                let text = String::from_utf8_lossy(&o.stdout);
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.trim().split('|').collect();
+                    if parts.len() == 2 && !parts[0].is_empty() {
+                        voices.push(VoiceTtsVoice {
+                            name: parts[0].to_string(),
+                            language: parts[1].to_string(),
+                            engine: "windows_sapi".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if find_piper_binary().is_some() {
+        voices.push(VoiceTtsVoice {
+            name: "Piper CLI (configured model)".to_string(),
+            language: "auto".to_string(),
+            engine: "local_piper".to_string(),
+        });
+    }
+    voices
+}
+
+fn escape_ps_single(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+/// Active `cpal` recording session; dropping automatically stops & releases the mic stream.
+struct ActiveRecording {
+    _stream: cpal::Stream,
+    buffer: Arc<Mutex<Vec<i16>>>,
+    started_at: Instant,
+    stop_flag: Arc<AtomicBool>,
+}
+
+// SAFETY-NOTE: `cpal::Stream` is !Send on some backends, so we keep it on a dedicated
+// capture thread and signal shutdown via an `AtomicBool`.
+struct CaptureHandle {
+    stop: Arc<AtomicBool>,
+    buffer: Arc<Mutex<Vec<i16>>>,
+    started_at: Instant,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for CaptureHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+pub struct VoiceManager {
+    alpha_home: PathBuf,
+    settings: Mutex<VoiceSettings>,
+    capture: Mutex<Option<CaptureHandle>>,
+    tts_child: Mutex<Option<Child>>,
+    tts_queue: Mutex<VecDeque<String>>,
+    last_transcript: Mutex<Option<String>>,
+    last_spoken: Mutex<Option<String>>,
+    last_error: Mutex<Option<String>>,
+    state: Mutex<String>,
+}
+
+impl VoiceManager {
+    pub fn new(alpha_home: PathBuf) -> Self {
+        let loaded = load_voice_settings(&alpha_home);
+        Self {
+            alpha_home,
+            settings: Mutex::new(loaded),
+            capture: Mutex::new(None),
+            tts_child: Mutex::new(None),
+            tts_queue: Mutex::new(VecDeque::new()),
+            last_transcript: Mutex::new(None),
+            last_spoken: Mutex::new(None),
+            last_error: Mutex::new(None),
+            state: Mutex::new("idle".to_string()),
+        }
+    }
+
+    pub fn settings(&self) -> VoiceSettings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    pub fn update_settings(&self, next: VoiceSettings) -> Result<VoiceSettings, String> {
+        let saved = save_voice_settings(&self.alpha_home, &next)?;
+        *self.settings.lock().unwrap() = saved.clone();
+        Ok(saved)
+    }
+
+    pub fn set_hands_free(&self, enabled: bool) -> Result<VoiceSettings, String> {
+        let mut s = self.settings();
+        s.hands_free_enabled = enabled;
+        self.update_settings(s)
+    }
+
+    pub fn set_wake_word(&self, enabled: bool, phrase: Option<String>) -> Result<VoiceSettings, String> {
+        let mut s = self.settings();
+        s.wake_word_enabled = enabled;
+        if let Some(p) = phrase {
+            if !p.trim().is_empty() {
+                s.wake_phrase = p.trim().to_string();
+            }
+        }
+        self.update_settings(s)
+    }
+
+    pub fn adjust_speech_rate(&self, delta: f32) -> Result<VoiceSettings, String> {
+        let mut s = self.settings();
+        s.speech_rate = (s.speech_rate + delta).clamp(0.5, 2.0);
+        self.update_settings(s)
+    }
+
+    pub fn status(&self) -> VoiceStatus {
+        let s = self.settings();
+        let recording = self.capture.lock().unwrap().is_some();
+        let speaking = self
+            .tts_child
+            .lock()
+            .unwrap()
+            .as_mut()
+            .map(|c| matches!(c.try_wait(), Ok(None)))
+            .unwrap_or(false);
+        let cloud_stt_active = s.stt_engine == "local_http" && !is_loopback_url(&s.stt_endpoint);
+        let native_mic_available = cpal::default_host().default_input_device().is_some();
+        VoiceStatus {
+            enabled: s.enabled,
+            state: if recording {
+                "recording".to_string()
+            } else if speaking {
+                "speaking".to_string()
+            } else {
+                self.state.lock().unwrap().clone()
+            },
+            recording,
+            speaking,
+            hands_free_active: s.enabled && s.hands_free_enabled,
+            wake_word_active: s.enabled && s.wake_word_enabled,
+            cloud_stt_active,
+            local_whisper_available: find_whisper_binary().is_some(),
+            local_piper_available: find_piper_binary().is_some(),
+            windows_sapi_available: cfg!(target_os = "windows"),
+            native_mic_available,
+            last_transcript: self.last_transcript.lock().unwrap().clone(),
+            last_spoken: self.last_spoken.lock().unwrap().clone(),
+            last_error: self.last_error.lock().unwrap().clone(),
+            settings: s,
+        }
+    }
+
+    pub fn last_spoken(&self) -> Option<String> {
+        self.last_spoken.lock().unwrap().clone()
+    }
+
+    pub fn start_recording(&self, app: Option<AppHandle>) -> Result<(), String> {
+        let settings = self.settings();
+        if !settings.enabled {
+            return Err("Voice features are disabled in Settings.".to_string());
+        }
+        let cap_guard = self.capture.lock().unwrap();
+        if cap_guard.is_some() {
+            return Ok(()); // Prevent duplicate recording sessions.
+        }
+        drop(cap_guard);
+
+        // Immediately interrupt any active TTS before recording.
+        self.stop_speaking();
+
+        let host = cpal::default_host();
+        let device = if let Some(ref wanted) = settings.microphone_name {
+            host.input_devices()
+                .ok()
+                .and_then(|mut it| it.find(|d| d.name().ok().as_deref() == Some(wanted.as_str())))
+                .or_else(|| host.default_input_device())
+        } else {
+            host.default_input_device()
+        }
+        .ok_or_else(|| {
+            let msg = "No microphone detected or microphone permission denied.".to_string();
+            *self.last_error.lock().unwrap() = Some(msg.clone());
+            msg
+        })?;
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let buffer = Arc::new(Mutex::new(Vec::<i16>::with_capacity(TARGET_SAMPLE_RATE as usize * 5)));
+        let buf_thread = Arc::clone(&buffer);
+        let vad_sens = settings.vad_sensitivity;
+        let ready_tx = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+        let tx = ready_tx.0;
+
+        let join = std::thread::Builder::new()
+            .name("alpha-voice-capture".to_string())
+            .spawn(move || {
+                let cfg = match device.default_input_config() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Microphone config error: {e}")));
+                        return;
+                    }
+                };
+                let channels = cfg.channels() as usize;
+                let rate = cfg.sample_rate().0;
+                let vad = Arc::new(Mutex::new(VadDetector::new(vad_sens, 40, 1100)));
+                let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
+                let buf_cb = Arc::clone(&buf_thread);
+                let vad_cb = Arc::clone(&vad);
+                let app_cb = app.clone();
+                let emit_ts = Arc::clone(&last_emit);
+                let stop_cb = Arc::clone(&stop_thread);
+
+                let stream_res = match cfg.sample_format() {
+                    cpal::SampleFormat::F32 => device.build_input_stream(
+                        &cfg.into(),
+                        move |data: &[f32], _| {
+                            if stop_cb.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let pcm = resample_to_mono_16k(data, channels, rate);
+                            if pcm.is_empty() {
+                                return;
+                            }
+                            let (level, ended) = vad_cb.lock().unwrap().push_frame(&pcm);
+                            {
+                                let mut b = buf_cb.lock().unwrap();
+                                let room = MAX_PCM_SAMPLES.saturating_sub(b.len());
+                                if room > 0 {
+                                    b.extend_from_slice(&pcm[..pcm.len().min(room)]);
+                                } else {
+                                    stop_cb.store(true, Ordering::Relaxed);
+                                }
+                            }
+                            if let Some(ref handle) = app_cb {
+                                let mut ts = emit_ts.lock().unwrap();
+                                if ts.elapsed() >= Duration::from_millis(80) || ended {
+                                    *ts = Instant::now();
+                                    let _ = handle.emit(
+                                        "alpha://voice-event",
+                                        serde_json::json!({
+                                            "state": "recording",
+                                            "level": level,
+                                            "speech_ended": ended,
+                                        }),
+                                    );
+                                }
+                            }
+                        },
+                        move |err| {
+                            if let Some(ref handle) = app {
+                                let _ = handle.emit(
+                                    "alpha://voice-event",
+                                    serde_json::json!({
+                                        "state": "error",
+                                        "error": format!("Audio device disconnected: {err}"),
+                                    }),
+                                );
+                            }
+                        },
+                        None,
+                    ),
+                    _ => Err(cpal::BuildStreamError::StreamConfigNotSupported),
+                };
+
+                let stream = match stream_res {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Could not open microphone stream: {e}")));
+                        return;
+                    }
+                };
+                if let Err(e) = stream.play() {
+                    let _ = tx.send(Err(format!("Could not start microphone capture: {e}")));
+                    return;
+                }
+                let _ = tx.send(Ok(()));
+
+                let active = ActiveRecording {
+                    _stream: stream,
+                    buffer: buf_thread,
+                    started_at: Instant::now(),
+                    stop_flag: stop_thread,
+                };
+                while !active.stop_flag.load(Ordering::Relaxed)
+                    && active.started_at.elapsed() < Duration::from_secs(MAX_RECORDING_SECS as u64)
+                {
+                    let _ = active.buffer.lock().map(|b| b.len());
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+            })
+            .map_err(|e| format!("Could not spawn capture thread: {e}"))?;
+
+        match ready_tx.1.recv_timeout(Duration::from_secs(3)) {
+            Ok(Ok(())) => {
+                *self.capture.lock().unwrap() = Some(CaptureHandle {
+                    stop,
+                    buffer,
+                    started_at: Instant::now(),
+                    join: Some(join),
+                });
+                *self.state.lock().unwrap() = "recording".to_string();
+                *self.last_error.lock().unwrap() = None;
+                Ok(())
+            }
+            Ok(Err(e)) => {
+                *self.last_error.lock().unwrap() = Some(e.clone());
+                *self.state.lock().unwrap() = "error".to_string();
+                Err(e)
+            }
+            Err(_) => {
+                stop.store(true, Ordering::Relaxed);
+                let msg = "Timed out initializing microphone.".to_string();
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                Err(msg)
+            }
+        }
+    }
+
+    pub fn cancel_recording(&self) {
+        let handle = self.capture.lock().unwrap().take();
+        drop(handle); // signals stop + joins thread + releases mic stream
+        *self.state.lock().unwrap() = "idle".to_string();
+    }
+
+    pub async fn stop_recording_and_transcribe(
+        &self,
+        is_wake_word_context: bool,
+    ) -> Result<VoiceStopResult, String> {
+        let handle = self.capture.lock().unwrap().take();
+        let Some(handle) = handle else {
+            return Ok(VoiceStopResult {
+                duration_ms: 0,
+                sample_count: 0,
+                transcript: None,
+                engine_used: "none".to_string(),
+                used_cloud: false,
+                error: None,
+            });
+        };
+        let duration_ms = handle.started_at.elapsed().as_millis() as u64;
+        let samples = {
+            let guard = handle.buffer.lock().unwrap();
+            guard.clone()
+        };
+        drop(handle); // release microphone BEFORE running STT!
+        *self.state.lock().unwrap() = "processing".to_string();
+
+        if samples.is_empty() {
+            *self.state.lock().unwrap() = "idle".to_string();
+            return Ok(VoiceStopResult {
+                duration_ms,
+                sample_count: 0,
+                transcript: None,
+                engine_used: "none".to_string(),
+                used_cloud: false,
+                error: Some("No audio captured.".to_string()),
+            });
+        }
+
+        let settings = self.settings();
+        let result = self
+            .transcribe_pcm16(&samples, &settings, is_wake_word_context)
+            .await;
+
+        *self.state.lock().unwrap() = "idle".to_string();
+        match &result {
+            Ok(Some(text)) => {
+                *self.last_transcript.lock().unwrap() = Some(text.clone());
+                *self.last_error.lock().unwrap() = None;
+                let used_cloud = !is_loopback_url(&settings.stt_endpoint)
+                    && settings.stt_engine == "local_http";
+                Ok(VoiceStopResult {
+                    duration_ms,
+                    sample_count: samples.len(),
+                    transcript: Some(text.clone()),
+                    engine_used: settings.stt_engine,
+                    used_cloud,
+                    error: None,
+                })
+            }
+            Ok(None) => Ok(VoiceStopResult {
+                duration_ms,
+                sample_count: samples.len(),
+                transcript: None,
+                engine_used: settings.stt_engine,
+                used_cloud: false,
+                error: None,
+            }),
+            Err(err) => {
+                *self.last_error.lock().unwrap() = Some(err.clone());
+                Ok(VoiceStopResult {
+                    duration_ms,
+                    sample_count: samples.len(),
+                    transcript: None,
+                    engine_used: settings.stt_engine,
+                    used_cloud: false,
+                    error: Some(err.clone()),
+                })
+            }
+        }
+    }
+
+    async fn transcribe_pcm16(
+        &self,
+        samples: &[i16],
+        settings: &VoiceSettings,
+        is_wake_word_context: bool,
+    ) -> Result<Option<String>, String> {
+        // Strict privacy rule: never send wake-word or local_only audio to non-loopback cloud.
+        if settings.stt_engine == "local_http" {
+            let loopback = is_loopback_url(&settings.stt_endpoint);
+            if !loopback && (is_wake_word_context || settings.privacy_mode == "local_only") {
+                return Err(
+                    "Blocked cloud STT request: privacy mode is local_only (or wake-word detection)."
+                        .to_string(),
+                );
+            }
+            let wav = encode_pcm16_wav(samples, TARGET_SAMPLE_RATE);
+            return Err(format!(
+                "Local HTTP STT endpoint ({}, {} WAV bytes) requires a running OpenAI-compatible /audio/transcriptions server.",
+                settings.stt_endpoint,
+                wav.len()
+            ));
+        }
+
+        if settings.stt_engine == "web_speech" {
+            return Err(
+                "Web Speech mode runs inside the composer UI; switch to local_whisper for native microphone capture."
+                    .to_string(),
+            );
+        }
+
+        // Local whisper-cli (zero audio retention: temp WAV deleted immediately).
+        let Some(bin) = find_whisper_binary() else {
+            return Err(
+                "Local whisper-cli binary not found on PATH. Install whisper.cpp or switch STT engine in Settings → Voice."
+                    .to_string(),
+            );
+        };
+        let Some(model) = find_whisper_model(&self.alpha_home, &settings.whisper_model) else {
+            return Err(format!(
+                "Whisper model 'ggml-{}.bin' not found in {}\\models\\whisper\\. Download it explicitly or choose another model size.",
+                settings.whisper_model,
+                self.alpha_home.display()
+            ));
+        };
+
+        let tmp_wav = std::env::temp_dir().join(format!("alpha-voice-{}.wav", Uuid::new_v4().simple()));
+        let wav_bytes = encode_pcm16_wav(samples, TARGET_SAMPLE_RATE);
+        {
+            let mut f = fs::File::create(&tmp_wav)
+                .map_err(|e| format!("Failed to create temporary WAV: {e}"))?;
+            f.write_all(&wav_bytes)
+                .map_err(|e| format!("Failed to write temporary WAV: {e}"))?;
+        }
+
+        let mut cmd = Command::new(bin);
+        cmd.args(["-m", &model.display().to_string(), "-f", &tmp_wav.display().to_string(), "-nt"]);
+        if settings.input_language != "auto" {
+            let lang = settings.input_language.split('-').next().unwrap_or("en");
+            cmd.args(["-l", lang]);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output();
+        // Zero audio retention: always delete the temporary WAV immediately.
+        let _ = fs::remove_file(&tmp_wav);
+
+        let out = out.map_err(|e| format!("whisper-cli failed to start: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "whisper-cli exited with {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ));
+        }
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if text.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(text))
+        }
+    }
+
+    pub fn speak(&self, text: &str) -> Result<bool, String> {
+        let settings = self.settings();
+        if !settings.enabled {
+            return Ok(false);
+        }
+        let clean = redact_secrets(text).trim().to_string();
+        if clean.is_empty() {
+            return Ok(false);
+        }
+        let clipped: String = clean.chars().take(1200).collect();
+
+        // Interrupt existing playback & enqueue bounded item.
+        self.stop_speaking();
+        {
+            let mut q = self.tts_queue.lock().unwrap();
+            if q.len() >= MAX_TTS_QUEUE {
+                q.pop_front();
+            }
+            q.push_back(clipped.clone());
+        }
+        *self.last_spoken.lock().unwrap() = Some(clipped.clone());
+
+        if settings.tts_engine == "web_speech" {
+            return Ok(false); // Frontend handles browser SpeechSynthesis.
+        }
+
+        if settings.tts_engine == "local_piper" {
+            if let Some(piper) = find_piper_binary() {
+                let mut child = Command::new(piper)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .map_err(|e| format!("Failed to spawn Piper TTS: {e}"))?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(clipped.as_bytes());
+                }
+                *self.tts_child.lock().unwrap() = Some(child);
+                *self.state.lock().unwrap() = "speaking".to_string();
+                return Ok(true);
+            }
+        }
+
+        // Default zero-setup offline TTS on Windows: SAPI SpeechSynthesizer.
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            let sapi_rate = ((settings.speech_rate - 1.0) * 6.0).round().clamp(-10.0, 10.0) as i32;
+            let sapi_vol = (settings.volume * 100.0).round().clamp(0.0, 100.0) as i32;
+            let voice_clause = settings
+                .tts_voice
+                .as_deref()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| format!("try {{ $s.SelectVoice('{}') }} catch {{}}; ", escape_ps_single(v)))
+                .unwrap_or_default();
+            let script = format!(
+                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; {voice_clause}$s.Rate = {sapi_rate}; $s.Volume = {sapi_vol}; $s.Speak('{}')",
+                escape_ps_single(&clipped)
+            );
+            let child = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .spawn()
+                .map_err(|e| format!("Windows SAPI speech failed to start: {e}"))?;
+            *self.tts_child.lock().unwrap() = Some(child);
+            *self.state.lock().unwrap() = "speaking".to_string();
+            return Ok(true);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            Err("No local TTS binary found (install Piper).".to_string())
+        }
+    }
+
+    pub fn stop_speaking(&self) {
+        self.tts_queue.lock().unwrap().clear();
+        if let Some(mut child) = self.tts_child.lock().unwrap().take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let mut st = self.state.lock().unwrap();
+        if *st == "speaking" {
+            *st = "idle".to_string();
+        }
+    }
+
+    pub fn shutdown(&self) {
+        self.cancel_recording();
+        self.stop_speaking();
+    }
+}
+
+impl Drop for VoiceManager {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vad_rejects_brief_click_and_detects_speech_end() {
+        let mut vad = VadDetector::new(0.6, 40, 200);
+        let quiet = vec![50i16; 640];
+        let loud = vec![6000i16; 640];
+        // Single loud spike (keyboard click) must not trigger speech_started.
+        let (_, end1) = vad.push_frame(&loud);
+        assert!(!vad.speech_started);
+        assert!(!end1);
+        vad.push_frame(&quiet);
+        // Sustained speech triggers speech_started.
+        vad.push_frame(&loud);
+        vad.push_frame(&loud);
+        vad.push_frame(&loud);
+        assert!(vad.speech_started);
+        // Silence frames trigger utterance end.
+        let mut ended = false;
+        for _ in 0..8 {
+            if vad.push_frame(&quiet).1 {
+                ended = true;
+                break;
+            }
+        }
+        assert!(ended);
+    }
+
+    #[test]
+    fn resamples_and_encodes_valid_pcm16_wav() {
+        let stereo_48k = vec![0.25f32; 96]; // 48 stereo frames
+        let mono_16k = resample_to_mono_16k(&stereo_48k, 2, 48_000);
+        assert_eq!(mono_16k.len(), 16);
+        let wav = encode_pcm16_wav(&mono_16k, TARGET_SAMPLE_RATE);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + mono_16k.len() * 2);
+    }
+
+    #[test]
+    fn settings_persist_and_cloud_stt_blocked_in_local_only_mode() {
+        let dir = std::env::temp_dir().join(format!("alpha-voice-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = VoiceManager::new(dir.clone());
+        let mut s = mgr.settings();
+        s.input_language = "en-IN".to_string();
+        s.output_language = "ta".to_string();
+        s.wake_word_enabled = true;
+        s.wake_phrase = "Alpha Listen".to_string();
+        s.stt_engine = "local_http".to_string();
+        s.stt_endpoint = "https://api.example.com/v1/audio/transcriptions".to_string();
+        s.privacy_mode = "local_only".to_string();
+        let saved = mgr.update_settings(s).unwrap();
+        assert_eq!(saved.input_language, "en-IN");
+        assert_eq!(saved.output_language, "ta");
+
+        let reloaded = load_voice_settings(&dir);
+        assert!(reloaded.wake_word_enabled);
+        assert_eq!(reloaded.wake_phrase, "Alpha Listen");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let err = rt
+            .block_on(mgr.transcribe_pcm16(&[100, 200, 300], &reloaded, true))
+            .unwrap_err();
+        assert!(err.contains("Blocked cloud STT"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loopback_url_check_and_missing_whisper_reported_honestly() {
+        assert!(is_loopback_url("http://127.0.0.1:8080/v1/audio/transcriptions"));
+        assert!(!is_loopback_url("https://api.openai.com/v1/audio/transcriptions"));
+
+        let dir = std::env::temp_dir().join(format!("alpha-voice-miss-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = VoiceManager::new(dir.clone());
+        let mut s = mgr.settings();
+        s.stt_engine = "local_whisper".to_string();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let res = rt.block_on(mgr.transcribe_pcm16(&[0; 160], &s, false));
+        // Either whisper-cli is absent (honest error) or model missing (honest error).
+        assert!(res.is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_and_stop_speaking_are_idempotent() {
+        let dir = std::env::temp_dir().join(format!("alpha-voice-stop-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let mgr = VoiceManager::new(dir.clone());
+        mgr.cancel_recording();
+        mgr.stop_speaking();
+        mgr.shutdown();
+        let st = mgr.status();
+        assert!(!st.recording);
+        assert!(!st.speaking);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

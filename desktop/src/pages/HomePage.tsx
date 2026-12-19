@@ -15,36 +15,40 @@ const DRAFT_KEY = "alpha-desktop-prompt-draft";
 
 const SUGGESTED_ACTIONS = [
   {
-    id: "build",
+    id: "code",
     index: "01",
-    label: "Build a feature",
-    detail: "Plan architecture, implement changes, and run verification checks",
+    label: "Code a project",
+    detail: "Plan architecture, write clean changes, and verify with tests",
+    mode: "assist" as ExecutionMode,
     prompt:
-      "Plan and implement a new feature in this workspace. Clarify requirements briefly if needed, write minimal clean code, and verify with tests.",
+      "Plan and implement the requested feature in this workspace. Keep changes minimal, explain key decisions briefly, and verify with tests.",
   },
   {
-    id: "bug",
+    id: "desktop",
     index: "02",
-    label: "Isolate and fix a bug",
-    detail: "Reproduce failing behavior, apply a minimal patch, add regression test",
+    label: "Control my desktop",
+    detail: "Open ALPHA VISION to inspect, plan a dry run, or guide actions safely",
+    mode: "review" as ExecutionMode,
     prompt:
-      "Reproduce the failing behavior, isolate the root cause, apply a minimal targeted fix, and add a regression test.",
+      "Inspect my active desktop window using ALPHA VISION in Dry Run mode, explain what is visible, and ask before performing any action.",
   },
   {
-    id: "review",
+    id: "research",
     index: "03",
-    label: "Review recent changes",
-    detail: "Audit correctness, edge cases, security boundaries, and readability",
+    label: "Research something",
+    detail: "Investigate code, architecture, logs, or design trade-offs thoroughly",
+    mode: "review" as ExecutionMode,
     prompt:
-      "Review the recent Git changes for correctness, edge cases, security boundaries, and maintainability. Summarize concrete findings by severity.",
+      "Research this topic using the workspace files and produce a clear, grounded summary with concrete evidence and trade-offs.",
   },
   {
-    id: "vision",
+    id: "workflow",
     index: "04",
-    label: "Launch desktop automation",
-    detail: "Safety-gated visual inspection with human approval checkpoints",
+    label: "Automate a workflow",
+    detail: "Chain safe repeatable steps across code, checks, and desktop tools",
+    mode: "review" as ExecutionMode,
     prompt:
-      "Observe the active desktop window with ALPHA VISION, report what is currently visible, and pause for human approval before executing any desktop action.",
+      "Design and execute a safe repeatable workflow for this task, pausing for approval before any destructive or external action.",
   },
 ];
 
@@ -62,7 +66,6 @@ export default function HomePage() {
     setRoute,
     requestProjectsModal,
     agents,
-    vision,
     settings,
     composerPrefill,
     setComposerPrefill,
@@ -137,24 +140,15 @@ export default function HomePage() {
   );
 
   const handleSuggestionClick = (qa: (typeof SUGGESTED_ACTIONS)[number]) => {
+    setMode(qa.mode);
     setPrompt(qa.prompt);
     textareaRef.current?.focus();
-    if (qa.id === "vision") {
-      if (!vision?.reachable) {
-        pushToast({
-          title: "ALPHA VISION is currently disconnected",
-          description: vision?.screen_capture_supported
-            ? "Template loaded. Start a Vision session before executing desktop automation."
-            : "Template loaded. Live screen capture is unavailable in this environment.",
-          tone: "warning",
-        });
-      } else if (settings?.vision_require_approval) {
-        pushToast({
-          title: "Approval safeguard active",
-          description: "Sensitive desktop actions will pause for human approval.",
-          tone: "info",
-        });
-      }
+    if (qa.id === "desktop") {
+      pushToast({
+        title: "Desktop workflow loaded",
+        description: "Open Desktop (Ctrl+Shift+Space command bar) to run Guide, Dry Run, or Act safely.",
+        tone: "info",
+      });
     }
   };
 
@@ -271,11 +265,11 @@ export default function HomePage() {
           </div>
 
           <h1 className="type-display max-w-[24ch]">
-            What would you like to build?
+            What would you like to accomplish?
           </h1>
 
           <p className="mt-3 max-w-[56ch] text-[14.5px] leading-[1.52] text-[var(--text-secondary)]">
-            Coordinate local engineering tasks, inspect multi-agent progress, and review changes before anything ships.
+            Code a project, guide or control your desktop, research a question, or automate a workflow — ALPHA chooses the right steps automatically.
           </p>
 
           {(submitting || runningAgents.length > 0) && (

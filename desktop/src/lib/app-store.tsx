@@ -23,6 +23,7 @@ export type SettingsSection =
   | "providers"
   | "accounts"
   | "mcp"
+  | "voice"
   | "agents"
   | "permissions"
   | "privacy"
@@ -67,6 +68,9 @@ interface AppStoreValue {
   setSelectedExecutionId: (id: string | null) => void;
   commandPaletteOpen: boolean;
   setCommandPaletteOpen: (open: boolean) => void;
+  commandBarOpen: boolean;
+  setCommandBarOpen: (open: boolean) => void;
+  toggleCommandBar: () => void;
   onboardingOpen: boolean;
   setOnboardingOpen: (open: boolean) => void;
   overview: RuntimeOverview | null;
@@ -163,7 +167,18 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [executionEvents, setExecutionEvents] = useState<Record<string, ExecutionEvent[]>>({});
   const [selectedExecutionId, setSelectedExecutionId] = useState<string | null>(null);
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandBarOpen, setCommandBarOpen] = useState(false);
   const [onboardingOpen, setOnboardingOpen] = useState(false);
+
+  const toggleCommandBar = useCallback(() => {
+    if (isTauriRuntime()) {
+      void alphaIpc.toggleCommandBar().catch(() => {
+        setCommandBarOpen((prev) => !prev);
+      });
+    } else {
+      setCommandBarOpen((prev) => !prev);
+    }
+  }, []);
 
   const [overview, setOverview] = useState<RuntimeOverview | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
@@ -621,6 +636,9 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       setSelectedExecutionId,
       commandPaletteOpen,
       setCommandPaletteOpen,
+      commandBarOpen,
+      setCommandBarOpen,
+      toggleCommandBar,
       onboardingOpen,
       setOnboardingOpen: handleSetOnboardingOpen,
       overview,
@@ -673,6 +691,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
       refreshExecutions,
       selectedExecutionId,
       commandPaletteOpen,
+      commandBarOpen,
+      toggleCommandBar,
       onboardingOpen,
       handleSetOnboardingOpen,
       overview,

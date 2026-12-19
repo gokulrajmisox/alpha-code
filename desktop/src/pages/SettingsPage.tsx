@@ -4,6 +4,7 @@ import {
   Cpu,
   Eye,
   KeyRound,
+  Mic,
   Monitor,
   Palette,
   Plug,
@@ -13,19 +14,31 @@ import {
   Terminal,
   Trash2,
   UserCheck,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
 import { KeyReveal, SwipeRow } from "../components/react-bits";
 import { Button, Input, PageHeader, Select, StatusBadge, ToggleSwitch } from "../components/ui";
 import { useAppStore, type SettingsSection } from "../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useTheme } from "../lib/theme";
-import type { ProviderRegistryEntry, SaveSettingsInput, ThemeMode } from "../lib/types";
+import type {
+  ModelDiscoveryResult,
+  ProviderRegistryEntry,
+  SaveSettingsInput,
+  ThemeMode,
+  VoiceDeviceInfo,
+  VoiceSettings,
+  VoiceStatus,
+  VoiceTtsVoice,
+} from "../lib/types";
 import { cn } from "../lib/utils";
 
 const SECTIONS: { id: SettingsSection; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: "general", label: "General", icon: Sliders },
   { id: "appearance", label: "Appearance", icon: Palette },
   { id: "providers", label: "Models & providers", icon: Cpu },
+  { id: "voice", label: "Voice", icon: Mic },
   { id: "accounts", label: "Accounts", icon: UserCheck },
   { id: "mcp", label: "MCP integrations", icon: Plug },
   { id: "agents", label: "Agent limits", icon: Bot },
@@ -53,10 +66,56 @@ export default function SettingsPage() {
   const [apiKeyDraft, setApiKeyDraft] = useState("");
   const [registry, setRegistry] = useState<ProviderRegistryEntry[]>([]);
   const [probingId, setProbingId] = useState<string | null>(null);
+  const [discoveringId, setDiscoveringId] = useState<string | null>(null);
+  const [discovered, setDiscovered] = useState<Record<string, ModelDiscoveryResult>>({});
   const [customId, setCustomId] = useState("");
   const [customName, setCustomName] = useState("");
   const [customUrl, setCustomUrl] = useState("");
   const [customModel, setCustomModel] = useState("");
+
+  const [voiceSettings, setVoiceSettings] = useState<VoiceSettings | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [voiceDevices, setVoiceDevices] = useState<VoiceDeviceInfo[]>([]);
+  const [ttsVoices, setTtsVoices] = useState<VoiceTtsVoice[]>([]);
+  const [voiceAdvanced, setVoiceAdvanced] = useState(false);
+
+  useEffect(() => {
+    if (section !== "voice" || !isTauriRuntime()) return;
+    let cancelled = false;
+    void Promise.all([
+      alphaIpc.voiceGetStatus(),
+      alphaIpc.voiceListDevices(),
+      alphaIpc.voiceListVoices(),
+    ])
+      .then(([st, devs, voices]) => {
+        if (cancelled) return;
+        if (st) {
+          setVoiceStatus(st);
+          setVoiceSettings(st.settings);
+        }
+        setVoiceDevices(devs);
+        setTtsVoices(voices);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [section]);
+
+  const patchVoice = async (patch: Partial<VoiceSettings>) => {
+    if (!voiceSettings) return;
+    const next = { ...voiceSettings, ...patch };
+    setVoiceSettings(next);
+    if (!isTauriRuntime()) return;
+    try {
+      const saved = await alphaIpc.voiceSaveSettings(next);
+      setVoiceSettings(saved);
+      const st = await alphaIpc.voiceGetStatus();
+      if (st) setVoiceStatus(st);
+    } catch (e) {
+      pushToast({ title: "Could not save voice settings", description: String(e), tone: "error" });
+    }
+  };
 
   useEffect(() => {
     if (section !== "providers" || !isTauriRuntime()) return;
@@ -85,6 +144,33 @@ export default function SettingsPage() {
       pushToast({ title: "Probe failed", description: String(e), tone: "error" });
     } finally {
       setProbingId(null);
+    }
+  };
+
+  const handleDiscoverModels = async (id: string) => {
+    setDiscoveringId(id);
+    try {
+      const res = await alphaIpc.discoverProviderModels(id);
+      setDiscovered((prev) => ({ ...prev, [id]: res }));
+      pushToast({
+        title: res.models.length > 0 ? `Found ${res.models.length} models` : `No models returned (${id})`,
+        description: res.message,
+        tone: res.models.length > 0 ? "success" : "warning",
+      });
+    } catch (e) {
+      pushToast({ title: "Model discovery failed", description: String(e), tone: "error" });
+    } finally {
+      setDiscoveringId(null);
+    }
+  };
+
+  const handleUseDiscoveredModel = async (providerId: string, modelId: string) => {
+    try {
+      await alphaIpc.saveSettings({ default_provider: providerId, default_model: modelId });
+      await refreshSettings();
+      pushToast({ title: `Default model updated`, description: `${providerId} · ${modelId}`, tone: "success" });
+    } catch (e) {
+      pushToast({ title: "Could not set default model", description: String(e), tone: "error" });
     }
   };
 
@@ -331,35 +417,79 @@ export default function SettingsPage() {
                 </p>
               ) : (
                 <ul className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)]">
-                  {(registry.length > 0 ? registry : []).map((p) => (
-                    <li key={p.id} className="flex flex-wrap items-center justify-between gap-2 py-3">
-                      <div className="min-w-0">
-                        <p className="text-[13.5px] font-medium text-[var(--text-primary)]">{p.name}</p>
-                        <p className="text-[12px] text-[var(--text-secondary)]">{p.description}</p>
-                        <p className="mt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                          {p.protocol}
-                          {p.capabilities.streaming ? " · stream" : ""}
-                          {p.capabilities.tool_calling ? " · tools" : ""}
-                          {p.capabilities.vision ? " · vision" : ""}
-                          {p.capabilities.structured_output ? " · structured" : ""}
-                          {p.local ? " · local" : ""}
-                        </p>
+                  {(registry.length > 0 ? registry : []).map((p) => {
+                    const disc = discovered[p.id];
+                    return (
+                    <li key={p.id} className="py-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-[13.5px] font-medium text-[var(--text-primary)]">{p.name}</p>
+                          <p className="text-[12px] text-[var(--text-secondary)]">{p.description}</p>
+                          <p className="mt-1 font-mono text-[10.5px] text-[var(--text-tertiary)]">
+                            {p.protocol}
+                            {p.capabilities.streaming ? " · stream" : ""}
+                            {p.capabilities.tool_calling ? " · tools" : ""}
+                            {p.capabilities.vision ? " · vision" : ""}
+                            {p.capabilities.structured_output ? " · structured" : ""}
+                            {p.local ? " · local" : ""}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={discoveringId === p.id}
+                            onClick={() => void handleDiscoverModels(p.id)}
+                          >
+                            {discoveringId === p.id ? "Discovering…" : "Discover models"}
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            disabled={probingId === p.id}
+                            onClick={() => void handleProbeProvider(p.id)}
+                          >
+                            {probingId === p.id ? "Testing…" : "Test"}
+                          </Button>
+                          <StatusBadge tone={p.configured ? "success" : "neutral"}>
+                            {p.configured ? "Configured" : p.local ? "Local" : "Not configured"}
+                          </StatusBadge>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2">
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          disabled={probingId === p.id}
-                          onClick={() => void handleProbeProvider(p.id)}
-                        >
-                          {probingId === p.id ? "Testing…" : "Test"}
-                        </Button>
-                        <StatusBadge tone={p.configured ? "success" : "neutral"}>
-                          {p.configured ? "Configured" : p.local ? "Local" : "Not configured"}
-                        </StatusBadge>
-                      </div>
+
+                      {disc && (
+                        <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                            <span>{disc.message}</span>
+                            <span className="font-mono text-[10px] text-[var(--text-tertiary)] truncate">{disc.endpoint}</span>
+                          </div>
+                          {disc.models.length > 0 && (
+                            <ul className="max-h-48 divide-y divide-[var(--border-subtle)] overflow-y-auto">
+                              {disc.models.map((m) => (
+                                <li key={m.id} className="flex flex-wrap items-center justify-between gap-2 py-1.5 text-[11.5px]">
+                                  <div className="min-w-0">
+                                    <span className="font-mono text-[var(--text-primary)] break-all">{m.id}</span>
+                                    <span className="ml-2 font-mono text-[10px] text-[var(--text-tertiary)]">
+                                      {m.context_length ? `${Math.round(m.context_length / 1000)}k ctx` : ""}
+                                      {m.supports_vision ? " · vision" : ""}
+                                      {m.supports_tools ? " · tools" : ""}
+                                      {m.supports_streaming ? " · stream" : ""}
+                                      {m.pricing_input_per_m != null ? ` · $${m.pricing_input_per_m}/M in` : ""}
+                                      {m.inference_providers.length > 0 ? ` · ${m.inference_providers.slice(0, 3).join(",")}` : ""}
+                                    </span>
+                                  </div>
+                                  <Button size="sm" variant="ghost" onClick={() => void handleUseDiscoveredModel(p.id, m.id)}>
+                                    Use model
+                                  </Button>
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
                     </li>
-                  ))}
+                    );
+                  })}
                 </ul>
               )}
 
@@ -379,6 +509,9 @@ export default function SettingsPage() {
                     <option value="groq">Groq</option>
                     <option value="together">Together AI</option>
                     <option value="fireworks">Fireworks AI</option>
+                    <option value="huggingface">Hugging Face Inference</option>
+                    <option value="zai">Z.AI GLM</option>
+                    <option value="nararouter">NaraRouter</option>
                     {registry.filter((r) => r.custom).map((r) => (
                       <option key={r.id} value={r.id}>{r.name}</option>
                     ))}
@@ -427,6 +560,265 @@ export default function SettingsPage() {
                 </Button>
               </form>
             </>
+          )}
+
+          {section === "voice" && (
+            <div className="space-y-6">
+              <div>
+                <h2 className="type-section">Voice</h2>
+                <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
+                  Local-first speech input and interruptible voice output for ALPHA CODE and ALPHA VISION. Audio is never retained on disk by default.
+                </p>
+              </div>
+
+              {!isTauriRuntime() || !voiceSettings ? (
+                <p className="border-y border-[var(--border-subtle)] py-4 text-[13px] text-[var(--text-tertiary)]">
+                  Launch ALPHA CODE Desktop via Tauri to configure microphones, local Whisper/Piper, and Windows SAPI voices.
+                </p>
+              ) : (
+                <>
+                  <div className="flex flex-wrap gap-3 border-y border-[var(--border-subtle)] py-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                    <span>Mic: {voiceStatus?.native_mic_available ? "detected" : "not found"}</span>
+                    <span>· Whisper CLI: {voiceStatus?.local_whisper_available ? "installed" : "not installed"}</span>
+                    <span>· Piper CLI: {voiceStatus?.local_piper_available ? "installed" : "not installed"}</span>
+                    <span>· Windows SAPI: {voiceStatus?.windows_sapi_available ? "available" : "n/a"}</span>
+                  </div>
+
+                  <ToggleSwitch
+                    checked={voiceSettings.enabled}
+                    onChange={(v) => void patchVoice({ enabled: v })}
+                    label="Enable voice features"
+                    description="Allow explicit microphone capture, dictation, and spoken responses."
+                  />
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Default microphone</span>
+                      <Select
+                        value={voiceSettings.microphone_name ?? ""}
+                        onChange={(e) => void patchVoice({ microphone_name: e.target.value || null })}
+                        className="w-full"
+                      >
+                        <option value="">System default</option>
+                        {voiceDevices.map((d) => (
+                          <option key={d.name} value={d.name}>
+                            {d.name}{d.is_default ? " (default)" : ""}
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Input language</span>
+                      <Select
+                        value={voiceSettings.input_language}
+                        onChange={(e) => void patchVoice({ input_language: e.target.value })}
+                        className="w-full"
+                      >
+                        <option value="auto">Auto-detect</option>
+                        <option value="en">English</option>
+                        <option value="en-IN">English (India)</option>
+                        <option value="ta">Tamil (requires multilingual Whisper)</option>
+                        <option value="hi">Hindi (requires multilingual Whisper)</option>
+                      </Select>
+                    </label>
+
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Speech recognition engine</span>
+                      <Select
+                        value={voiceSettings.stt_engine}
+                        onChange={(e) => void patchVoice({ stt_engine: e.target.value })}
+                        className="w-full"
+                      >
+                        <option value="local_whisper">Local Whisper CLI (privacy-first)</option>
+                        <option value="local_http">Local / HTTP OpenAI-compatible STT</option>
+                        <option value="web_speech">Browser Web Speech dictation</option>
+                      </Select>
+                    </label>
+
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Whisper model size</span>
+                      <Select
+                        value={voiceSettings.whisper_model}
+                        onChange={(e) => void patchVoice({ whisper_model: e.target.value })}
+                        className="w-full"
+                      >
+                        <option value="tiny">tiny (fastest CPU)</option>
+                        <option value="base">base (recommended for 4 GB VRAM / CPU)</option>
+                        <option value="small">small (higher accuracy)</option>
+                        <option value="medium">medium (heavy RAM/VRAM)</option>
+                      </Select>
+                    </label>
+
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Text-to-speech engine</span>
+                      <Select
+                        value={voiceSettings.tts_engine}
+                        onChange={(e) => void patchVoice({ tts_engine: e.target.value })}
+                        className="w-full"
+                      >
+                        <option value="windows_sapi">Windows SAPI (built-in offline)</option>
+                        <option value="local_piper">Piper CLI (if installed)</option>
+                        <option value="web_speech">WebView SpeechSynthesis</option>
+                      </Select>
+                    </label>
+
+                    <label className="space-y-1.5 text-[12.5px]">
+                      <span className="text-[var(--text-secondary)]">Voice</span>
+                      <Select
+                        value={voiceSettings.tts_voice ?? ""}
+                        onChange={(e) => void patchVoice({ tts_voice: e.target.value || null })}
+                        className="w-full"
+                      >
+                        <option value="">Default system voice</option>
+                        {ttsVoices.map((v) => (
+                          <option key={v.name} value={v.name}>
+                            {v.name} ({v.language})
+                          </option>
+                        ))}
+                      </Select>
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        void alphaIpc.voiceSpeak("ALPHA CODE voice output is ready.");
+                      }}
+                    >
+                      <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      Test voice
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => {
+                        void alphaIpc.voiceStopSpeaking();
+                      }}
+                    >
+                      <VolumeX className="h-3.5 w-3.5" aria-hidden="true" />
+                      Stop audio
+                    </Button>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                    <label className="space-y-1 text-[12px]">
+                      <span className="flex justify-between text-[var(--text-secondary)]">
+                        <span>Speech speed</span>
+                        <span className="font-mono text-[var(--text-primary)]">{voiceSettings.speech_rate.toFixed(1)}x</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.5}
+                        max={2.0}
+                        step={0.1}
+                        value={voiceSettings.speech_rate}
+                        onChange={(e) => void patchVoice({ speech_rate: Number(e.target.value) })}
+                        className="w-full accent-[var(--text-primary)]"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[12px]">
+                      <span className="flex justify-between text-[var(--text-secondary)]">
+                        <span>Output volume</span>
+                        <span className="font-mono text-[var(--text-primary)]">{Math.round(voiceSettings.volume * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.05}
+                        value={voiceSettings.volume}
+                        onChange={(e) => void patchVoice({ volume: Number(e.target.value) })}
+                        className="w-full accent-[var(--text-primary)]"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[12px]">
+                      <span className="flex justify-between text-[var(--text-secondary)]">
+                        <span>VAD sensitivity</span>
+                        <span className="font-mono text-[var(--text-primary)]">{Math.round(voiceSettings.vad_sensitivity * 100)}%</span>
+                      </span>
+                      <input
+                        type="range"
+                        min={0.05}
+                        max={0.95}
+                        step={0.05}
+                        value={voiceSettings.vad_sensitivity}
+                        onChange={(e) => void patchVoice({ vad_sensitivity: Number(e.target.value) })}
+                        className="w-full accent-[var(--text-primary)]"
+                      />
+                    </label>
+                  </div>
+
+                  <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+                    <ToggleSwitch
+                      checked={voiceSettings.auto_submit}
+                      onChange={(v) => void patchVoice({ auto_submit: v })}
+                      label="Auto-submit voice commands"
+                      description="Off by default — dictated text stays editable in the composer before sending."
+                    />
+                    <ToggleSwitch
+                      checked={voiceSettings.hands_free_enabled}
+                      onChange={(v) => void patchVoice({ hands_free_enabled: v })}
+                      label="Hands-free conversation mode"
+                      description="Uses Voice Activity Detection to end utterances automatically when enabled."
+                    />
+                    <ToggleSwitch
+                      checked={voiceSettings.wake_word_enabled}
+                      onChange={(v) => void patchVoice({ wake_word_enabled: v })}
+                      label="Wake word (opt-in, local only)"
+                      description="Never sends background audio to cloud providers. May increase laptop battery usage."
+                    />
+                    {voiceSettings.wake_word_enabled && (
+                      <label className="block max-w-xs space-y-1 text-[12px]">
+                        <span className="text-[var(--text-secondary)]">Wake phrase</span>
+                        <Input
+                          value={voiceSettings.wake_phrase}
+                          onChange={(e) => void patchVoice({ wake_phrase: e.target.value })}
+                          placeholder="Hey Alpha"
+                        />
+                      </label>
+                    )}
+                  </div>
+
+                  <div className="border-t border-[var(--border-subtle)] pt-4">
+                    <button
+                      type="button"
+                      onClick={() => setVoiceAdvanced((v) => !v)}
+                      className="text-[12.5px] font-medium text-[var(--text-primary)] hover:underline cursor-pointer"
+                    >
+                      {voiceAdvanced ? "Hide advanced voice settings" : "Show advanced voice settings"}
+                    </button>
+                    {voiceAdvanced && (
+                      <div className="mt-3 space-y-3">
+                        <label className="block space-y-1 text-[12px]">
+                          <span className="text-[var(--text-secondary)]">Privacy mode</span>
+                          <Select
+                            value={voiceSettings.privacy_mode}
+                            onChange={(e) => void patchVoice({ privacy_mode: e.target.value })}
+                          >
+                            <option value="local_only">Local only (block non-loopback cloud STT)</option>
+                            <option value="allow_cloud">Allow configured cloud STT endpoint</option>
+                          </Select>
+                        </label>
+                        <label className="block space-y-1 text-[12px]">
+                          <span className="text-[var(--text-secondary)]">Custom HTTP STT endpoint</span>
+                          <Input
+                            value={voiceSettings.stt_endpoint}
+                            onChange={(e) => void patchVoice({ stt_endpoint: e.target.value })}
+                            placeholder="http://127.0.0.1:8080/v1/audio/transcriptions"
+                          />
+                        </label>
+                        <p className="text-[11.5px] text-[var(--text-tertiary)]">
+                          Push-to-Talk global shortcut: <code className="font-mono">{voiceSettings.ptt_shortcut}</code>. Password managers and payment windows are blocked automatically.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           {section === "accounts" && (
@@ -692,6 +1084,18 @@ export default function SettingsPage() {
               >
                 Start background daemon
               </Button>
+
+              <div className="border-t border-[var(--border-subtle)] pt-5 space-y-2.5">
+                <h3 className="type-eyebrow">Keyboard shortcuts</h3>
+                <dl className="divide-y divide-[var(--border-subtle)] border-y border-[var(--border-subtle)] text-[12px]">
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Floating Command Bar</dt><dd className="font-mono text-[var(--text-primary)]">Ctrl+Shift+Space</dd></div>
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Push-to-Talk Voice</dt><dd className="font-mono text-[var(--text-primary)]">Ctrl+Alt+Space</dd></div>
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Emergency Stop (active automation)</dt><dd className="font-mono text-[var(--text-primary)]">Esc</dd></div>
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Command Palette</dt><dd className="font-mono text-[var(--text-primary)]">Ctrl+K</dd></div>
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Toggle Sidebar</dt><dd className="font-mono text-[var(--text-primary)]">Ctrl+B</dd></div>
+                  <div className="flex justify-between py-2"><dt className="text-[var(--text-secondary)]">Toggle Inspector</dt><dd className="font-mono text-[var(--text-primary)]">Ctrl+I</dd></div>
+                </dl>
+              </div>
             </>
           )}
         </div>

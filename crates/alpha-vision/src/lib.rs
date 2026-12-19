@@ -14,9 +14,10 @@ pub mod ui_server;
 pub mod voice;
 
 use anyhow::Result;
-use capture::{CaptureManager, CapturedFrame};
+use capture::{CaptureManager, CapturedFrame, ChangeGatedCaptureState};
 use computer_use::{
-    ObservePlanActVerifyEngine, PermissionProfile, VisionTaskRequest, VisionTaskResult,
+    ObservePlanActVerifyEngine, PermissionProfile, VisionExecutionMode, VisionModeResult,
+    VisionTaskRequest, VisionTaskResult,
 };
 use config::{AlphaVisionConfig, VisionProviderKind};
 use perception::{
@@ -76,6 +77,7 @@ pub struct AlphaVisionRuntime {
     screen_capture_active: Mutex<bool>,
     frame_history: Mutex<FrameHistoryRing>,
     permission_profile: Mutex<PermissionProfile>,
+    change_gate: Mutex<ChangeGatedCaptureState>,
 }
 
 impl AlphaVisionRuntime {
@@ -100,6 +102,7 @@ impl AlphaVisionRuntime {
             screen_capture_active: Mutex::new(false),
             frame_history: Mutex::new(FrameHistoryRing::new(24)),
             permission_profile: Mutex::new(PermissionProfile::ApprovalRequired),
+            change_gate: Mutex::new(ChangeGatedCaptureState::default()),
         }
     }
 
@@ -144,43 +147,78 @@ impl AlphaVisionRuntime {
         target: CaptureTarget,
         roi: Option<Rect>,
     ) -> Result<CapturedFrame> {
+        self.observe_inner(actor, target, roi, false).map(|(f, _)| f)
+    }
+
+    pub fn observe_gated(
+        &self,
+        actor: &str,
+        target: CaptureTarget,
+        roi: Option<Rect>,
+    ) -> Result<(CapturedFrame, bool)> {
+        self.observe_inner(actor, target, roi, true)
+    }
+
+    fn observe_inner(
+        &self,
+        actor: &str,
+        target: CaptureTarget,
+        roi: Option<Rect>,
+        use_change_gate: bool,
+    ) -> Result<(CapturedFrame, bool)> {
         {
             let mut safety = self.safety.lock().unwrap();
             safety.begin_observing(actor)?;
         }
         *self.screen_capture_active.lock().unwrap() = true;
         let cfg = self.cfg.lock().unwrap().clone();
-        let res = self.capture.capture_on_demand(
-            self.backend.as_ref(),
-            &target,
-            roi,
-            &cfg.capture,
-            &cfg.privacy,
-        );
+        let res = if use_change_gate {
+            let mut gate = self.change_gate.lock().unwrap();
+            self.capture.capture_if_changed(
+                self.backend.as_ref(),
+                &target,
+                roi,
+                &cfg.capture,
+                &cfg.privacy,
+                &mut gate,
+            )
+        } else {
+            self.capture
+                .capture_on_demand(
+                    self.backend.as_ref(),
+                    &target,
+                    roi,
+                    &cfg.capture,
+                    &cfg.privacy,
+                )
+                .map(|f| (f, true))
+        };
         *self.screen_capture_active.lock().unwrap() = false;
-        let frame = res?;
-        let scale_factor = self
-            .backend
-            .list_monitors()
-            .ok()
-            .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.scale_factor))
-            .unwrap_or(1.0);
-        let active_title = self.foreground_window().map(|w| w.title);
-        self.frame_history.lock().unwrap().push(FrameHistoryEntry {
-            frame_id: frame.frame_id,
-            timestamp_ms: frame.captured_at_ms,
-            width: frame.width,
-            height: frame.height,
-            mime_type: frame.mime_type.clone(),
-            byte_len: frame.image_bytes.len(),
-            active_window_title: active_title,
-            scale_factor,
-        });
+        let (frame, changed) = res?;
+        if changed {
+            let scale_factor = self
+                .backend
+                .list_monitors()
+                .ok()
+                .and_then(|ms| ms.into_iter().find(|m| m.is_primary).map(|m| m.scale_factor))
+                .unwrap_or(1.0);
+            let active_title = self.foreground_window().map(|w| w.title);
+            self.frame_history.lock().unwrap().push(FrameHistoryEntry {
+                frame_id: frame.frame_id,
+                timestamp_ms: frame.captured_at_ms,
+                width: frame.width,
+                height: frame.height,
+                mime_type: frame.mime_type.clone(),
+                byte_len: frame.image_bytes.len(),
+                active_window_title: active_title,
+                scale_factor,
+            });
+        }
         self.safety
             .lock()
             .unwrap()
             .record_observed_frame(frame.clone(), actor);
-        Ok(frame)
+        Ok((frame, changed))
     }
 
     pub fn frame_history(&self) -> Vec<FrameHistoryEntry> {
@@ -207,6 +245,23 @@ impl AlphaVisionRuntime {
         let ocr = AutoOcrEngine::default();
         let a11y = PlatformAccessibilityInspector;
         ObservePlanActVerifyEngine::run_task(self, req, profile, &ocr, &a11y)
+    }
+
+    pub fn run_mode_task(
+        &self,
+        mode: VisionExecutionMode,
+        req: &VisionTaskRequest,
+        target: CaptureTarget,
+    ) -> VisionModeResult {
+        let profile = self.permission_profile();
+        let ocr = AutoOcrEngine::default();
+        let a11y = PlatformAccessibilityInspector;
+        ObservePlanActVerifyEngine::run_mode_task(self, mode, req, target, profile, &ocr, &a11y)
+    }
+
+    /// Immediate human takeover: pause execution, release held inputs, and record audit event.
+    pub fn take_control(&self, reason: &str) {
+        self.pause("physical_user", reason);
     }
 
     pub fn act(
@@ -304,7 +359,7 @@ impl AlphaVisionRuntime {
             id,
             label,
             rect,
-            color_hex: color_hex.unwrap_or_else(|| "#8EA4F8".to_string()),
+            color_hex: color_hex.unwrap_or_else(|| "#E5E7EB".to_string()),
             author,
         };
         let mut list = self.annotations.lock().unwrap();
