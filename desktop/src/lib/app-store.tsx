@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { alphaIpc } from "./ipc";
+import { alphaIpc, isTauriRuntime } from "./ipc";
+import { useTheme } from "./theme";
 import type {
   ActivityEvent,
   AgentsSnapshot,
@@ -139,6 +140,8 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [confirmRequest, setConfirmRequest] = useState<ConfirmRequest | null>(null);
   const toastCounter = useRef(0);
+  const themeSyncedRef = useRef(false);
+  const { setMode: setThemeMode } = useTheme();
 
   // Browser/native back & forward history integration via hash routing.
   const setRoute = useCallback((next: AppRoute) => {
@@ -288,40 +291,52 @@ export function AppStoreProvider({ children }: { children: React.ReactNode }) {
     setError(null);
     setRefreshing(true);
     try {
-      const [ov, proj, ag, vs, act, set] = await Promise.all([
-        alphaIpc.getRuntimeOverview(),
+      // Load fast local state immediately without stalling on Vision HTTP timeouts.
+      const localPromise = Promise.all([
         alphaIpc.listProjects(true),
         alphaIpc.getAgentsSnapshot(),
-        alphaIpc.getVisionStatus(),
         alphaIpc.listActivity(250),
         alphaIpc.getSettings(),
-      ]);
-      setOverview(ov);
-      setProjects(proj);
-      setAgents(ag);
-      setVision(vs);
-      setActivity(act);
-      setSettings(set);
-      setActiveProjectIdState((curr) => {
-        if (curr && proj.some((p) => p.id === curr)) return curr;
-        return proj.find((p) => !p.archived)?.id ?? null;
+      ]).then(([proj, ag, act, set]) => {
+        setProjects(proj);
+        setAgents(ag);
+        setActivity(act);
+        setSettings(set);
+        if (isTauriRuntime() && !themeSyncedRef.current && set.theme) {
+          themeSyncedRef.current = true;
+          setThemeMode(set.theme);
+        }
+        setActiveProjectIdState((curr) => {
+          if (curr && proj.some((p) => p.id === curr)) return curr;
+          return proj.find((p) => !p.archived)?.id ?? null;
+        });
+        setLoading(false);
       });
-      let dismissed = false;
-      try {
-        dismissed = window.localStorage.getItem(ONBOARDING_KEY) === "1";
-      } catch {
-        // ignore
-      }
-      if (!dismissed && ov.connection === "connected" && ov.onboarding_needed) {
-        setOnboardingOpen(true);
-      }
+
+      const netPromise = Promise.all([
+        alphaIpc.getRuntimeOverview().then((ov) => {
+          setOverview(ov);
+          let dismissed = false;
+          try {
+            dismissed = window.localStorage.getItem(ONBOARDING_KEY) === "1";
+          } catch {
+            // ignore
+          }
+          if (!dismissed && isTauriRuntime() && ov.onboarding_needed) {
+            setOnboardingOpen(true);
+          }
+        }),
+        alphaIpc.getVisionStatus().then(setVision),
+      ]);
+
+      await Promise.all([localPromise, netPromise]);
     } catch (e) {
       setError(String(e));
     } finally {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [setThemeMode]);
 
   useEffect(() => {
     void refreshAll();

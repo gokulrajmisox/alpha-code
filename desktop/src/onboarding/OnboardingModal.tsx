@@ -1,10 +1,11 @@
 import { useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { ArrowRight, CheckCircle2, Circle, FolderGit2, ShieldCheck, X } from "lucide-react";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
+import { ArrowRight, CheckCircle2, Circle, FolderGit2, FolderOpen, ShieldCheck, X } from "lucide-react";
 import { AlphaMark } from "../components/brand/AlphaMark";
 import { Button, Input } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
-import { alphaIpc } from "../lib/ipc";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 
 export function OnboardingModal() {
   const { onboardingOpen, setOnboardingOpen, overview, refreshAll, pushToast, openProject } =
@@ -30,7 +31,7 @@ export function OnboardingModal() {
       detail:
         (overview?.configured_providers_count ?? 0) > 0
           ? `${overview?.configured_providers_count} ready`
-          : "Configure in Settings -> Models and providers (keys stay encrypted/write-only)",
+          : "Configure in Settings -> Models and providers (stored in OS credential vault; write-only)",
       ok: (overview?.configured_providers_count ?? 0) > 0,
     },
   ];
@@ -140,6 +141,24 @@ export function OnboardingModal() {
                       placeholder="e.g. D:\alpha-code-main or /home/you/my-app"
                       aria-label="Project folder path"
                     />
+                    {isTauriRuntime() && (
+                      <Button
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => {
+                          void openNativeDialog({ directory: true, multiple: false, title: "Select repository folder" })
+                            .then((picked) => {
+                              if (typeof picked === "string" && picked.trim()) setRepoPath(picked);
+                            })
+                            .catch((e) =>
+                              pushToast({ title: "Could not open folder picker", description: String(e), tone: "error" })
+                            );
+                        }}
+                      >
+                        <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                        Browse
+                      </Button>
+                    )}
                     <Button variant="primary" disabled={busy || !repoPath.trim()} onClick={handleImport}>
                       {busy ? "Adding…" : "Import"}
                     </Button>
@@ -158,7 +177,7 @@ export function OnboardingModal() {
                   <ul className="mt-3 space-y-2 text-[13px] text-[var(--text-secondary)]">
                     <li>• Screen capture and microphone indicators stay visible whenever active.</li>
                     <li>• Sensitive desktop actions pause and ask for your approval.</li>
-                    <li>• API keys are write-only and never displayed in plain text after saving.</li>
+                    <li>• API keys are stored in your OS credential vault (write-only) and never echoed back.</li>
                     <li>• The CLI and terminal UI remain available whenever you want them.</li>
                   </ul>
                 </div>

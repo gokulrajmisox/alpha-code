@@ -62,20 +62,39 @@ export default function VisionPage() {
         tone: approve ? "success" : "warning",
       });
     } catch (e) {
-      pushToast({ title: "Approval update failed", description: String(e), tone: "error" });
+      const msg = String(e);
+      const lower = msg.toLowerCase();
+      const title = lower.includes("409") || lower.includes("mismatch")
+        ? "Approval rejected — ticket invalid or expired"
+        : approve
+          ? "Approval failed"
+          : "Denial failed";
+      pushToast({ title, description: msg, tone: "error" });
+      await refreshVision();
     } finally {
       setBusy(false);
     }
   };
 
+  const micBlockedByMode = Boolean(vision?.reachable) && vision?.voice_mode === "text_only";
+
   const toggleMic = async () => {
     if (!vision) return;
+    if (!vision.mic_streaming && micBlockedByMode) {
+      pushToast({
+        title: "Microphone unavailable in text-only mode",
+        description: "Configure ALPHA VISION with a voice backend (e.g. local_whisper) to enable streaming.",
+        tone: "warning",
+      });
+      return;
+    }
     setBusy(true);
     try {
       await alphaIpc.visionSetMic(!vision.mic_streaming);
       await refreshVision();
     } catch (e) {
       pushToast({ title: "Could not change microphone state", description: String(e), tone: "error" });
+      await refreshVision();
     } finally {
       setBusy(false);
     }
@@ -138,13 +157,19 @@ export default function VisionPage() {
                   Pause
                 </Button>
               )}
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => void toggleMic()}>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy}
+                title={micBlockedByMode ? "Voice mode is text_only — microphone streaming disabled" : undefined}
+                onClick={() => void toggleMic()}
+              >
                 {vision.mic_streaming ? (
                   <MicOff className="h-3 w-3 text-[var(--error)]" aria-hidden="true" />
                 ) : (
                   <Mic className="h-3 w-3" aria-hidden="true" />
                 )}
-                {vision.mic_streaming ? "Mute mic" : "Enable mic"}
+                {vision.mic_streaming ? "Mute mic" : micBlockedByMode ? "Mic (text-only)" : "Enable mic"}
               </Button>
             </>
           )}
@@ -240,7 +265,13 @@ export default function VisionPage() {
               <div className="flex justify-between gap-3">
                 <dt className="text-[var(--text-secondary)]">Model</dt>
                 <dd className="truncate font-mono text-[11px] text-[var(--text-primary)]">
-                  {vision?.provider ?? "—"} {vision?.local_only ? "(local)" : ""}
+                  {vision?.provider ?? "—"} {vision?.local_only ? "(local)" : "(remote allowed)"}
+                </dd>
+              </div>
+              <div className="flex justify-between gap-3">
+                <dt className="text-[var(--text-secondary)]">Voice mode</dt>
+                <dd className="truncate font-mono text-[11px] text-[var(--text-primary)]">
+                  {vision?.voice_mode ?? "text_only"}
                 </dd>
               </div>
             </dl>

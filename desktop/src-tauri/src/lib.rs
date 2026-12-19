@@ -1,23 +1,39 @@
 #![forbid(unsafe_code)]
 
+mod logger;
+mod mcp_config;
 mod models;
+mod secret_store;
 
 use chrono::Utc;
+use logger::{log_event, redact_secrets};
+use mcp_config::{
+    add_mcp_server_to, read_mcp_summaries_from, remove_mcp_server_from, strip_utf8_bom,
+    write_json_atomic,
+};
 use models::*;
+use secret_store::{
+    env_var_for_provider, keyring_has_secret, legacy_secret_keys, resolve_provider_env_for_spawn,
+    save_secret_to_keyring, validate_api_key,
+};
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use sysinfo::{Pid, System};
+use tauri::Manager;
 use uuid::Uuid;
+
+const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+const BLOCKED_ATTACHMENT_EXTS: [&str; 7] = ["exe", "dll", "so", "dylib", "msi", "dmg", "iso"];
 
 #[derive(Default)]
 struct AppState {
     vision_sidecar: Mutex<Option<Child>>,
-    running_tasks: Mutex<HashMap<String, Child>>,
+    running_tasks: Arc<Mutex<HashMap<String, Child>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -44,12 +60,16 @@ fn activity_path() -> PathBuf {
     alpha_home().join("desktop-activity.json")
 }
 
-fn secrets_path() -> PathBuf {
+fn legacy_secrets_path() -> PathBuf {
     alpha_home().join("desktop-secrets.env")
 }
 
 fn mcp_config_path() -> PathBuf {
     alpha_home().join("mcp.json")
+}
+
+fn task_logs_dir() -> PathBuf {
+    alpha_home().join("logs").join("desktop-tasks")
 }
 
 fn find_alpha_binary() -> Option<PathBuf> {
@@ -76,19 +96,8 @@ fn find_alpha_binary() -> Option<PathBuf> {
 fn read_json_vec<T: for<'de> serde::Deserialize<'de>>(path: &Path) -> Vec<T> {
     fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str(strip_utf8_bom(&s)).ok())
         .unwrap_or_default()
-}
-
-fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
-    }
-    let tmp = path.with_extension("tmp");
-    let data = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    fs::write(&tmp, data).map_err(|e| format!("write failed: {e}"))?;
-    fs::rename(&tmp, path).map_err(|e| format!("rename failed: {e}"))?;
-    Ok(())
 }
 
 fn append_activity(
@@ -107,7 +116,7 @@ fn append_activity(
             timestamp: Utc::now().to_rfc3339(),
             event_type: event_type.to_string(),
             title: title.into(),
-            detail: detail.into(),
+            detail: redact_secrets(&detail.into()),
             project_name,
             agent_label,
             severity: severity.to_string(),
@@ -120,28 +129,12 @@ fn append_activity(
 fn load_stored_settings() -> StoredDesktopSettings {
     fs::read_to_string(settings_path())
         .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
+        .and_then(|s| serde_json::from_str(strip_utf8_bom(&s)).ok())
         .unwrap_or_default()
 }
 
-fn stored_secret_keys() -> HashSet<String> {
-    let mut set = HashSet::new();
-    if let Ok(raw) = fs::read_to_string(secrets_path()) {
-        for line in raw.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some((k, _)) = trimmed.split_once('=') {
-                set.insert(k.trim().to_string());
-            }
-        }
-    }
-    set
-}
-
 fn provider_statuses() -> Vec<ProviderStatus> {
-    let file_keys = stored_secret_keys();
+    let legacy_keys = legacy_secret_keys(&legacy_secrets_path());
     let specs: [(&str, &str, &str, &str, bool, &str); 6] = [
         ("anthropic", "Anthropic Claude", "Claude models via API key or CLI login", "ANTHROPIC_API_KEY", false, "claude-sonnet-4-5"),
         ("openai", "OpenAI / Codex", "GPT & Codex models via API key or OAuth", "OPENAI_API_KEY", false, "gpt-5"),
@@ -160,13 +153,17 @@ fn provider_statuses() -> Vec<ProviderStatus> {
             let env_present = std::env::var(env_var)
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
-            let stored = file_keys.contains(env_var);
+            let in_keyring = !local && keyring_has_secret(env_var);
+            let in_legacy = legacy_keys.contains(env_var);
             ProviderStatus {
                 id: id.to_string(),
                 name: name.to_string(),
                 description: desc.to_string(),
                 env_var: env_var.to_string(),
-                configured: env_present || stored || (has_auth_file && (id == "anthropic" || id == "openai")),
+                configured: env_present
+                    || in_keyring
+                    || in_legacy
+                    || (has_auth_file && (id == "anthropic" || id == "openai")),
                 local,
                 default_model: default_model.to_string(),
             }
@@ -248,24 +245,54 @@ fn save_projects(list: &[ProjectRecord]) -> Result<(), String> {
     write_json_atomic(&projects_path(), &list)
 }
 
-fn count_dir_entries(path: &Path) -> usize {
-    fs::read_dir(path)
-        .map(|it| it.filter_map(Result::ok).count())
-        .unwrap_or(0)
+/// Count only PID marker files whose stored numeric PID matches a currently alive OS process.
+fn count_alive_pid_files(dir: &Path, sys: &System) -> usize {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut alive = 0usize;
+    for entry in rd.filter_map(Result::ok) {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(pid) = raw.trim().parse::<u32>() else {
+            continue;
+        };
+        if pid > 0 && sys.process(Pid::from_u32(pid)).is_some() {
+            alive += 1;
+        }
+    }
+    alive
 }
 
-fn load_servers() -> Vec<DaemonServerInfo> {
+fn compute_runtime_connection(
+    has_binary: bool,
+    alive_daemons: usize,
+    vision_reachable: bool,
+) -> &'static str {
+    if alive_daemons > 0 {
+        "connected"
+    } else if has_binary || vision_reachable {
+        "degraded"
+    } else {
+        "offline"
+    }
+}
+
+fn load_servers(sys: &System) -> Vec<DaemonServerInfo> {
     let path = alpha_home().join("servers.json");
     let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(_) => return Vec::new(),
     };
-    let val: Value = match serde_json::from_str(&raw) {
+    let val: Value = match serde_json::from_str(strip_utf8_bom(&raw)) {
         Ok(v) => v,
         Err(_) => return Vec::new(),
     };
-    let mut sys = System::new();
-    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
     let Some(map) = val.as_object() else {
         return Vec::new();
     };
@@ -290,9 +317,9 @@ fn load_servers() -> Vec<DaemonServerInfo> {
         .collect()
 }
 
-fn build_http_client() -> Result<reqwest::Client, String> {
+fn build_http_client(timeout: Duration) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(3))
+        .timeout(timeout)
         .build()
         .map_err(|e| e.to_string())
 }
@@ -317,6 +344,7 @@ fn map_vision_offline(bind_addr: &str, err: String, managed: bool) -> VisionStat
         model: "not connected".to_string(),
         local_only: true,
         mic_streaming: false,
+        voice_mode: "text_only".to_string(),
         hud_exclusion_active: false,
         active_agent: None,
         active_action: None,
@@ -330,8 +358,249 @@ fn map_vision_offline(bind_addr: &str, err: String, managed: bool) -> VisionStat
     }
 }
 
-async fn fetch_vision_status_internal(bind_addr: &str, managed: bool) -> VisionStatus {
-    let client = match build_http_client() {
+fn parse_vision_windows_json(val: &Value) -> Vec<VisionWindowInfo> {
+    val.get("windows")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|w| {
+                    let focused = w
+                        .get("is_foreground")
+                        .or_else(|| w.get("focused"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let app = w
+                        .get("app_name")
+                        .or_else(|| w.get("process"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            w.get("pid")
+                                .and_then(Value::as_u64)
+                                .map(|pid| format!("pid:{pid}"))
+                                .unwrap_or_default()
+                        });
+                    VisionWindowInfo {
+                        id: w.get("id").map(|v| v.to_string()).unwrap_or_default(),
+                        title: w.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
+                        app,
+                        width: w.pointer("/rect/width").and_then(Value::as_i64).unwrap_or(0) as i32,
+                        height: w.pointer("/rect/height").and_then(Value::as_i64).unwrap_or(0) as i32,
+                        focused,
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_vision_status_json(
+    bind_addr: &str,
+    json: &Value,
+    windows: Vec<VisionWindowInfo>,
+    managed: bool,
+) -> VisionStatus {
+    let status = json.get("status").unwrap_or(&Value::Null);
+    let caps = status.get("capabilities").unwrap_or(&Value::Null);
+    let safety = status.get("safety").unwrap_or(&Value::Null);
+    let provider = status.get("provider").unwrap_or(&Value::Null);
+    let voice = status.get("voice").unwrap_or(&Value::Null);
+
+    // Canonical alpha-vision field is `safety.audit_tail` (keep `audit_log` fallback).
+    let audit_log: Vec<VisionAuditEntry> = safety
+        .get("audit_tail")
+        .or_else(|| safety.get("audit_log"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .rev()
+                .take(40)
+                .map(|e| VisionAuditEntry {
+                    timestamp_ms: e.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0),
+                    actor: e.get("actor").and_then(Value::as_str).unwrap_or("").to_string(),
+                    event: e
+                        .get("event")
+                        .or_else(|| e.get("action"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("event")
+                        .to_string(),
+                    detail: e
+                        .get("detail")
+                        .or_else(|| e.get("reason"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let pending_approval = safety.get("pending_confirmation").and_then(|pc| {
+        if pc.is_null() {
+            return None;
+        }
+        let summary = pc
+            .get("summary")
+            .or_else(|| pc.get("action_summary"))
+            .and_then(Value::as_str)
+            .unwrap_or("Sensitive desktop action")
+            .to_string();
+        let reason = pc
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("Explicit approval required")
+            .to_string();
+        let risk_level = pc
+            .get("risk_level")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                if reason.to_lowercase().contains("destructive")
+                    || summary.to_lowercase().contains("destructive")
+                {
+                    "high".to_string()
+                } else {
+                    "medium".to_string()
+                }
+            });
+        Some(VisionApprovalPrompt {
+            ticket_id: pc.get("ticket_id").and_then(Value::as_u64).unwrap_or(0),
+            action_summary: summary,
+            reason,
+            risk_level,
+        })
+    });
+
+    let active_window = windows
+        .iter()
+        .find(|w| w.focused)
+        .map(|w| w.title.clone())
+        .or_else(|| {
+            status
+                .pointer("/active_window/title")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+
+    let active_agent = safety
+        .pointer("/active_lease/owner_agent_id")
+        .or_else(|| safety.get("active_owner"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let active_action = safety
+        .get("last_stop_reason")
+        .or_else(|| safety.get("last_reason"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let unsupported_reasons = caps
+        .get("unsupported_reasons")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    VisionStatus {
+        reachable: true,
+        sidecar_managed: managed,
+        bind_addr: bind_addr.to_string(),
+        state: safety
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("IDLE")
+            .to_string(),
+        os: caps
+            .get("os")
+            .and_then(Value::as_str)
+            .unwrap_or(std::env::consts::OS)
+            .to_string(),
+        display_server: caps
+            .get("display_server")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .to_string(),
+        screen_capture_supported: caps
+            .get("screen_capture")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mouse_control_supported: caps
+            .get("mouse_control")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        keyboard_control_supported: caps
+            .get("keyboard_control")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        unsupported_reasons,
+        provider: provider
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("ollama")
+            .to_string(),
+        model: provider
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        local_only: provider
+            .get("local_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        mic_streaming: voice
+            .get("mic_streaming")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        voice_mode: voice
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("text_only")
+            .to_string(),
+        hud_exclusion_active: status
+            .get("hud_exclusion_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        active_agent,
+        active_action,
+        active_window,
+        connected_display: status
+            .pointer("/last_frame/width")
+            .zip(status.pointer("/last_frame/height"))
+            .map(|(w, h)| format!("{w}x{h} primary")),
+        preview_data_url: json
+            .get("preview_data_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        pending_approval,
+        windows,
+        audit_log,
+        error: None,
+    }
+}
+
+async fn fetch_vision_windows(client: &reqwest::Client, bind_addr: &str) -> Vec<VisionWindowInfo> {
+    let Ok(resp) = client.get(format!("http://{bind_addr}/api/windows")).send().await else {
+        return Vec::new();
+    };
+    if !resp.status().is_success() {
+        return Vec::new();
+    }
+    let Ok(val) = resp.json::<Value>().await else {
+        return Vec::new();
+    };
+    parse_vision_windows_json(&val)
+}
+
+async fn fetch_vision_status_internal(
+    bind_addr: &str,
+    managed: bool,
+    timeout: Duration,
+) -> VisionStatus {
+    let client = match build_http_client(timeout) {
         Ok(c) => c,
         Err(e) => return map_vision_offline(bind_addr, e, managed),
     };
@@ -346,107 +615,109 @@ async fn fetch_vision_status_internal(bind_addr: &str, managed: bool) -> VisionS
             );
         }
     };
+    if !resp.status().is_success() {
+        let code = resp.status();
+        return map_vision_offline(
+            bind_addr,
+            format!("ALPHA VISION returned HTTP {code} from /api/status"),
+            managed,
+        );
+    }
     let json: Value = match resp.json().await {
         Ok(v) => v,
         Err(e) => return map_vision_offline(bind_addr, format!("invalid status reply: {e}"), managed),
     };
-    let status = json.get("status").cloned().unwrap_or(Value::Null);
-    let caps = status.get("capabilities").unwrap_or(&Value::Null);
-    let safety = status.get("safety").unwrap_or(&Value::Null);
-    let provider = status.get("provider").unwrap_or(&Value::Null);
-    let voice = status.get("voice").unwrap_or(&Value::Null);
-
     let windows = fetch_vision_windows(&client, bind_addr).await;
+    parse_vision_status_json(bind_addr, &json, windows, managed)
+}
 
-    let audit_log: Vec<VisionAuditEntry> = safety
-        .get("audit_log")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .rev()
-                .take(40)
-                .map(|e| VisionAuditEntry {
-                    timestamp_ms: e.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0),
-                    actor: e.get("actor").and_then(Value::as_str).unwrap_or("").to_string(),
-                    event: e.get("event").or_else(|| e.get("action")).and_then(Value::as_str).unwrap_or("event").to_string(),
-                    detail: e.get("detail").or_else(|| e.get("reason")).and_then(Value::as_str).unwrap_or("").to_string(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+async fn sync_vision_local_only(bind_addr: &str, local_only: bool) -> Result<(), String> {
+    let client = build_http_client(Duration::from_secs(2))?;
+    let resp = client
+        .get(format!("http://{bind_addr}/api/status"))
+        .send()
+        .await
+        .map_err(|e| format!("Vision unreachable: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Vision status returned HTTP {}", resp.status()));
+    }
+    let status: Value = resp.json().await.map_err(|e| e.to_string())?;
+    let provider = status
+        .pointer("/status/provider/provider")
+        .and_then(Value::as_str)
+        .unwrap_or("ollama");
+    let model = status
+        .pointer("/status/provider/model")
+        .and_then(Value::as_str)
+        .unwrap_or("qwen2.5-vl");
+    let post = client
+        .post(format!("http://{bind_addr}/api/provider"))
+        .json(&json!({
+            "provider": provider,
+            "model": model,
+            "local_only": local_only,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("Could not sync vision local_only: {e}"))?;
+    if !post.status().is_success() {
+        let code = post.status();
+        let body = post.text().await.unwrap_or_default();
+        return Err(format!("Vision rejected provider sync (HTTP {code}): {body}"));
+    }
+    Ok(())
+}
 
-    let pending_approval = safety.get("pending_confirmation").and_then(|pc| {
-        if pc.is_null() {
-            return None;
-        }
-        Some(VisionApprovalPrompt {
-            ticket_id: pc.get("ticket_id").and_then(Value::as_u64).unwrap_or(0),
-            action_summary: pc.get("action_summary").and_then(Value::as_str).unwrap_or("Sensitive desktop action").to_string(),
-            reason: pc.get("reason").and_then(Value::as_str).unwrap_or("Explicit approval required").to_string(),
-            risk_level: pc.get("risk_level").and_then(Value::as_str).unwrap_or("high").to_string(),
-        })
-    });
-
-    let active_window = windows.iter().find(|w| w.focused).map(|w| w.title.clone());
-    let unsupported_reasons = caps
-        .get("unsupported_reasons")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
-
-    VisionStatus {
-        reachable: true,
-        sidecar_managed: managed,
-        bind_addr: bind_addr.to_string(),
-        state: safety.get("state").and_then(Value::as_str).unwrap_or("IDLE").to_string(),
-        os: caps.get("os").and_then(Value::as_str).unwrap_or(std::env::consts::OS).to_string(),
-        display_server: caps.get("display_server").and_then(Value::as_str).unwrap_or("unknown").to_string(),
-        screen_capture_supported: caps.get("screen_capture").and_then(Value::as_bool).unwrap_or(false),
-        mouse_control_supported: caps.get("mouse_control").and_then(Value::as_bool).unwrap_or(false),
-        keyboard_control_supported: caps.get("keyboard_control").and_then(Value::as_bool).unwrap_or(false),
-        unsupported_reasons,
-        provider: provider.get("provider").and_then(Value::as_str).unwrap_or("ollama").to_string(),
-        model: provider.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
-        local_only: provider.get("local_only").and_then(Value::as_bool).unwrap_or(true),
-        mic_streaming: voice.get("mic_streaming").and_then(Value::as_bool).unwrap_or(false),
-        hud_exclusion_active: status.get("hud_exclusion_active").and_then(Value::as_bool).unwrap_or(false),
-        active_agent: safety.get("active_owner").and_then(Value::as_str).map(str::to_string),
-        active_action: safety.get("last_reason").and_then(Value::as_str).map(str::to_string),
-        active_window,
-        connected_display: status
-            .pointer("/last_frame/width")
-            .zip(status.pointer("/last_frame/height"))
-            .map(|(w, h)| format!("{}x{} primary", w, h)),
-        preview_data_url: json.get("preview_data_url").and_then(Value::as_str).map(str::to_string),
-        pending_approval,
-        windows,
-        audit_log,
-        error: None,
+async fn extract_http_error(prefix: &str, resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let txt = resp.text().await.unwrap_or_default();
+    let detail = serde_json::from_str::<Value>(&txt)
+        .ok()
+        .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| txt.trim().to_string());
+    if detail.is_empty() {
+        format!("{prefix} (HTTP {status})")
+    } else {
+        format!("{prefix} (HTTP {status}): {detail}")
     }
 }
 
-async fn fetch_vision_windows(client: &reqwest::Client, bind_addr: &str) -> Vec<VisionWindowInfo> {
-    let Ok(resp) = client.get(format!("http://{bind_addr}/api/windows")).send().await else {
-        return Vec::new();
+async fn post_vision_confirm(
+    bind_addr: &str,
+    ticket_id: u64,
+    approve: bool,
+) -> Result<(), String> {
+    let client = build_http_client(Duration::from_secs(3))?;
+    let endpoint = if approve { "/api/confirm" } else { "/api/deny" };
+    let body = if approve {
+        json!({ "ticket_id": ticket_id })
+    } else {
+        json!({})
     };
-    let Ok(val) = resp.json::<Value>().await else {
-        return Vec::new();
-    };
-    val.get("windows")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .map(|w| VisionWindowInfo {
-                    id: w.get("id").map(|v| v.to_string()).unwrap_or_default(),
-                    title: w.get("title").and_then(Value::as_str).unwrap_or("").to_string(),
-                    app: w.get("app_name").or_else(|| w.get("process")).and_then(Value::as_str).unwrap_or("").to_string(),
-                    width: w.pointer("/rect/width").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    height: w.pointer("/rect/height").and_then(Value::as_i64).unwrap_or(0) as i32,
-                    focused: w.get("focused").and_then(Value::as_bool).unwrap_or(false),
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let resp = client
+        .post(format!("http://{bind_addr}{endpoint}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Vision approval request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision approval rejected", resp).await);
+    }
+    Ok(())
+}
+
+async fn post_vision_mic(bind_addr: &str, active: bool) -> Result<(), String> {
+    let client = build_http_client(Duration::from_secs(3))?;
+    let resp = client
+        .post(format!("http://{bind_addr}/api/voice"))
+        .json(&json!({ "mic_streaming": active }))
+        .send()
+        .await
+        .map_err(|e| format!("Vision mic update failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(extract_http_error("Vision mic update rejected", resp).await);
+    }
+    Ok(())
 }
 
 fn sidecar_alive(state: &tauri::State<'_, AppState>) -> bool {
@@ -462,36 +733,69 @@ fn sidecar_alive(state: &tauri::State<'_, AppState>) -> bool {
     false
 }
 
+fn cleanup_children(state: &AppState) {
+    if let Ok(mut guard) = state.vision_sidecar.lock() {
+        if let Some(mut child) = guard.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+    if let Ok(mut tasks) = state.running_tasks.lock() {
+        for (_, mut child) in tasks.drain() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 #[tauri::command]
 async fn get_runtime_overview(state: tauri::State<'_, AppState>) -> Result<RuntimeOverview, String> {
     let home = alpha_home();
     let settings = load_stored_settings();
-    let servers = load_servers();
-    let providers = provider_statuses();
-    let configured_providers_count = providers.iter().filter(|p| p.configured && !p.local).count();
-    let alpha_bin = find_alpha_binary();
-    let active_agent_count = count_dir_entries(&home.join("active_pids"));
-    let streaming_session_count = count_dir_entries(&home.join("streaming_pids"));
 
     let mut sys = System::new();
     sys.refresh_memory();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+
+    let servers = load_servers(&sys);
+    let active_daemon_count = servers.iter().filter(|s| s.alive).count();
+    let daemon_alive = active_daemon_count > 0;
+    let providers = provider_statuses();
+    let configured_providers_count = providers.iter().filter(|p| p.configured && !p.local).count();
+    let alpha_bin = find_alpha_binary();
+    let active_agent_count = count_alive_pid_files(&home.join("active_pids"), &sys);
+    let streaming_session_count = count_alive_pid_files(&home.join("streaming_pids"), &sys);
+
     let total_gb = (sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
     let avail_gb = (sys.available_memory() as f64) / (1024.0 * 1024.0 * 1024.0);
 
     let managed = sidecar_alive(&state);
-    let vision = fetch_vision_status_internal(&settings.vision_bind_addr, managed).await;
+    // Short probe timeout so local runtime status stays responsive when Vision isn't running.
+    let vision = fetch_vision_status_internal(
+        &settings.vision_bind_addr,
+        managed,
+        Duration::from_millis(800),
+    )
+    .await;
 
     let mut notes = Vec::new();
     if alpha_bin.is_none() {
         notes.push("`alpha` binary not detected on PATH; build it from source to dispatch headless prompts or start ALPHA VISION.".to_string());
     }
+    if !daemon_alive {
+        notes.push("No live `alpha serve` daemon detected in servers.json.".to_string());
+    }
     let projects = load_projects();
+    let connection =
+        compute_runtime_connection(alpha_bin.is_some(), active_daemon_count, vision.reachable);
 
     Ok(RuntimeOverview {
-        connection: "connected".to_string(),
+        connection: connection.to_string(),
         alpha_home_exists: home.is_dir(),
         alpha_home_path: home.display().to_string(),
         alpha_binary_path: alpha_bin.map(|p| p.display().to_string()),
+        daemon_alive,
+        active_daemon_count,
         active_servers: servers,
         configured_providers_count,
         active_agent_count,
@@ -536,7 +840,13 @@ fn create_project(input: CreateProjectInput) -> Result<ProjectRecord, String> {
     let mut record = ProjectRecord {
         id: Uuid::new_v4().to_string(),
         name: input.name.trim().to_string(),
-        path: dir.canonicalize().unwrap_or(dir).display().to_string().trim_start_matches(r"\\?\").to_string(),
+        path: dir
+            .canonicalize()
+            .unwrap_or(dir)
+            .display()
+            .to_string()
+            .trim_start_matches(r"\\?\")
+            .to_string(),
         repository: None,
         branch: None,
         last_activity: Utc::now().to_rfc3339(),
@@ -571,7 +881,11 @@ fn import_project(path: String, name: Option<String>) -> Result<ProjectRecord, S
         return Err(format!("Folder does not exist: {}", raw.display()));
     }
     let canon = raw.canonicalize().unwrap_or(raw);
-    let clean_path = canon.display().to_string().trim_start_matches(r"\\?\").to_string();
+    let clean_path = canon
+        .display()
+        .to_string()
+        .trim_start_matches(r"\\?\")
+        .to_string();
     let derived_name = name
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| {
@@ -582,7 +896,10 @@ fn import_project(path: String, name: Option<String>) -> Result<ProjectRecord, S
         });
 
     let mut list = load_projects();
-    if let Some(existing) = list.iter_mut().find(|p| p.path.eq_ignore_ascii_case(&clean_path)) {
+    if let Some(existing) = list
+        .iter_mut()
+        .find(|p| p.path.eq_ignore_ascii_case(&clean_path))
+    {
         existing.archived = false;
         existing.last_activity = Utc::now().to_rfc3339();
         refresh_project_git_meta(existing);
@@ -664,6 +981,43 @@ fn find_project(project_id: &str) -> Result<ProjectRecord, String> {
         .ok_or_else(|| "Project not found".to_string())
 }
 
+fn read_dir_entries(root: &Path, rel_prefix: &str) -> Vec<FileEntry> {
+    let target = if rel_prefix.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel_prefix)
+    };
+    let mut entries = Vec::new();
+    if let Ok(rd) = fs::read_dir(&target) {
+        for entry in rd.filter_map(Result::ok).take(200) {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == "node_modules" || name == "target" || name == ".git" {
+                continue;
+            }
+            let meta = entry.metadata().ok();
+            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+            let rel_path = if rel_prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{rel_prefix}/{name}")
+            };
+            entries.push(FileEntry {
+                name,
+                path: rel_path,
+                is_dir,
+                size_bytes,
+            });
+        }
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    entries
+}
+
 #[tauri::command]
 fn get_workspace_snapshot(project_id: String) -> Result<WorkspaceSnapshot, String> {
     let mut project = find_project(&project_id)?;
@@ -705,7 +1059,11 @@ fn get_workspace_snapshot(project_id: String) -> Result<WorkspaceSnapshot, Strin
                 let fpath = line[3..].trim().to_string();
                 git_files.push(GitChangedFile {
                     path: fpath,
-                    status: if status.is_empty() { "M".to_string() } else { status },
+                    status: if status.is_empty() {
+                        "M".to_string()
+                    } else {
+                        status
+                    },
                     staged: x != ' ' && x != '?',
                 });
             }
@@ -729,26 +1087,7 @@ fn get_workspace_snapshot(project_id: String) -> Result<WorkspaceSnapshot, Strin
         }
     }
 
-    let mut top_entries = Vec::new();
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for entry in rd.filter_map(Result::ok).take(120) {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "node_modules" || name == "target" || name == ".git" {
-                continue;
-            }
-            let meta = entry.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-            let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-            top_entries.push(FileEntry {
-                name: name.clone(),
-                path: name,
-                is_dir,
-                size_bytes,
-            });
-        }
-    }
-    top_entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-
+    let top_entries = read_dir_entries(&dir, "");
     let readme_preview = ["README.md", "readme.md", "README.txt"]
         .into_iter()
         .map(|n| dir.join(n))
@@ -769,6 +1108,31 @@ fn get_workspace_snapshot(project_id: String) -> Result<WorkspaceSnapshot, Strin
 }
 
 #[tauri::command]
+fn list_workspace_dir(project_id: String, relative_path: String) -> Result<Vec<FileEntry>, String> {
+    let project = find_project(&project_id)?;
+    let root = PathBuf::from(&project.path)
+        .canonicalize()
+        .map_err(|e| format!("Workspace unavailable: {e}"))?;
+    let trimmed = relative_path.trim().replace('\\', "/");
+    let clean = trimmed.trim_matches('/');
+    if clean.is_empty() {
+        return Ok(read_dir_entries(&root, ""));
+    }
+    let rel = Path::new(clean);
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("Access outside workspace is blocked.".to_string());
+    }
+    let target = root
+        .join(rel)
+        .canonicalize()
+        .map_err(|e| format!("Folder not found: {e}"))?;
+    if !target.starts_with(&root) || !target.is_dir() {
+        return Err("Access outside workspace is blocked.".to_string());
+    }
+    Ok(read_dir_entries(&root, clean))
+}
+
+#[tauri::command]
 fn read_workspace_file(project_id: String, relative_path: String) -> Result<FileReadResult, String> {
     let project = find_project(&project_id)?;
     let root = PathBuf::from(&project.path)
@@ -776,16 +1140,15 @@ fn read_workspace_file(project_id: String, relative_path: String) -> Result<File
         .map_err(|e| format!("Workspace unavailable: {e}"))?;
 
     let rel = Path::new(&relative_path);
-    if rel.is_absolute()
-        || rel.components().any(|c| matches!(c, Component::ParentDir))
-    {
+    if rel.is_absolute() || rel.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("Access outside workspace is blocked.".to_string());
     }
 
     if is_sensitive_path(&relative_path) {
         return Ok(FileReadResult {
             path: relative_path,
-            content: "[Redacted: sensitive file contents are never displayed in the desktop UI.]".to_string(),
+            content: "[Redacted: sensitive file contents are never displayed in the desktop UI.]"
+                .to_string(),
             truncated: false,
             redacted: true,
         });
@@ -802,7 +1165,11 @@ fn read_workspace_file(project_id: String, relative_path: String) -> Result<File
     let bytes = fs::read(&target).map_err(|e| format!("Could not read file: {e}"))?;
     const MAX_BYTES: usize = 128 * 1024;
     let truncated = bytes.len() > MAX_BYTES;
-    let slice = if truncated { &bytes[..MAX_BYTES] } else { &bytes[..] };
+    let slice = if truncated {
+        &bytes[..MAX_BYTES]
+    } else {
+        &bytes[..]
+    };
     let content = String::from_utf8_lossy(slice).to_string();
 
     Ok(FileReadResult {
@@ -811,6 +1178,70 @@ fn read_workspace_file(project_id: String, relative_path: String) -> Result<File
         truncated,
         redacted: false,
     })
+}
+
+fn validate_attachment_path(raw: &str) -> Result<AttachmentMetadata, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Attachment path cannot be empty.".to_string());
+    }
+    let path = PathBuf::from(trimmed);
+    let canon = path
+        .canonicalize()
+        .map_err(|e| format!("Attachment not accessible ({trimmed}): {e}"))?;
+    if !canon.is_file() {
+        return Err(format!("Attachment is not a regular file: {}", canon.display()));
+    }
+    let clean_path = canon
+        .display()
+        .to_string()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    if is_sensitive_path(&clean_path) {
+        return Err(format!(
+            "Refusing to attach sensitive credential file: {}",
+            canon
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        ));
+    }
+    if let Some(ext) = canon.extension().and_then(|e| e.to_str()) {
+        if BLOCKED_ATTACHMENT_EXTS
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(ext))
+        {
+            return Err(format!("Unsupported binary file type: .{ext}"));
+        }
+    }
+    let meta = fs::metadata(&canon).map_err(|e| format!("Could not read file metadata: {e}"))?;
+    if meta.len() > MAX_ATTACHMENT_BYTES {
+        return Err(format!(
+            "{} exceeds the 25 MB attachment limit.",
+            canon
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| clean_path.clone())
+        ));
+    }
+    let name = canon
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| clean_path.clone());
+    Ok(AttachmentMetadata {
+        path: clean_path,
+        name,
+        size: meta.len(),
+    })
+}
+
+#[tauri::command]
+fn stat_attachment_files(paths: Vec<String>) -> Result<Vec<AttachmentMetadata>, String> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        out.push(validate_attachment_path(&p)?);
+    }
+    Ok(out)
 }
 
 fn run_shell_in_dir(dir: &Path, command_str: &str) -> Result<TestRunResult, String> {
@@ -830,12 +1261,14 @@ fn run_shell_in_dir(dir: &Path, command_str: &str) -> Result<TestRunResult, Stri
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().map_err(|e| format!("Failed to start command: {e}"))?;
+    let out = cmd
+        .output()
+        .map_err(|e| format!("Failed to start command: {e}"))?;
     let duration_ms = start.elapsed().as_millis() as u64;
     let exit_code = out.status.code().unwrap_or(-1);
     let clamp = |b: &[u8]| -> String {
         let s = String::from_utf8_lossy(b);
-        s.chars().take(24_000).collect()
+        redact_secrets(&s.chars().take(24_000).collect::<String>())
     };
     Ok(TestRunResult {
         command: command_str.to_string(),
@@ -869,7 +1302,11 @@ fn run_project_tests(project_id: String, command: Option<String>) -> Result<Test
     let result = run_shell_in_dir(&dir, &chosen)?;
     append_activity(
         "test_executed",
-        format!("Checks {}: {}", if result.passed { "passed" } else { "failed" }, chosen),
+        format!(
+            "Checks {}: {}",
+            if result.passed { "passed" } else { "failed" },
+            chosen
+        ),
         format!("Exit {} in {} ms", result.exit_code, result.duration_ms),
         Some(project.name),
         None,
@@ -883,6 +1320,43 @@ fn run_workspace_command(project_id: String, command: String) -> Result<TestRunR
     let project = find_project(&project_id)?;
     let dir = PathBuf::from(&project.path);
     run_shell_in_dir(&dir, command.trim())
+}
+
+fn format_prompt_with_mode_and_attachments(
+    prompt: &str,
+    mode: &str,
+    attachments: &[String],
+) -> Result<String, String> {
+    let mut parts = Vec::new();
+    match mode {
+        "review" => parts.push(
+            "[Mode: Plan] Produce a clear step-by-step execution plan first and ask before applying edits."
+                .to_string(),
+        ),
+        "assist" => parts.push(
+            "[Mode: Assist] Explain impactful edits and verify changes with checks before finishing."
+                .to_string(),
+        ),
+        _ => {}
+    }
+    parts.push(prompt.trim().to_string());
+    if !attachments.is_empty() {
+        let mut validated = Vec::with_capacity(attachments.len());
+        for raw in attachments {
+            let meta = validate_attachment_path(raw)?;
+            validated.push(meta.path);
+        }
+        parts.push(format!("Attached files:\n- {}", validated.join("\n- ")));
+    }
+    Ok(parts.join("\n\n"))
+}
+
+fn read_log_tail(path: &Path, max_bytes: u64) -> String {
+    let Ok(bytes) = fs::read(path) else {
+        return String::new();
+    };
+    let start = bytes.len().saturating_sub(max_bytes as usize);
+    redact_secrets(&String::from_utf8_lossy(&bytes[start..])).trim().to_string()
 }
 
 #[tauri::command]
@@ -904,10 +1378,19 @@ fn submit_prompt(
         });
     };
 
+    let final_prompt = format_prompt_with_mode_and_attachments(
+        &submission.prompt,
+        &submission.mode,
+        &submission.attachments,
+    )?;
+
     let mut cmd = Command::new(alpha_bin);
     cmd.args(["run", "--no-update"]);
     if let Some(model) = submission.model.filter(|m| !m.trim().is_empty()) {
         cmd.args(["--model", &model]);
+    }
+    for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
+        cmd.env(k, v);
     }
     let project_name = if let Some(pid) = submission.project_id.as_deref() {
         if let Ok(p) = find_project(pid) {
@@ -919,24 +1402,34 @@ fn submit_prompt(
     } else {
         None
     };
-    let final_prompt = if submission.attachments.is_empty() {
-        submission.prompt.clone()
-    } else {
-        format!(
-            "{}\n\nAttached files: {}",
-            submission.prompt,
-            submission.attachments.join(", ")
-        )
-    };
-    cmd.arg(&final_prompt);
+
+    let log_dir = task_logs_dir();
+    let _ = fs::create_dir_all(&log_dir);
+    let temp_id = Uuid::new_v4().simple().to_string();
+    let log_path = log_dir.join(format!("task-{temp_id}.log"));
+    let stdout_file = fs::File::create(&log_path)
+        .map_err(|e| format!("Could not create task output log: {e}"))?;
+    let stderr_file = stdout_file
+        .try_clone()
+        .map_err(|e| format!("Could not clone task output log: {e}"))?;
+    cmd.stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .arg(&final_prompt);
+
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
+
     match cmd.spawn() {
         Ok(child) => {
-            let task_id = format!("pid-{}", child.id());
+            let pid = child.id();
+            let task_id = format!("pid-{pid}");
+            log_event(
+                "INFO",
+                &format!("Spawned alpha run ({task_id}, mode={})", submission.mode),
+            );
             {
                 let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
                 tasks.insert(task_id.clone(), child);
@@ -945,14 +1438,82 @@ fn submit_prompt(
                 "task_assigned",
                 "Submitted prompt to ALPHA CODE",
                 submission.prompt.chars().take(120).collect::<String>(),
-                project_name,
+                project_name.clone(),
                 Some("alpha-cli".to_string()),
                 "info",
             );
+
+            // Lightweight exit watcher so completed/failed runs update Activity automatically.
+            let tasks_arc = Arc::clone(&state.running_tasks);
+            let watch_id = task_id.clone();
+            let watch_log = log_path.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let status = {
+                    let Ok(mut map) = tasks_arc.lock() else {
+                        return;
+                    };
+                    let Some(child) = map.get_mut(&watch_id) else {
+                        return;
+                    };
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            map.remove(&watch_id);
+                            Some(Ok(st))
+                        }
+                        Ok(None) => None,
+                        Err(e) => {
+                            map.remove(&watch_id);
+                            Some(Err(e))
+                        }
+                    }
+                };
+                if let Some(done) = status {
+                    let tail = read_log_tail(&watch_log, 1024);
+                    match done {
+                        Ok(st) if st.success() => {
+                            append_activity(
+                                "task_completed",
+                                format!("Task {watch_id} completed"),
+                                if tail.is_empty() {
+                                    "Exited with status 0.".to_string()
+                                } else {
+                                    tail
+                                },
+                                project_name,
+                                Some("alpha-cli".to_string()),
+                                "success",
+                            );
+                        }
+                        Ok(st) => {
+                            append_activity(
+                                "error",
+                                format!("Task {watch_id} failed ({st})"),
+                                if tail.is_empty() {
+                                    format!("See {}", watch_log.display())
+                                } else {
+                                    tail
+                                },
+                                project_name,
+                                Some("alpha-cli".to_string()),
+                                "error",
+                            );
+                        }
+                        Err(e) => {
+                            log_event("ERROR", &format!("Watcher error for {watch_id}: {e}"));
+                        }
+                    }
+                    return;
+                }
+            });
+
             Ok(PromptSubmitResult {
                 accepted: true,
                 mode: submission.mode,
-                message: format!("Started local task ({task_id}). Track progress in Activity or Agents."),
+                message: format!(
+                    "Started local task ({task_id}). Logs: {}.",
+                    log_path.display()
+                ),
                 task_id: Some(task_id),
                 exit_code: None,
                 output_preview: None,
@@ -963,7 +1524,10 @@ fn submit_prompt(
 }
 
 #[tauri::command]
-fn stop_submitted_task(state: tauri::State<'_, AppState>, task_id: String) -> Result<ActionReply, String> {
+fn stop_submitted_task(
+    state: tauri::State<'_, AppState>,
+    task_id: String,
+) -> Result<ActionReply, String> {
     let mut tasks = state.running_tasks.lock().unwrap_or_else(|e| e.into_inner());
     let Some(mut child) = tasks.remove(task_id.trim()) else {
         return Ok(ActionReply {
@@ -998,14 +1562,70 @@ fn stop_submitted_task(state: tauri::State<'_, AppState>, task_id: String) -> Re
     }
 }
 
-#[tauri::command]
-fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
-    let swarm_dir = alpha_home().join("state/swarm");
+fn normalize_agent_status(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "running" | "active" | "working" => "working",
+        "paused" => "paused",
+        "reviewing" | "waiting_approval" => "waiting_approval",
+        "completed" | "done" | "ready" => "completed",
+        "failed" | "crashed" | "error" => "failed",
+        "stopped" | "closed" | "disconnected" => "stopped",
+        _ => "idle",
+    }
+}
+
+fn parse_member_record(swarm_id: &str, fallback_id: &str, m: &Value) -> AgentRecord {
+    let id = m
+        .get("session_id")
+        .or_else(|| m.get("id"))
+        .and_then(Value::as_str)
+        .unwrap_or(fallback_id)
+        .to_string();
+    let label = m
+        .get("friendly_name")
+        .or_else(|| m.get("label"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&id)
+        .to_string();
+    let raw_status = m.get("status").and_then(Value::as_str).unwrap_or("idle");
+    let role = m
+        .get("role")
+        .and_then(|r| {
+            r.as_str()
+                .map(str::to_string)
+                .or_else(|| r.get("other").and_then(Value::as_str).map(str::to_string))
+        })
+        .unwrap_or_else(|| "agent".to_string());
+    let output_tail = m
+        .get("latest_completion_report")
+        .or_else(|| m.get("output_tail"))
+        .or_else(|| m.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    AgentRecord {
+        id,
+        swarm_id: swarm_id.to_string(),
+        label,
+        role,
+        assigned_task: m.get("task_label").and_then(Value::as_str).map(str::to_string),
+        status: normalize_agent_status(raw_status).to_string(),
+        progress_pct: None,
+        provider: m.get("provider").and_then(Value::as_str).map(str::to_string),
+        context_tokens: m.pointer("/runtime/context_tokens").and_then(Value::as_u64),
+        output_tokens: m.pointer("/runtime/output_tokens").and_then(Value::as_u64),
+        heartbeat_age_secs: m.get("status_age_secs").and_then(Value::as_u64),
+        blocked_by: Vec::new(),
+        output_tail,
+    }
+}
+
+fn parse_agents_snapshot_dir(swarm_dir: &Path, raw_events_count: usize) -> AgentsSnapshot {
     let mut agents = Vec::new();
     let mut tasks = Vec::new();
     let mut swarms_loaded = 0usize;
 
-    if let Ok(rd) = fs::read_dir(&swarm_dir) {
+    if let Ok(rd) = fs::read_dir(swarm_dir) {
         for entry in rd.filter_map(Result::ok) {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -1014,7 +1634,7 @@ fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
             let Ok(raw) = fs::read_to_string(&path) else {
                 continue;
             };
-            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+            let Ok(val) = serde_json::from_str::<Value>(strip_utf8_bom(&raw)) else {
                 continue;
             };
             swarms_loaded += 1;
@@ -1022,35 +1642,23 @@ fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
                 .get("swarm_id")
                 .and_then(Value::as_str)
                 .map(str::to_string)
-                .unwrap_or_else(|| path.file_stem().unwrap_or_default().to_string_lossy().to_string());
+                .unwrap_or_else(|| {
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string()
+                });
 
-            if let Some(members) = val.get("members").and_then(Value::as_object) {
+            // Canonical alpha schema (`PersistedSwarmState.members`) is a JSON array.
+            if let Some(arr) = val.get("members").and_then(Value::as_array) {
+                for (idx, m) in arr.iter().enumerate() {
+                    let fallback = format!("member-{idx}");
+                    agents.push(parse_member_record(&swarm_id, &fallback, m));
+                }
+            } else if let Some(members) = val.get("members").and_then(Value::as_object) {
+                // Backward-compatible fallback for older object-keyed snapshots.
                 for (mid, m) in members {
-                    let raw_status = m.get("status").and_then(Value::as_str).unwrap_or("idle").to_lowercase();
-                    let status = match raw_status.as_str() {
-                        "running" | "active" | "working" => "working",
-                        "paused" => "paused",
-                        "reviewing" | "waiting_approval" => "waiting_approval",
-                        "completed" | "done" => "completed",
-                        "failed" | "crashed" => "failed",
-                        "stopped" | "closed" | "disconnected" => "stopped",
-                        _ => "idle",
-                    };
-                    agents.push(AgentRecord {
-                        id: mid.clone(),
-                        swarm_id: swarm_id.clone(),
-                        label: m.get("friendly_name").or_else(|| m.get("label")).and_then(Value::as_str).unwrap_or(mid).to_string(),
-                        role: m.get("role").and_then(Value::as_str).unwrap_or("worker").to_string(),
-                        assigned_task: m.get("task_label").and_then(Value::as_str).map(str::to_string),
-                        status: status.to_string(),
-                        progress_pct: None,
-                        provider: m.get("provider").and_then(Value::as_str).map(str::to_string),
-                        context_tokens: m.pointer("/runtime/context_tokens").and_then(Value::as_u64),
-                        output_tokens: m.pointer("/runtime/output_tokens").and_then(Value::as_u64),
-                        heartbeat_age_secs: m.get("status_age_secs").and_then(Value::as_u64),
-                        blocked_by: Vec::new(),
-                        output_tail: m.get("output_tail").and_then(Value::as_str).map(str::to_string),
-                    });
+                    agents.push(parse_member_record(&swarm_id, mid, m));
                 }
             }
 
@@ -1060,13 +1668,29 @@ fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
                         id: it.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
                         swarm_id: swarm_id.clone(),
                         content: it.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
-                        status: it.get("status").and_then(Value::as_str).unwrap_or("pending").to_string(),
-                        priority: it.get("priority").and_then(Value::as_str).unwrap_or("medium").to_string(),
-                        assigned_to: it.get("assigned_to").and_then(Value::as_str).map(str::to_string),
+                        status: it
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("pending")
+                            .to_string(),
+                        priority: it
+                            .get("priority")
+                            .and_then(Value::as_str)
+                            .unwrap_or("medium")
+                            .to_string(),
+                        assigned_to: it
+                            .get("assigned_to")
+                            .and_then(Value::as_str)
+                            .map(str::to_string),
                         blocked_by: it
                             .get("blocked_by")
                             .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
                             .unwrap_or_default(),
                     });
                 }
@@ -1074,17 +1698,41 @@ fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
         }
     }
 
-    Ok(AgentsSnapshot {
-        connection: "connected".to_string(),
+    let mut sys = System::new();
+    sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+    let daemon_alive = load_servers(&sys).iter().any(|s| s.alive);
+    let connection = if daemon_alive {
+        "connected"
+    } else if swarms_loaded > 0 {
+        "degraded"
+    } else {
+        "offline"
+    };
+
+    AgentsSnapshot {
+        connection: connection.to_string(),
         agents,
         tasks,
         swarms_loaded,
-        raw_events_count: read_json_vec::<ActivityEvent>(&activity_path()).len(),
-    })
+        raw_events_count,
+    }
 }
 
 #[tauri::command]
-fn control_agent(agent_id: String, action: String, note: Option<String>) -> Result<ActionReply, String> {
+fn get_agents_snapshot() -> Result<AgentsSnapshot, String> {
+    let raw_events_count = read_json_vec::<ActivityEvent>(&activity_path()).len();
+    Ok(parse_agents_snapshot_dir(
+        &alpha_home().join("state/swarm"),
+        raw_events_count,
+    ))
+}
+
+#[tauri::command]
+fn control_agent(
+    agent_id: String,
+    action: String,
+    note: Option<String>,
+) -> Result<ActionReply, String> {
     append_activity(
         "system",
         format!("Agent control requested ({action})"),
@@ -1095,7 +1743,7 @@ fn control_agent(agent_id: String, action: String, note: Option<String>) -> Resu
     );
     Ok(ActionReply {
         ok: false,
-        message: "Live daemon control IPC is not yet wired to this standalone desktop shell. Use `alpha` TUI or CLI to interrupt running swarm members.".to_string(),
+        message: "Live daemon control IPC (Windows Named Pipe client) is not yet wired to this standalone desktop shell. Use `alpha` TUI or CLI to control running swarm members.".to_string(),
     })
 }
 
@@ -1103,7 +1751,7 @@ fn control_agent(agent_id: String, action: String, note: Option<String>) -> Resu
 async fn get_vision_status(state: tauri::State<'_, AppState>) -> Result<VisionStatus, String> {
     let settings = load_stored_settings();
     let managed = sidecar_alive(&state);
-    Ok(fetch_vision_status_internal(&settings.vision_bind_addr, managed).await)
+    Ok(fetch_vision_status_internal(&settings.vision_bind_addr, managed, Duration::from_secs(3)).await)
 }
 
 #[tauri::command]
@@ -1120,26 +1768,76 @@ async fn vision_action(
             let Some(alpha_bin) = find_alpha_binary() else {
                 return Err("`alpha` binary not found on PATH. Build it with `cargo build --release --bin alpha` or launch `alpha vision ui` manually.".to_string());
             };
+            let log_dir = task_logs_dir();
+            let _ = fs::create_dir_all(&log_dir);
+            let err_log = log_dir.join("vision-sidecar.log");
+            let stderr_file = fs::File::create(&err_log)
+                .map_err(|e| format!("Could not create Vision sidecar log: {e}"))?;
+
             let mut cmd = Command::new(alpha_bin);
-            cmd.args(["vision", "ui", "--bind", &bind]);
+            cmd.args(["vision", "ui", "--bind", &bind])
+                .stdout(Stdio::null())
+                .stderr(Stdio::from(stderr_file));
+            for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
+                cmd.env(k, v);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(0x0800_0000);
             }
             let child = cmd
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("Could not start alpha vision ui: {e}"))?;
             {
                 let mut guard = state.vision_sidecar.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(child);
             }
-            tokio::time::sleep(Duration::from_millis(650)).await;
+
+            // Poll up to 5 seconds, aborting immediately if the sidecar exits early.
+            let mut ready = false;
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                if !sidecar_alive(&state) {
+                    let tail = read_log_tail(&err_log, 1024);
+                    return Err(format!(
+                        "ALPHA VISION exited before becoming ready. {}",
+                        if tail.is_empty() {
+                            format!("See {}", err_log.display())
+                        } else {
+                            tail
+                        }
+                    ));
+                }
+                let probe =
+                    fetch_vision_status_internal(&bind, true, Duration::from_millis(400)).await;
+                if probe.reachable {
+                    ready = true;
+                    break;
+                }
+            }
+            if !ready {
+                let tail = read_log_tail(&err_log, 1024);
+                return Err(format!(
+                    "ALPHA VISION did not respond on {bind} within 5s. {}",
+                    tail
+                ));
+            }
         }
-        append_activity("visual_verification", "Started ALPHA VISION session", format!("Listening on {bind}"), None, Some("alpha-vision".to_string()), "info");
-        return Ok(fetch_vision_status_internal(&bind, sidecar_alive(&state)).await);
+        // Sync desktop privacy preference (`vision_local_only`) to the running Vision service.
+        let _ = sync_vision_local_only(&bind, settings.vision_local_only).await;
+        append_activity(
+            "visual_verification",
+            "Started ALPHA VISION session",
+            format!("Listening on {bind}"),
+            None,
+            Some("alpha-vision".to_string()),
+            "info",
+        );
+        return Ok(
+            fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3))
+                .await,
+        );
     }
 
     let endpoint = match action.as_str() {
@@ -1150,7 +1848,7 @@ async fn vision_action(
         "reset" => "/api/reset",
         _ => return Err(format!("Unsupported vision action: {action}")),
     };
-    let client = build_http_client()?;
+    let client = build_http_client(Duration::from_secs(3))?;
     let resp = client
         .post(format!("http://{bind}{endpoint}"))
         .json(&payload.unwrap_or_else(|| json!({})))
@@ -1158,8 +1856,7 @@ async fn vision_action(
         .await
         .map_err(|e| format!("ALPHA VISION unreachable: {e}"))?;
     if !resp.status().is_success() {
-        let txt = resp.text().await.unwrap_or_default();
-        return Err(format!("Vision error: {txt}"));
+        return Err(extract_http_error("Vision error", resp).await);
     }
     append_activity(
         "visual_verification",
@@ -1169,7 +1866,9 @@ async fn vision_action(
         Some("alpha-vision".to_string()),
         if action == "stop" { "warning" } else { "info" },
     );
-    Ok(fetch_vision_status_internal(&bind, sidecar_alive(&state)).await)
+    Ok(
+        fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3)).await,
+    )
 }
 
 #[tauri::command]
@@ -1179,16 +1878,22 @@ async fn vision_confirm(
     approve: bool,
 ) -> Result<VisionStatus, String> {
     let bind = load_stored_settings().vision_bind_addr;
-    let client = build_http_client()?;
-    let endpoint = if approve { "/api/confirm" } else { "/api/deny" };
-    let body = if approve { json!({ "ticket_id": ticket_id }) } else { json!({}) };
-    client
-        .post(format!("http://{bind}{endpoint}"))
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| format!("Vision approval failed: {e}"))?;
-    Ok(fetch_vision_status_internal(&bind, sidecar_alive(&state)).await)
+    post_vision_confirm(&bind, ticket_id, approve).await?;
+    append_activity(
+        "visual_verification",
+        if approve {
+            format!("Approved desktop action ticket #{ticket_id}")
+        } else {
+            format!("Denied desktop action ticket #{ticket_id}")
+        },
+        format!("Confirmed via {bind}"),
+        None,
+        Some("alpha-vision".to_string()),
+        if approve { "success" } else { "warning" },
+    );
+    Ok(
+        fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3)).await,
+    )
 }
 
 #[tauri::command]
@@ -1197,14 +1902,16 @@ async fn vision_set_mic(
     active: bool,
 ) -> Result<VisionStatus, String> {
     let bind = load_stored_settings().vision_bind_addr;
-    let client = build_http_client()?;
-    client
-        .post(format!("http://{bind}/api/voice"))
-        .json(&json!({ "mic_streaming": active }))
-        .send()
-        .await
-        .map_err(|e| format!("Vision mic update failed: {e}"))?;
-    Ok(fetch_vision_status_internal(&bind, sidecar_alive(&state)).await)
+    post_vision_mic(&bind, active).await?;
+    let status =
+        fetch_vision_status_internal(&bind, sidecar_alive(&state), Duration::from_secs(3)).await;
+    if active && !status.mic_streaming {
+        let mode = &status.voice_mode;
+        return Err(format!(
+            "Microphone could not be enabled while ALPHA VISION voice mode is `{mode}`."
+        ));
+    }
+    Ok(status)
 }
 
 #[tauri::command]
@@ -1251,48 +1958,6 @@ fn open_project_folder(project_id: String) -> Result<(), String> {
     Ok(())
 }
 
-fn read_mcp_summaries() -> Vec<McpServerSummary> {
-    let raw = match fs::read_to_string(mcp_config_path()) {
-        Ok(s) => s,
-        Err(_) => return Vec::new(),
-    };
-    let val: Value = match serde_json::from_str(&raw) {
-        Ok(v) => v,
-        Err(_) => return Vec::new(),
-    };
-    let Some(map) = val.get("mcpServers").and_then(Value::as_object) else {
-        return Vec::new();
-    };
-    map.iter()
-        .map(|(name, cfg)| {
-            let has_url = cfg.get("url").and_then(Value::as_str).is_some();
-            let transport = cfg
-                .get("type")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| if has_url { "http".to_string() } else { "stdio".to_string() });
-            let target_label = cfg
-                .get("url")
-                .or_else(|| cfg.get("command"))
-                .and_then(Value::as_str)
-                .unwrap_or("configured")
-                .to_string();
-            let has_auth_header = cfg
-                .get("headers")
-                .and_then(Value::as_object)
-                .map(|h| !h.is_empty())
-                .unwrap_or(false);
-            McpServerSummary {
-                name: name.clone(),
-                transport,
-                target_label,
-                has_auth_header,
-                enabled: true,
-            }
-        })
-        .collect()
-}
-
 fn build_app_settings() -> AppSettings {
     let s = load_stored_settings();
     AppSettings {
@@ -1311,8 +1976,8 @@ fn build_app_settings() -> AppSettings {
         reduce_motion_override: s.reduce_motion_override,
         advanced_mode: s.advanced_mode,
         providers: provider_statuses(),
-        mcp_servers: read_mcp_summaries(),
-        config_path: alpha_home().join("config.toml").display().to_string(),
+        mcp_servers: read_mcp_summaries_from(&mcp_config_path()),
+        config_path: settings_path().display().to_string(),
         mcp_config_path: mcp_config_path().display().to_string(),
     }
 }
@@ -1323,8 +1988,9 @@ fn get_settings() -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> {
+async fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> {
     let mut s = load_stored_settings();
+    let mut sync_local_only = None;
     if let Some(v) = input.theme {
         s.theme = v;
     }
@@ -1348,6 +2014,7 @@ fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> {
     }
     if let Some(v) = input.vision_local_only {
         s.vision_local_only = v;
+        sync_local_only = Some(v);
     }
     if let Some(v) = input.vision_bind_addr {
         s.vision_bind_addr = v;
@@ -1368,91 +2035,77 @@ fn save_settings(input: SaveSettingsInput) -> Result<AppSettings, String> {
         s.advanced_mode = v;
     }
     write_json_atomic(&settings_path(), &s)?;
+    if let Some(local_only) = sync_local_only {
+        // Best-effort sync when Vision is currently running (never blocks offline saving).
+        let _ = sync_vision_local_only(&s.vision_bind_addr, local_only).await;
+    }
     Ok(build_app_settings())
 }
 
 #[tauri::command]
 fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply, String> {
-    let env_name = match provider_id.as_str() {
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "openai" => "OPENAI_API_KEY",
-        "gemini" => "GEMINI_API_KEY",
-        "openrouter" => "OPENROUTER_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        other => return Err(format!("Unsupported provider: {other}")),
-    };
-    let clean = api_key.trim();
-    if clean.is_empty() || clean.contains('\n') || clean.contains('\r') {
-        return Err("Invalid API key format.".to_string());
-    }
-    let path = secrets_path();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let mut lines: Vec<String> = fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .filter(|l| !l.trim_start().starts_with(&format!("{env_name}=")))
-        .map(str::to_string)
-        .collect();
-    lines.push(format!("{env_name}={clean}"));
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, lines.join("\n") + "\n").map_err(|e| e.to_string())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    let env_name = env_var_for_provider(&provider_id)?;
+    let clean = validate_api_key(&api_key)?;
+    save_secret_to_keyring(env_name, &clean)?;
     append_activity(
         "system",
         format!("Updated credential for {provider_id}"),
-        "Stored locally (write-only; never echoed to UI).",
+        "Stored in OS credential vault (write-only; never echoed to UI or logs).",
         None,
         None,
         "success",
     );
     Ok(ActionReply {
         ok: true,
-        message: format!("Stored {env_name} locally in write-only storage."),
+        message: format!("Stored {env_name} in your OS credential vault (write-only)."),
     })
 }
 
 #[tauri::command]
 fn add_mcp_server(name: String, transport: String, target: String) -> Result<AppSettings, String> {
-    let path = mcp_config_path();
-    let mut val: Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "mcpServers": {} }));
-    if !val.get("mcpServers").map(Value::is_object).unwrap_or(false) {
-        val["mcpServers"] = json!({});
-    }
-    let entry = if transport == "http" || transport == "sse" {
-        json!({ "type": transport, "url": target.trim() })
-    } else {
-        let mut parts = target.split_whitespace();
-        let cmd = parts.next().unwrap_or("");
-        let args: Vec<&str> = parts.collect();
-        json!({ "command": cmd, "args": args })
-    };
-    val["mcpServers"][name.trim()] = entry;
-    write_json_atomic(&path, &val)?;
+    add_mcp_server_to(&mcp_config_path(), &name, &transport, &target)?;
     Ok(build_app_settings())
 }
 
 #[tauri::command]
 fn remove_mcp_server(name: String) -> Result<AppSettings, String> {
-    let path = mcp_config_path();
-    let mut val: Value = fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| json!({ "mcpServers": {} }));
-    if let Some(map) = val.get_mut("mcpServers").and_then(Value::as_object_mut) {
-        map.remove(name.trim());
-    }
-    write_json_atomic(&path, &val)?;
+    remove_mcp_server_from(&mcp_config_path(), &name)?;
     Ok(build_app_settings())
+}
+
+/// Build safe Windows shell invocation args compatible with both PowerShell 5.1 and pwsh 7+.
+/// Note: Windows PowerShell 5.1 silently ignores `-WorkingDirectory`, so we explicitly emit
+/// `Set-Location -LiteralPath '...'` (with single quotes doubled) AND set `Command::current_dir`.
+fn build_windows_terminal_args(dir: &Path, use_pwsh: bool) -> (String, Vec<String>) {
+    let raw = dir.display().to_string();
+    let clean = raw.trim_start_matches(r"\\?\");
+    let escaped = clean.replace('\'', "''");
+    if use_pwsh {
+        (
+            "pwsh.exe".to_string(),
+            vec![
+                "-NoExit".to_string(),
+                "-WorkingDirectory".to_string(),
+                clean.to_string(),
+            ],
+        )
+    } else {
+        (
+            "powershell.exe".to_string(),
+            vec![
+                "-NoExit".to_string(),
+                "-Command".to_string(),
+                format!("Set-Location -LiteralPath '{escaped}'"),
+            ],
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn has_pwsh_on_path() -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join("pwsh.exe").is_file()))
+        .unwrap_or(false)
 }
 
 #[tauri::command]
@@ -1464,10 +2117,17 @@ fn launch_terminal_in_project(project_id: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new("cmd")
-            .args(["/C", "start", "powershell", "-NoExit", "-WorkingDirectory", &project.path])
+        use std::os::windows::process::CommandExt;
+        let use_pwsh = has_pwsh_on_path();
+        let (shell, shell_args) = build_windows_terminal_args(&dir, use_pwsh);
+        // CREATE_NEW_CONSOLE ensures the spawned shell opens interactively in its own window
+        // while inheriting `current_dir(&dir)` directly (no fragile `cmd /C start` quoting!).
+        Command::new(shell)
+            .args(shell_args)
+            .current_dir(&dir)
+            .creation_flags(0x0000_0010)
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Could not launch terminal: {e}"))?;
     }
     #[cfg(target_os = "macos")]
     {
@@ -1496,12 +2156,16 @@ fn start_daemon() -> Result<ActionReply, String> {
     };
     let mut cmd = Command::new(alpha_bin);
     cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
+    for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
+        cmd.env(k, v);
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    cmd.spawn().map_err(|e| format!("Failed to spawn alpha serve: {e}"))?;
+    cmd.spawn()
+        .map_err(|e| format!("Failed to spawn alpha serve: {e}"))?;
     Ok(ActionReply {
         ok: true,
         message: "Started `alpha serve` in the background.".to_string(),
@@ -1509,7 +2173,10 @@ fn start_daemon() -> Result<ActionReply, String> {
 }
 
 pub fn run() {
-    tauri::Builder::default()
+    logger::init_logging(&alpha_home());
+
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             get_runtime_overview,
@@ -1519,7 +2186,9 @@ pub fn run() {
             update_project_flags,
             remove_project,
             get_workspace_snapshot,
+            list_workspace_dir,
             read_workspace_file,
+            stat_attachment_files,
             run_project_tests,
             run_workspace_command,
             submit_prompt,
@@ -1541,6 +2210,219 @@ pub fn run() {
             launch_terminal_in_project,
             start_daemon,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running ALPHA CODE Desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building ALPHA CODE Desktop");
+
+    app.run(|handle, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            log_event("INFO", "Shutting down managed child processes");
+            let state = handle.state::<AppState>();
+            cleanup_children(&state);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn parses_all_five_vision_fields_from_real_schema() {
+        let status_json = json!({
+            "status": {
+                "capabilities": { "os": "windows", "display_server": "win32-gdi-dwm", "screen_capture": true, "mouse_control": true, "keyboard_control": true, "unsupported_reasons": [] },
+                "safety": {
+                    "state": "REVIEWING",
+                    "active_lease": { "lease_id": 1, "owner_agent_id": "qa_agent", "acquired_at_ms": 100 },
+                    "last_stop_reason": "user halt",
+                    "pending_confirmation": {
+                        "ticket_id": 7,
+                        "summary": "type_text: action explicitly flagged destructive",
+                        "reason": "action explicitly flagged destructive"
+                    },
+                    "audit_tail": [
+                        { "seq": 1, "timestamp_ms": 1, "actor": "a", "event": "lease_acquired", "detail": "ok" },
+                        { "seq": 2, "timestamp_ms": 2, "actor": "a", "event": "reviewing_required", "detail": "stop" }
+                    ]
+                },
+                "provider": { "provider": "ollama", "model": "qwen2.5-vl", "local_only": false },
+                "voice": { "mode": "text_only", "mic_streaming": false },
+                "hud_exclusion_active": true
+            },
+            "preview_data_url": null
+        });
+        let windows_json = json!({
+            "windows": [
+                { "id": 10, "title": "BG", "pid": 1, "rect": { "width": 100, "height": 100 }, "is_foreground": false },
+                { "id": 11, "title": "Editor", "pid": 2, "rect": { "width": 800, "height": 600 }, "is_foreground": true }
+            ]
+        });
+        let wins = parse_vision_windows_json(&windows_json);
+        let vs = parse_vision_status_json("127.0.0.1:8791", &status_json, wins, false);
+        assert_eq!(vs.active_agent.as_deref(), Some("qa_agent"));
+        assert_eq!(vs.active_action.as_deref(), Some("user halt"));
+        assert_eq!(vs.active_window.as_deref(), Some("Editor"));
+        assert_eq!(
+            vs.pending_approval.as_ref().map(|p| p.action_summary.as_str()),
+            Some("type_text: action explicitly flagged destructive")
+        );
+        assert_eq!(vs.audit_log.len(), 2);
+        assert_eq!(vs.audit_log[0].event, "reviewing_required");
+        assert!(!vs.local_only);
+        assert_eq!(vs.voice_mode, "text_only");
+    }
+
+    #[test]
+    fn parses_swarm_array_members_with_bom_and_terminal_states() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-desktop-swarm-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("swarm-1.json");
+        let payload = "\u{FEFF}".to_string()
+            + &json!({
+                "swarm_id": "swarm-1",
+                "members": [
+                    { "session_id": "w1", "friendly_name": "Worker One", "role": "agent", "status": "working", "task_label": "Build UI" },
+                    { "session_id": "w2", "friendly_name": "Worker Two", "role": "agent", "status": "completed", "latest_completion_report": "Done" },
+                    { "session_id": "w3", "role": "agent", "status": "failed", "detail": "Timeout" },
+                    { "session_id": "w4", "role": "agent", "status": "stopped" }
+                ],
+                "plan": {
+                    "items": [
+                        { "id": "t1", "content": "Task 1", "status": "running", "priority": "high", "assigned_to": "w1", "blocked_by": [] }
+                    ]
+                }
+            })
+            .to_string();
+        fs::write(&file, payload.as_bytes()).unwrap();
+
+        let snap = parse_agents_snapshot_dir(&dir, 3);
+        assert_eq!(snap.swarms_loaded, 1);
+        assert_eq!(snap.agents.len(), 4);
+        assert_eq!(snap.tasks.len(), 1);
+        assert_eq!(snap.agents[0].status, "working");
+        assert_eq!(snap.agents[1].status, "completed");
+        assert_eq!(snap.agents[1].output_tail.as_deref(), Some("Done"));
+        assert_eq!(snap.agents[2].status, "failed");
+        assert_eq!(snap.agents[3].status, "stopped");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn counts_only_alive_pid_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-desktop-pid-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let my_pid = std::process::id();
+        fs::write(dir.join("alive_session"), my_pid.to_string()).unwrap();
+        fs::write(dir.join("dead_session"), "99999999").unwrap();
+        fs::write(dir.join("garbage"), "not-a-pid").unwrap();
+
+        let mut sys = System::new();
+        sys.refresh_processes(sysinfo::ProcessesToUpdate::All, true);
+        assert_eq!(count_alive_pid_files(&dir, &sys), 1);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn computes_honest_runtime_connection_states() {
+        assert_eq!(compute_runtime_connection(false, 0, false), "offline");
+        assert_eq!(compute_runtime_connection(true, 0, false), "degraded");
+        assert_eq!(compute_runtime_connection(false, 0, true), "degraded");
+        assert_eq!(compute_runtime_connection(true, 1, false), "connected");
+    }
+
+    #[test]
+    fn builds_safe_windows_terminal_args_for_spaces_and_quotes() {
+        let p = PathBuf::from(r"D:\My Projects\it's alpha");
+        let (exe5, args5) = build_windows_terminal_args(&p, false);
+        assert_eq!(exe5, "powershell.exe");
+        assert_eq!(args5[0], "-NoExit");
+        assert_eq!(args5[1], "-Command");
+        assert_eq!(args5[2], r"Set-Location -LiteralPath 'D:\My Projects\it''s alpha'");
+
+        let (exe7, args7) = build_windows_terminal_args(&p, true);
+        assert_eq!(exe7, "pwsh.exe");
+        assert_eq!(args7[1], "-WorkingDirectory");
+        assert_eq!(args7[2], r"D:\My Projects\it's alpha");
+    }
+
+    #[test]
+    fn vision_confirm_propagates_409_and_succeeds_on_200() {
+        fn spawn_one_shot(status_line: &'static str, body: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap().to_string();
+            std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes());
+                }
+            });
+            addr
+        }
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let addr_409 = spawn_one_shot("409 Conflict", r#"{"error":"ticket mismatch"}"#);
+        let err = rt.block_on(post_vision_confirm(&addr_409, 999, true)).unwrap_err();
+        assert!(err.contains("409"), "expected 409 in {err}");
+        assert!(err.contains("ticket mismatch"), "expected body error in {err}");
+
+        let addr_200 = spawn_one_shot("200 OK", r#"{"state":"IDLE"}"#);
+        assert!(rt.block_on(post_vision_confirm(&addr_200, 1, true)).is_ok());
+    }
+
+    #[test]
+    fn atomic_json_write_leaves_no_tmp_and_roundtrips() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-desktop-atomic-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        let path = dir.join("settings.json");
+        write_json_atomic(&path, &json!({ "ok": true, "n": 42 })).unwrap();
+        let parsed: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(parsed["n"], 42);
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn formats_prompt_with_mode_and_validates_attachment_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-desktop-attach-test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let ok_file = dir.join("notes.txt");
+        let bad_env = dir.join(".env");
+        fs::write(&ok_file, "hello").unwrap();
+        fs::write(&bad_env, "SECRET=1").unwrap();
+
+        let formatted = format_prompt_with_mode_and_attachments(
+            "Explain code",
+            "review",
+            &[ok_file.display().to_string()],
+        )
+        .unwrap();
+        assert!(formatted.contains("[Mode: Plan]"));
+        assert!(formatted.contains("notes.txt"));
+        assert!(validate_attachment_path(&bad_env.display().to_string()).is_err());
+        assert!(validate_attachment_path(&dir.join("missing.txt").display().to_string()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
 }

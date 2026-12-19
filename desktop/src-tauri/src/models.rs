@@ -17,6 +17,8 @@ pub struct RuntimeOverview {
     pub alpha_home_exists: bool,
     pub alpha_home_path: String,
     pub alpha_binary_path: Option<String>,
+    pub daemon_alive: bool,
+    pub active_daemon_count: usize,
     pub active_servers: Vec<DaemonServerInfo>,
     pub configured_providers_count: usize,
     pub active_agent_count: usize,
@@ -208,6 +210,7 @@ pub struct VisionStatus {
     pub model: String,
     pub local_only: bool,
     pub mic_streaming: bool,
+    pub voice_mode: String,
     pub hud_exclusion_active: bool,
     pub active_agent: Option<String>,
     pub active_action: Option<String>,
@@ -230,6 +233,13 @@ pub struct ActivityEvent {
     pub project_name: Option<String>,
     pub agent_label: Option<String>,
     pub severity: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct AttachmentMetadata {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]

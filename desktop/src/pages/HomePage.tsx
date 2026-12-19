@@ -152,7 +152,7 @@ export default function HomePage() {
         project_id: selectedProjectId || null,
         model: selectedModel || null,
         mode,
-        attachments: attachments.map((a) => a.name),
+        attachments: attachments.map((a) => a.path ?? a.name),
       });
       if (res.accepted) {
         setPrompt("");
@@ -192,20 +192,21 @@ export default function HomePage() {
   };
 
   return (
-    <div className="flex min-h-full flex-col justify-between">
-      {/* Generous Swiss Editorial Upper Canvas */}
-      <div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col justify-center px-6 pt-7 pb-3 md:px-10 md:pt-9">
+    <div className="flex h-full flex-col overflow-hidden">
+      {/* Dedicated Scrollable Editorial Canvas (never occluded by composer) */}
+      <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+        <div className="mx-auto flex min-h-full w-full max-w-[820px] flex-col justify-center px-6 pt-4 pb-3 md:px-10 md:pt-6">
         <AnimatedContent>
-          <div className="mb-5 flex items-center gap-3">
+          <div className="mb-3.5 flex items-center gap-3">
             <AlphaMark size={20} />
             <span className="type-eyebrow">ALPHA CODE · {greetingForHour()}</span>
           </div>
 
-          <h1 className="type-display max-w-[16ch]">
+          <h1 className="type-display max-w-[24ch]">
             What would you like to build?
           </h1>
 
-          <p className="mt-4 max-w-[54ch] text-[14.5px] leading-[1.55] text-[var(--text-secondary)]">
+          <p className="mt-3 max-w-[56ch] text-[14.5px] leading-[1.52] text-[var(--text-secondary)]">
             Coordinate local engineering tasks, inspect multi-agent progress, and review changes before anything ships.
           </p>
 
@@ -231,7 +232,7 @@ export default function HomePage() {
         </AnimatedContent>
 
         {/* Minimal Suggested Actions */}
-        <AnimatedContent delay={0.05} className="mt-8">
+        <AnimatedContent delay={0.05} className="mt-6">
           <div className="mb-2 flex items-center justify-between">
             <span className="type-eyebrow">Suggestions</span>
           </div>
@@ -241,7 +242,7 @@ export default function HomePage() {
                 key={qa.id}
                 type="button"
                 onClick={() => handleSuggestionClick(qa)}
-                className="group flex w-full items-center justify-between gap-4 py-3 text-left transition-colors hover:bg-[var(--bg-surface)] px-2 -mx-2 rounded-[var(--radius-sm)] active:scale-[0.998] cursor-pointer"
+                className="group flex w-full items-center justify-between gap-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-surface)] px-2 -mx-2 rounded-[var(--radius-sm)] active:scale-[0.998] cursor-pointer"
               >
                 <span className="flex min-w-0 items-baseline gap-4">
                   <span className="font-mono text-[11px] text-[var(--text-tertiary)] shrink-0">
@@ -264,7 +265,7 @@ export default function HomePage() {
         </AnimatedContent>
 
         {/* Recent Workspace Shortcuts */}
-        <AnimatedContent delay={0.09} className="mt-7">
+        <AnimatedContent delay={0.09} className="mt-5">
           <div className="mb-2 flex items-center justify-between">
             <span className="type-eyebrow">Workspaces</span>
             <button
@@ -277,7 +278,7 @@ export default function HomePage() {
           </div>
 
           {recentProjects.length === 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-3 border-y border-[var(--border-subtle)] py-4">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-y border-[var(--border-subtle)] py-3">
               <span className="flex items-center gap-2.5 text-[13px] text-[var(--text-secondary)]">
                 <FolderGit2 className="h-4 w-4 text-[var(--text-tertiary)]" aria-hidden="true" />
                 No local repositories added yet.
@@ -327,9 +328,10 @@ export default function HomePage() {
             </div>
           )}
         </AnimatedContent>
+        </div>
       </div>
 
-      {/* Floating Bottom Prompt Composer */}
+      {/* Dedicated Non-Overlapping Bottom Prompt Composer */}
       <PromptComposer
         prompt={prompt}
         onPromptChange={setPrompt}

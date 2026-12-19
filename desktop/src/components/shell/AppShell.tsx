@@ -451,9 +451,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <span className="block truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
                   {activeProject?.branch
                     ? activeProject.branch
-                    : overview?.connection === "connected"
-                      ? "local ready"
-                      : "offline"}
+                    : overview?.daemon_alive
+                      ? "daemon connected"
+                      : overview?.alpha_binary_path
+                        ? "binary ready"
+                        : overview?.vision_reachable
+                          ? "vision only"
+                          : "offline"}
                 </span>
               </span>
               <ChevronRight className="h-3 w-3 text-[var(--text-tertiary)] group-hover:text-[var(--text-primary)] transition-colors" aria-hidden="true" />
@@ -574,7 +578,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             )}
 
             {/* Clickable Connection Diagnostics Trigger */}
-            {overview?.connection === "offline" && (
+            {overview?.connection !== "connected" && (
               <div className="relative">
                 <button
                   type="button"
@@ -584,7 +588,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   className="inline-flex items-center gap-1.5 rounded-[var(--radius-xs)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
                 >
                   <WifiOff className="h-3 w-3" aria-hidden="true" />
-                  <span>Offline</span>
+                  <span>{overview?.connection === "degraded" ? "Degraded" : "Offline"}</span>
                 </button>
 
                 {openMenu === "conn" && (
@@ -1054,7 +1058,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                         </div>
                       )}
                       <div className="flex items-center justify-between gap-2">
-                        <dt className="text-[var(--text-secondary)]">Alpha home</dt>
+                        <dt className="shrink-0 whitespace-nowrap text-[var(--text-secondary)]">Alpha home</dt>
                         <dd className="flex min-w-0 items-center gap-1">
                           <span className="truncate font-mono text-[10.5px] text-[var(--text-primary)]">
                             {overview?.alpha_home_path ?? "~/.alpha"}

@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useState } from "react";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { Archive, ArrowUpRight, Copy, FolderGit2, FolderOpen, FolderPlus, MoreHorizontal, Pin, Plus, Search, Terminal, Trash2, X } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
 import { Button, EmptyState, Input, PageHeader, ProgressBar, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
-import { alphaIpc } from "../lib/ipc";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import type { ProjectRecord } from "../lib/types";
 import { cn, formatRelativeTime, friendlyProjectStatus } from "../lib/utils";
 
@@ -461,12 +462,42 @@ export default function ProjectsPage() {
                 <label className="mb-1 block text-[12px] text-[var(--text-secondary)]">
                   Local folder path
                 </label>
-                <Input
-                  value={path}
-                  onChange={(e) => setPath(e.target.value)}
-                  placeholder="D:\projects\my-app"
-                  required
-                />
+                <div className="flex gap-2">
+                  <Input
+                    value={path}
+                    onChange={(e) => setPath(e.target.value)}
+                    placeholder="D:\projects\my-app"
+                    required
+                  />
+                  {isTauriRuntime() && (
+                    <Button
+                      variant="secondary"
+                      onClick={() => {
+                        void openNativeDialog({
+                          directory: true,
+                          multiple: false,
+                          title: modalMode === "create" ? "Select project directory" : "Select repository folder",
+                        })
+                          .then((picked) => {
+                            if (typeof picked === "string" && picked.trim()) {
+                              setPath(picked);
+                              if (!name.trim()) {
+                                const parts = picked.replace(/[\\/]+$/, "").split(/[\\/]/);
+                                const base = parts[parts.length - 1];
+                                if (base) setName(base);
+                              }
+                            }
+                          })
+                          .catch((err) =>
+                            pushToast({ title: "Could not open folder picker", description: String(err), tone: "error" })
+                          );
+                      }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                      Browse
+                    </Button>
+                  )}
+                </div>
               </div>
 
               {modalMode === "create" && (

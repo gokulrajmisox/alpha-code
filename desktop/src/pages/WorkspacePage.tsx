@@ -20,7 +20,7 @@ import { FuseButton, LatticeLoader } from "../components/react-bits";
 import { Button, EmptyState, Input, Skeleton, StatusBadge } from "../components/ui";
 import { useAppStore } from "../lib/app-store";
 import { alphaIpc } from "../lib/ipc";
-import type { FileReadResult, TestRunResult, WorkspaceSnapshot } from "../lib/types";
+import type { FileEntry, FileReadResult, TestRunResult, WorkspaceSnapshot } from "../lib/types";
 import { cn, formatBytes, friendlyAgentStatus } from "../lib/utils";
 
 type WorkspaceTab = "overview" | "files" | "git" | "tests" | "preview";
@@ -36,6 +36,8 @@ export default function WorkspacePage() {
   const [loading, setLoading] = useState(false);
   const [selectedFile, setSelectedFile] = useState<FileReadResult | null>(null);
   const [fileLoading, setFileLoading] = useState(false);
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, FileEntry[]>>({});
+  const [openDirs, setOpenDirs] = useState<Record<string, boolean>>({});
 
   const [testCmd, setTestCmd] = useState("");
   const [testResult, setTestResult] = useState<TestRunResult | null>(null);
@@ -63,8 +65,28 @@ export default function WorkspacePage() {
   useEffect(() => {
     setSelectedFile(null);
     setTestResult(null);
+    setExpandedDirs({});
+    setOpenDirs({});
     void loadSnapshot();
   }, [loadSnapshot]);
+
+  const toggleDir = async (dirPath: string) => {
+    if (!project) return;
+    const isOpen = Boolean(openDirs[dirPath]);
+    if (isOpen) {
+      setOpenDirs((prev) => ({ ...prev, [dirPath]: false }));
+      return;
+    }
+    setOpenDirs((prev) => ({ ...prev, [dirPath]: true }));
+    if (!expandedDirs[dirPath]) {
+      try {
+        const entries = await alphaIpc.listWorkspaceDir(project.id, dirPath);
+        setExpandedDirs((prev) => ({ ...prev, [dirPath]: entries }));
+      } catch (e) {
+        pushToast({ title: "Could not open folder", description: String(e), tone: "error" });
+      }
+    }
+  };
 
   const openFile = async (relativePath: string) => {
     if (!project) return;
@@ -133,7 +155,44 @@ export default function WorkspacePage() {
     );
   }
 
-  const projectAgents = agents?.agents.filter((a) => !a.assigned_task || a.label.length > 0) ?? [];
+  const projectAgents = agents?.agents ?? [];
+
+  const renderDirEntries = (entries: FileEntry[], depth: number): React.ReactNode =>
+    entries.map((entry) => {
+      const isExpanded = Boolean(openDirs[entry.path]);
+      return (
+        <div key={entry.path}>
+          <button
+            type="button"
+            onClick={() => (entry.is_dir ? void toggleDir(entry.path) : void openFile(entry.path))}
+            style={{ paddingLeft: `${8 + depth * 12}px` }}
+            className={cn(
+              "flex w-full items-center gap-1.5 rounded-[var(--radius-xs)] pr-2 py-1 text-left text-[12px] cursor-pointer hover:bg-[var(--bg-surface)]",
+              entry.is_dir ? "text-[var(--text-secondary)]" : "text-[var(--text-primary)]"
+            )}
+          >
+            {entry.is_dir ? (
+              isExpanded ? (
+                <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+              ) : (
+                <ChevronUp className="h-3 w-3 shrink-0 rotate-90 text-[var(--text-tertiary)]" aria-hidden="true" />
+              )
+            ) : (
+              <span className="w-3 shrink-0" aria-hidden="true" />
+            )}
+            {entry.is_dir ? (
+              <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            ) : (
+              <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+            )}
+            <span className="truncate font-mono">{entry.name}</span>
+          </button>
+          {entry.is_dir && isExpanded && expandedDirs[entry.path] && (
+            <div>{renderDirEntries(expandedDirs[entry.path], depth + 1)}</div>
+          )}
+        </div>
+      );
+    });
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -305,13 +364,17 @@ export default function WorkspacePage() {
                       <button
                         key={entry.path}
                         type="button"
-                        disabled={entry.is_dir}
-                        onClick={() => !entry.is_dir && void openFile(entry.name)}
+                        onClick={() => {
+                          if (entry.is_dir) {
+                            setTab("files");
+                            void toggleDir(entry.path);
+                          } else {
+                            void openFile(entry.path);
+                          }
+                        }}
                         className={cn(
-                          "flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] py-2 text-left text-[12.5px]",
-                          entry.is_dir
-                            ? "text-[var(--text-secondary)]"
-                            : "text-[var(--text-primary)] hover:bg-[var(--bg-surface)] px-1.5 -mx-1.5 rounded-[var(--radius-xs)] cursor-pointer transition-colors"
+                          "flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] py-2 text-left text-[12.5px] hover:bg-[var(--bg-surface)] px-1.5 -mx-1.5 rounded-[var(--radius-xs)] cursor-pointer transition-colors",
+                          entry.is_dir ? "text-[var(--text-secondary)]" : "text-[var(--text-primary)]"
                         )}
                       >
                         <span className="flex items-center gap-2 min-w-0">
@@ -337,7 +400,7 @@ export default function WorkspacePage() {
                 <div>
                   <h2 className="type-eyebrow mb-3 flex items-center gap-1.5">
                     <Bot className="h-3 w-3" aria-hidden="true" />
-                    Agent activity
+                    Global swarm agents
                   </h2>
                   {projectAgents.length === 0 ? (
                     <p className="text-[12.5px] text-[var(--text-tertiary)]">No agents attached.</p>
@@ -398,27 +461,7 @@ export default function WorkspacePage() {
                       ))}
                     </div>
                   )}
-                  {(snap?.top_entries ?? []).map((entry) => (
-                    <button
-                      key={entry.path}
-                      type="button"
-                      disabled={entry.is_dir}
-                      onClick={() => !entry.is_dir && void openFile(entry.name)}
-                      className={cn(
-                        "flex w-full items-center gap-2 rounded-[var(--radius-xs)] px-2 py-1 text-left text-[12px]",
-                        entry.is_dir
-                          ? "text-[var(--text-tertiary)]"
-                          : "text-[var(--text-primary)] hover:bg-[var(--bg-surface)] cursor-pointer"
-                      )}
-                    >
-                      {entry.is_dir ? (
-                        <FolderOpen className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      ) : (
-                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
-                      )}
-                      <span className="truncate font-mono">{entry.name}</span>
-                    </button>
-                  ))}
+                  {renderDirEntries(snap?.top_entries ?? [], 0)}
                 </div>
               </div>
 

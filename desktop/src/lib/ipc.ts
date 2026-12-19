@@ -3,7 +3,9 @@ import type {
   ActivityEvent,
   AgentsSnapshot,
   AppSettings,
+  AttachmentMetadata,
   CreateProjectInput,
+  FileEntry,
   FileReadResult,
   ProjectRecord,
   PromptSubmission,
@@ -41,6 +43,8 @@ export const alphaIpc = {
         alpha_home_exists: false,
         alpha_home_path: "~/.alpha",
         alpha_binary_path: null,
+        daemon_alive: false,
+        active_daemon_count: 0,
         active_servers: [],
         configured_providers_count: 0,
         active_agent_count: 0,
@@ -98,9 +102,19 @@ export const alphaIpc = {
     return invoke<WorkspaceSnapshot>("get_workspace_snapshot", { projectId });
   },
 
+  async listWorkspaceDir(projectId: string, relativePath: string): Promise<FileEntry[]> {
+    requireTauri();
+    return invoke<FileEntry[]>("list_workspace_dir", { projectId, relativePath });
+  },
+
   async readWorkspaceFile(projectId: string, relativePath: string): Promise<FileReadResult> {
     requireTauri();
     return invoke<FileReadResult>("read_workspace_file", { projectId, relativePath });
+  },
+
+  async statAttachmentFiles(paths: string[]): Promise<AttachmentMetadata[]> {
+    requireTauri();
+    return invoke<AttachmentMetadata[]>("stat_attachment_files", { paths });
   },
 
   async runProjectTests(projectId: string, command?: string): Promise<TestRunResult> {
@@ -166,6 +180,7 @@ export const alphaIpc = {
         model: "not connected",
         local_only: true,
         mic_streaming: false,
+        voice_mode: "text_only",
         hud_exclusion_active: false,
         active_agent: null,
         active_action: null,

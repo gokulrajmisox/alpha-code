@@ -18,6 +18,8 @@ export interface RuntimeOverview {
   alpha_home_exists: boolean;
   alpha_home_path: string;
   alpha_binary_path: string | null;
+  daemon_alive: boolean;
+  active_daemon_count: number;
   active_servers: DaemonServerInfo[];
   configured_providers_count: number;
   active_agent_count: number;
@@ -212,6 +214,7 @@ export interface VisionStatus {
   model: string;
   local_only: boolean;
   mic_streaming: boolean;
+  voice_mode: string;
   hud_exclusion_active: boolean;
   active_agent: string | null;
   active_action: string | null;
@@ -244,6 +247,12 @@ export interface ActivityEvent {
   project_name: string | null;
   agent_label: string | null;
   severity: "info" | "success" | "warning" | "error";
+}
+
+export interface AttachmentMetadata {
+  path: string;
+  name: string;
+  size: number;
 }
 
 export interface ProviderStatus {

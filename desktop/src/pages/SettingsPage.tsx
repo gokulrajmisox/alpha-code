@@ -184,9 +184,9 @@ export default function SettingsPage() {
               </div>
               <dl className="space-y-2 text-[12.5px]">
                 <div className="flex flex-wrap justify-between gap-2">
-                  <dt className="text-[var(--text-secondary)]">Config path</dt>
+                  <dt className="text-[var(--text-secondary)]">Desktop settings</dt>
                   <dd className="font-mono text-[11.5px] text-[var(--text-primary)]">
-                    {settings?.config_path ?? "~/.alpha/config.toml"}
+                    {settings?.config_path ?? "~/.alpha/desktop-settings.json"}
                   </dd>
                 </div>
                 <div className="flex flex-wrap justify-between gap-2">
@@ -251,7 +251,7 @@ export default function SettingsPage() {
               <div>
                 <h2 className="type-section">Models & providers</h2>
                 <p className="mt-1 text-[13px] text-[var(--text-secondary)]">
-                  API keys are write-only and never read back after saving.
+                  API keys are stored in your OS credential vault (Windows Credential Manager) and never read back after saving.
                 </p>
               </div>
 
