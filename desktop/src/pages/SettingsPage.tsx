@@ -18,6 +18,7 @@ import {
   VolumeX,
 } from "lucide-react";
 import { KeyReveal, SwipeRow } from "../components/react-bits";
+import { ExternalAgentsSection } from "../components/settings/ExternalAgentsSection";
 import { Button, Input, PageHeader, Select, StatusBadge, ToggleSwitch } from "../components/ui";
 import { useAppStore, type SettingsSection } from "../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
@@ -1342,6 +1343,7 @@ export default function SettingsPage() {
                   />
                 </div>
               </div>
+              <ExternalAgentsSection />
             </>
           )}
 

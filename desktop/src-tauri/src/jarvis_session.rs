@@ -126,6 +126,16 @@ pub struct JarvisPrefs {
     pub active_conversation_id: String,
     #[serde(default)]
     pub launch_floating_circle: bool,
+    /// Independent ALPHA VISION perception/vision model (never overwrites chat/orchestrator config).
+    #[serde(default)]
+    pub vision_provider_id: Option<String>,
+    #[serde(default)]
+    pub vision_model_id: Option<String>,
+    /// Optional independent ALPHA VISION reasoning model.
+    #[serde(default)]
+    pub reasoning_provider_id: Option<String>,
+    #[serde(default)]
+    pub reasoning_model_id: Option<String>,
 }
 
 impl Default for JarvisPrefs {
@@ -134,6 +144,10 @@ impl Default for JarvisPrefs {
             response_modality: ResponseModality::Auto,
             active_conversation_id: format!("conv-{}", Uuid::new_v4().simple()),
             launch_floating_circle: false,
+            vision_provider_id: None,
+            vision_model_id: None,
+            reasoning_provider_id: None,
+            reasoning_model_id: None,
         }
     }
 }
@@ -150,6 +164,10 @@ pub struct JarvisSnapshot {
     pub active_window_title: Option<String>,
     pub last_app_launched: Option<String>,
     pub last_observation_frame_id: Option<u64>,
+    pub vision_provider_id: Option<String>,
+    pub vision_model_id: Option<String>,
+    pub reasoning_provider_id: Option<String>,
+    pub reasoning_model_id: Option<String>,
     pub user_subtitle: String,
     pub user_subtitle_final: bool,
     pub assistant_subtitle: String,
@@ -214,6 +232,10 @@ impl JarvisManager {
             active_window_title: None,
             last_app_launched: None,
             last_observation_frame_id: None,
+            vision_provider_id: prefs.vision_provider_id,
+            vision_model_id: prefs.vision_model_id,
+            reasoning_provider_id: prefs.reasoning_provider_id,
+            reasoning_model_id: prefs.reasoning_model_id,
             user_subtitle: String::new(),
             user_subtitle_final: false,
             assistant_subtitle: String::new(),
@@ -243,8 +265,52 @@ impl JarvisManager {
                 .launch_floating_circle
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()),
+            vision_provider_id: snap.vision_provider_id.clone(),
+            vision_model_id: snap.vision_model_id.clone(),
+            reasoning_provider_id: snap.reasoning_provider_id.clone(),
+            reasoning_model_id: snap.reasoning_model_id.clone(),
         };
         let _ = save_prefs(&self.alpha_home, &prefs);
+    }
+
+    pub fn set_vision_model(
+        &self,
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        app: Option<&AppHandle>,
+    ) -> JarvisSnapshot {
+        let snap = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = provider_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let mid = model_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            g.vision_provider_id = pid;
+            g.vision_model_id = if g.vision_provider_id.is_some() { mid } else { None };
+            g.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            g.clone()
+        };
+        self.persist_prefs(&snap);
+        self.emit(app, &snap);
+        snap
+    }
+
+    pub fn set_reasoning_model(
+        &self,
+        provider_id: Option<String>,
+        model_id: Option<String>,
+        app: Option<&AppHandle>,
+    ) -> JarvisSnapshot {
+        let snap = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let pid = provider_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            let mid = model_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            g.reasoning_provider_id = pid;
+            g.reasoning_model_id = if g.reasoning_provider_id.is_some() { mid } else { None };
+            g.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            g.clone()
+        };
+        self.persist_prefs(&snap);
+        self.emit(app, &snap);
+        snap
     }
 
     fn emit(&self, app: Option<&AppHandle>, snap: &JarvisSnapshot) {
@@ -556,6 +622,15 @@ mod tests {
         let reloaded = JarvisManager::new(dir.clone());
         assert_eq!(reloaded.snapshot().conversation_id, orig_conv);
         assert_eq!(reloaded.snapshot().response_modality, ResponseModality::VoiceSubtitles);
+
+        reloaded.set_vision_model(Some("openai".to_string()), Some("gpt-4o".to_string()), None);
+        reloaded.set_reasoning_model(Some("anthropic".to_string()), Some("claude-sonnet-4-5".to_string()), None);
+        let reloaded2 = JarvisManager::new(dir.clone());
+        assert_eq!(reloaded2.snapshot().vision_provider_id.as_deref(), Some("openai"));
+        assert_eq!(reloaded2.snapshot().vision_model_id.as_deref(), Some("gpt-4o"));
+        assert_eq!(reloaded2.snapshot().reasoning_provider_id.as_deref(), Some("anthropic"));
+        // Verify desktop-jarvis.json stays isolated from desktop-orchestration.json
+        assert!(!dir.join("desktop-orchestration.json").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -6,6 +6,7 @@ import {
   Camera,
   Check,
   ExternalLink,
+  Eye,
   Mic,
   MicOff,
   Minus,
@@ -30,6 +31,7 @@ import type {
 } from "../../lib/types";
 import { cn, formatBytes } from "../../lib/utils";
 import { AlphaVisionMark } from "../brand/AlphaMark";
+import { ModelSelector } from "../model-selector";
 import { jarvisStateLabel } from "./JarvisCircle";
 import { JarvisMarkdown } from "./JarvisMarkdown";
 
@@ -105,9 +107,11 @@ export function JarvisPanel({
   const [errorText, setErrorText] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [showDiag, setShowDiag] = useState(false);
+  const [visionPickerOpen, setVisionPickerOpen] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [permProfile, setPermProfile] = useState<"read_only" | "approval_required" | "trusted">("approval_required");
 
+  const visionModelBtnRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const speechRef = useRef<InstanceType<SpeechRecCtor> | null>(null);
@@ -602,6 +606,55 @@ export function JarvisPanel({
           )}
         </div>
       </header>
+
+      {/* Independent ALPHA VISION Model Bar (strictly isolated from chat/orchestrator) */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[10.5px]">
+        <button
+          ref={visionModelBtnRef}
+          type="button"
+          onClick={() => setVisionPickerOpen((v) => !v)}
+          aria-label="Select ALPHA VISION model"
+          aria-expanded={visionPickerOpen}
+          aria-haspopup="dialog"
+          className="inline-flex min-w-0 items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+        >
+          <Eye className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+          <span className="truncate">
+            {snap?.vision_model_id
+              ? `${snap.vision_provider_id ? `${snap.vision_provider_id}/` : ""}${snap.vision_model_id}`
+              : "Auto vision model"}
+          </span>
+        </button>
+        <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-tertiary)]">
+          Vision only · isolated
+        </span>
+      </div>
+
+      <ModelSelector
+        open={visionPickerOpen}
+        anchorRef={visionModelBtnRef}
+        selectedProviderId={snap?.vision_provider_id ?? null}
+        selectedModel={snap?.vision_model_id ?? ""}
+        title="ALPHA VISION model"
+        visionOnly={true}
+        persistGlobalHistory={false}
+        placement="bottom"
+        align="left"
+        width={standalone ? 360 : 500}
+        maxHeight={380}
+        onSelect={(sel) => {
+          if (!isTauriRuntime()) return;
+          void alphaIpc
+            .jarvisSetVisionModel(sel?.providerId ?? null, sel?.model ?? null)
+            .then((next) => setSnap(next))
+            .catch((err) => setErrorText(String(err)));
+        }}
+        onClose={() => setVisionPickerOpen(false)}
+        onOpenSettings={() => {
+          setVisionPickerOpen(false);
+          onOpenApp?.();
+        }}
+      />
 
       {/* Optional Diagnostics (hidden by default) */}
       {showDiag && (

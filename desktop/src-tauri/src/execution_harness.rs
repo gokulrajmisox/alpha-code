@@ -301,6 +301,215 @@ impl ExecutionManager {
         Ok(initial_record)
     }
 
+    /// Execute a prompt via the official OpenCode ACP subprocess adapter (`opencode acp`)
+    /// inside the same authoritative execution lifecycle, cancellation, timeout, and SQLite v4
+    /// conversation persistence used by native ALPHA providers.
+    pub async fn start_opencode_acp(
+        self: &Arc<Self>,
+        cfg: HarnessRunConfig,
+        opencode: Arc<crate::opencode_acp::OpenCodeAcpManager>,
+        app: Option<tauri::AppHandle>,
+        cwd: PathBuf,
+    ) -> Result<ExecutionRecord, String> {
+        let prompt = cfg.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err("Prompt cannot be empty.".to_string());
+        }
+        let dedupe_key = Self::compute_dedupe_key(
+            &cfg.session_id,
+            &prompt,
+            cfg.project_id.as_deref(),
+            &cfg.model_id,
+            &cfg.mode,
+            cfg.client_request_id.as_deref(),
+        );
+        if let Some(dup) = self.check_duplicate(&dedupe_key).await {
+            return Ok(dup);
+        }
+        let (exec_id, handle, initial_record) = self.register_execution(&cfg, dedupe_key).await?;
+        let mgr = Arc::clone(self);
+        tokio::spawn(async move {
+            mgr.drive_opencode_execution(exec_id, handle, cfg, opencode, app, cwd)
+                .await;
+        });
+        Ok(initial_record)
+    }
+
+    async fn drive_opencode_execution(
+        &self,
+        exec_id: String,
+        handle: Arc<Mutex<LiveExecution>>,
+        cfg: HarnessRunConfig,
+        opencode: Arc<crate::opencode_acp::OpenCodeAcpManager>,
+        app: Option<tauri::AppHandle>,
+        cwd: PathBuf,
+    ) {
+        self.transition(
+            &handle,
+            ExecutionStatus::Queued,
+            "Queued for OpenCode ACP…",
+            "execution.queued",
+            json!({ "inference_owner": "opencode-acp" }),
+        )
+        .await;
+        self.transition(
+            &handle,
+            ExecutionStatus::Initializing,
+            "Connecting to official OpenCode ACP runtime…",
+            "execution.started",
+            json!({ "inference_owner": "opencode-acp" }),
+        )
+        .await;
+
+        let cancel = { handle.lock().await.cancel.clone() };
+        if cancel.is_set() {
+            self.finalize_terminal(
+                &exec_id,
+                &handle,
+                ExecutionStatus::Cancelled,
+                "Cancelled before OpenCode started",
+                "execution.cancelled",
+                None,
+                Some("user_cancelled".to_string()),
+                json!({}),
+            )
+            .await;
+            return;
+        }
+
+        let cur_state = opencode.status(false).await.connection_state;
+        if cur_state == crate::opencode_acp::OpenCodeConnectionState::Disconnected
+            || cur_state == crate::opencode_acp::OpenCodeConnectionState::Error
+        {
+            if let Err(e) = opencode.connect(Some(cwd.clone()), app.clone()).await {
+                self.finalize_terminal(
+                    &exec_id,
+                    &handle,
+                    ExecutionStatus::Failed,
+                    "OpenCode ACP connection failed",
+                    "execution.failed",
+                    Some(e.clone()),
+                    Some("opencode_connect_failed".to_string()),
+                    json!({ "error": redact_secrets(&e) }),
+                )
+                .await;
+                return;
+            }
+        }
+
+        self.transition(
+            &handle,
+            ExecutionStatus::Running,
+            "Running via OpenCode ACP (OpenCode-managed inference)…",
+            "execution.running",
+            json!({ "inference_owner": "opencode-acp" }),
+        )
+        .await;
+
+        let model_opt = if cfg.model_id.trim().is_empty() || cfg.model_id == "default" {
+            None
+        } else {
+            Some(cfg.model_id.clone())
+        };
+        let timeout = cfg.budget.total_timeout();
+        let oc_cancel = Arc::clone(&opencode);
+        let app_cancel = app.clone();
+        let cancel_watch = cancel.clone();
+        let watcher = tokio::spawn(async move {
+            while !cancel_watch.is_set() {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+            let _ = oc_cancel.cancel_active_task(app_cancel.as_ref()).await;
+        });
+
+        let res = opencode
+            .run_prompt(
+                &cfg.prompt,
+                &cwd,
+                Some(&cfg.session_id),
+                model_opt.as_deref(),
+                timeout,
+                app.as_ref(),
+            )
+            .await;
+        watcher.abort();
+
+        match res {
+            Ok(out) => {
+                if !out.output_text.is_empty() {
+                    let ev = {
+                        let mut st = handle.lock().await;
+                        st.record.output_text = out.output_text.clone();
+                        st.record.updated_at = Utc::now().to_rfc3339();
+                        let seq = st.next_seq;
+                        st.next_seq += 1;
+                        ExecutionEvent::new(
+                            &exec_id,
+                            &cfg.session_id,
+                            Some(&cfg.agent_id),
+                            "model.delta",
+                            seq,
+                            ExecutionStatus::Running,
+                            json!({ "delta": out.output_text, "source": "opencode-acp" }),
+                        )
+                    };
+                    self.persist_and_emit(ev).await;
+                }
+                if out.cancelled || cancel.is_set() {
+                    self.finalize_terminal(
+                        &exec_id,
+                        &handle,
+                        ExecutionStatus::Cancelled,
+                        "Cancelled",
+                        "execution.cancelled",
+                        None,
+                        Some("opencode_cancelled".to_string()),
+                        json!({ "stop_reason": out.stop_reason }),
+                    )
+                    .await;
+                } else {
+                    self.transition(
+                        &handle,
+                        ExecutionStatus::Finalizing,
+                        "Finalizing OpenCode ACP response…",
+                        "execution.finalizing",
+                        json!({}),
+                    )
+                    .await;
+                    self.finalize_terminal(
+                        &exec_id,
+                        &handle,
+                        ExecutionStatus::Completed,
+                        "Completed via OpenCode ACP",
+                        "execution.completed",
+                        None,
+                        Some(out.stop_reason.clone()),
+                        json!({ "stop_reason": out.stop_reason, "opencode_session_id": out.session_id }),
+                    )
+                    .await;
+                }
+            }
+            Err(err) => {
+                let term = if cancel.is_set() {
+                    ExecutionStatus::Cancelled
+                } else {
+                    ExecutionStatus::Failed
+                };
+                self.finalize_terminal(
+                    &exec_id,
+                    &handle,
+                    term,
+                    if term == ExecutionStatus::Cancelled { "Cancelled" } else { "OpenCode ACP failed" },
+                    if term == ExecutionStatus::Cancelled { "execution.cancelled" } else { "execution.failed" },
+                    if term == ExecutionStatus::Cancelled { None } else { Some(err.clone()) },
+                    Some("opencode_error".to_string()),
+                    json!({ "error": redact_secrets(&err) }),
+                )
+                .await;
+            }
+        }
+    }
+
     /// Record an immediate initialization failure (never entering `RUNNING`).
     pub async fn fail_before_running(
         &self,
@@ -2081,6 +2290,7 @@ impl ExecutionManager {
 }
 
 /// Build multi-agent DAG nodes strictly from configured profiles + resolved providers.
+#[allow(dead_code)]
 pub fn build_default_multi_agent_nodes(
     prompt: &str,
     profiles: &[AgentRoleProfile],

@@ -10,6 +10,8 @@ mod logger;
 mod mcp_config;
 mod memory_commands;
 mod models;
+mod opencode_acp;
+mod orchestration_config;
 mod product_commands;
 mod provider_adapter;
 mod provider_registry;
@@ -25,9 +27,7 @@ use agent_profiles::{
 use alpha_memory::AlphaMemoryEngine;
 use chrono::Utc;
 use daemon_client::{DaemonClientManager, DaemonConnectionStatus, DaemonError};
-use execution_harness::{
-    ExecutionManager, HarnessRunConfig, build_default_multi_agent_nodes,
-};
+use execution_harness::{ExecutionManager, HarnessRunConfig};
 use execution_types::{
     ExecutionDetail, ExecutionRecord, ExecutionRole, StartExecutionInput,
 };
@@ -75,6 +75,7 @@ struct AppState {
     vision: vision_bridge::EmbeddedVisionState,
     voice: Mutex<Option<Arc<voice_engine::VoiceManager>>>,
     jarvis: Mutex<Option<Arc<jarvis_session::JarvisManager>>>,
+    opencode: Mutex<Option<Arc<opencode_acp::OpenCodeAcpManager>>>,
 }
 
 fn alpha_home() -> PathBuf {
@@ -1569,7 +1570,7 @@ async fn dispatch_execution_internal(
     };
 
     if let Some(req_pid) = explicit_provider_id {
-        if chosen_provider.is_none() {
+        if req_pid != opencode_acp::OPENCODE_PROVIDER_ID && chosen_provider.is_none() {
             let err_cfg = HarnessRunConfig {
                 session_id,
                 prompt: prompt.clone(),
@@ -1674,6 +1675,47 @@ async fn dispatch_execution_internal(
         client_request_id: input.client_request_id,
     };
 
+    // Route 0 (Optional External Agent): Official OpenCode ACP adapter.
+    // Never falls back silently to native direct API providers.
+    if explicit_provider_id == Some(opencode_acp::OPENCODE_PROVIDER_ID) {
+        let oc = get_opencode_manager(&state);
+        let oc_status = oc.status(true).await;
+        if !oc_status.enabled {
+            return mgr
+                .fail_before_running(
+                    &cfg,
+                    "OpenCode ACP external agent is disabled. Enable it in Settings → Agents → External Agents.",
+                )
+                .await;
+        }
+        if !oc_status.install.installed {
+            return mgr
+                .fail_before_running(
+                    &cfg,
+                    "OpenCode CLI is not installed on PATH. Install it via `npm install -g opencode-ai` (see https://opencode.ai/docs/acp/).",
+                )
+                .await;
+        }
+        let cwd = cfg
+            .workspace_root
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| dirs::home_dir())
+            .unwrap_or_else(|| alpha_home());
+        let rec = mgr
+            .start_opencode_acp(cfg, oc, Some(app.clone()), cwd)
+            .await?;
+        append_activity(
+            "task_assigned",
+            "Started task via OpenCode ACP",
+            prompt.chars().take(120).collect::<String>(),
+            project_name,
+            Some("opencode-acp".to_string()),
+            "info",
+        );
+        return Ok(rec);
+    }
+
     // Route 1: Direct HTTP adapter when credentials exist (or explicit local endpoint).
     let explicit_local = chosen_provider.is_some_and(|p| p.local)
         && (input.provider_id.is_some() || find_alpha_binary().is_none());
@@ -1698,14 +1740,36 @@ async fn dispatch_execution_internal(
     }
 
     if multi_agent {
-        match build_default_multi_agent_nodes(&formatted_prompt, &profiles, &registry, &legacy_secrets_path()) {
-            Ok(nodes) => {
+        let orch_cfg = orchestration_config::load_orchestration_config(&alpha_home());
+        match orchestration_config::build_orchestrated_multi_agent_nodes(
+            &formatted_prompt,
+            &orch_cfg,
+            &provider_id,
+            &model_id,
+            &profiles,
+            &registry,
+            &legacy_secrets_path(),
+        ) {
+            Ok((orch_pid, orch_model, nodes)) => {
                 if let Some(first_adapter) = nodes.first().map(|n| Arc::clone(&n.provider)) {
+                    cfg.provider_id = orch_pid.clone();
+                    cfg.model_id = orch_model.clone();
                     cfg.multi_agent_nodes = Some(nodes);
                     let rec = mgr.start_with_adapter(cfg, first_adapter).await?;
+                    let _ = orchestration_config::record_recent(&alpha_home(), &orch_pid, &orch_model);
+                    let _ = orchestration_config::bind_conversation_model(
+                        &alpha_home(),
+                        &rec.session_id,
+                        orchestration_config::ConversationModelBinding {
+                            provider_id: provider_id.clone(),
+                            model_id: model_id.clone(),
+                            orchestrator_provider_id: Some(orch_pid.clone()),
+                            orchestrator_model_id: Some(orch_model.clone()),
+                        },
+                    );
                     append_activity(
                         "task_assigned",
-                        "Started multi-agent execution",
+                        format!("Started orchestrated run ({orch_pid}/{orch_model})"),
                         prompt.chars().take(120).collect::<String>(),
                         project_name,
                         Some("alpha-harness".to_string()),
@@ -1724,6 +1788,17 @@ async fn dispatch_execution_internal(
                 Ok(adapter) => {
                     cfg.prompt = formatted_prompt;
                     let rec = mgr.start_with_adapter(cfg, adapter).await?;
+                    let _ = orchestration_config::record_recent(&alpha_home(), &entry.id, &model_id);
+                    let _ = orchestration_config::bind_conversation_model(
+                        &alpha_home(),
+                        &rec.session_id,
+                        orchestration_config::ConversationModelBinding {
+                            provider_id: entry.id.clone(),
+                            model_id: model_id.clone(),
+                            orchestrator_provider_id: None,
+                            orchestrator_model_id: None,
+                        },
+                    );
                     append_activity(
                         "task_assigned",
                         format!("Started task via {}", entry.name),
@@ -3706,6 +3781,124 @@ fn launch_terminal_in_project(project_id: String) -> Result<(), String> {
     Ok(())
 }
 
+fn get_opencode_manager(state: &AppState) -> Arc<opencode_acp::OpenCodeAcpManager> {
+    let mut guard = state.opencode.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let created = Arc::new(opencode_acp::OpenCodeAcpManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&created));
+    created
+}
+
+#[tauri::command]
+async fn opencode_get_status(
+    state: tauri::State<'_, AppState>,
+    refresh_cli: Option<bool>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    Ok(get_opencode_manager(&state)
+        .status(refresh_cli.unwrap_or(true))
+        .await)
+}
+
+#[tauri::command]
+async fn opencode_set_enabled(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    enabled: bool,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .set_enabled(enabled, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_connect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    cwd: Option<String>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from);
+    get_opencode_manager(&state).connect(dir, Some(app)).await
+}
+
+#[tauri::command]
+async fn opencode_disconnect(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let oc = get_opencode_manager(&state);
+    oc.disconnect(Some(&app)).await;
+    Ok(oc.status(false).await)
+}
+
+#[tauri::command]
+async fn opencode_authenticate(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    method_id: String,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .authenticate(&method_id, Some(&app))
+        .await
+}
+
+#[tauri::command]
+fn opencode_launch_auth_login(state: tauri::State<'_, AppState>) -> Result<String, String> {
+    get_opencode_manager(&state).launch_official_auth_login()
+}
+
+#[tauri::command]
+async fn opencode_new_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    cwd: Option<String>,
+    alpha_conversation_id: Option<String>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let dir = cwd
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::home_dir())
+        .ok_or_else(|| "Working directory unavailable.".to_string())?;
+    get_opencode_manager(&state)
+        .ensure_session(&dir, alpha_conversation_id.as_deref(), true, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_select_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    model_id: String,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    get_opencode_manager(&state)
+        .select_model(&model_id, Some(&app))
+        .await
+}
+
+#[tauri::command]
+async fn opencode_cancel_task(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<opencode_acp::OpenCodeStatusSnapshot, String> {
+    let oc = get_opencode_manager(&state);
+    oc.cancel_active_task(Some(&app)).await?;
+    Ok(oc.status(false).await)
+}
+
+#[tauri::command]
+async fn opencode_respond_permission(
+    state: tauri::State<'_, AppState>,
+    request_id: String,
+    option_id: Option<String>,
+) -> Result<bool, String> {
+    get_opencode_manager(&state)
+        .respond_permission(&request_id, option_id)
+        .await
+}
+
 #[tauri::command]
 fn start_daemon() -> Result<ActionReply, String> {
     let Some(alpha_bin) = find_alpha_binary() else {
@@ -4096,6 +4289,74 @@ fn try_speak_jarvis(
 #[tauri::command]
 fn jarvis_get_state(state: tauri::State<'_, AppState>) -> jarvis_session::JarvisSnapshot {
     get_jarvis_manager(&state).snapshot()
+}
+
+#[tauri::command]
+fn get_orchestration_config() -> orchestration_config::OrchestrationConfig {
+    orchestration_config::load_orchestration_config(&alpha_home())
+}
+
+#[tauri::command]
+fn save_orchestration_config(
+    config: orchestration_config::OrchestrationConfig,
+) -> Result<orchestration_config::OrchestrationConfig, String> {
+    orchestration_config::save_orchestration_config(&alpha_home(), &config)
+}
+
+#[tauri::command]
+fn toggle_favorite_model(
+    provider_id: String,
+    model_id: String,
+) -> Result<orchestration_config::OrchestrationConfig, String> {
+    orchestration_config::toggle_favorite(&alpha_home(), &provider_id, &model_id)
+}
+
+#[tauri::command]
+fn record_recent_model(
+    provider_id: String,
+    model_id: String,
+) -> Result<orchestration_config::OrchestrationConfig, String> {
+    orchestration_config::record_recent(&alpha_home(), &provider_id, &model_id)
+}
+
+#[tauri::command]
+fn set_conversation_model(
+    conversation_id: String,
+    provider_id: String,
+    model_id: String,
+    orchestrator_provider_id: Option<String>,
+    orchestrator_model_id: Option<String>,
+) -> Result<orchestration_config::OrchestrationConfig, String> {
+    orchestration_config::bind_conversation_model(
+        &alpha_home(),
+        &conversation_id,
+        orchestration_config::ConversationModelBinding {
+            provider_id,
+            model_id,
+            orchestrator_provider_id,
+            orchestrator_model_id,
+        },
+    )
+}
+
+#[tauri::command]
+fn jarvis_set_vision_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+) -> jarvis_session::JarvisSnapshot {
+    get_jarvis_manager(&state).set_vision_model(provider_id, model_id, Some(&app))
+}
+
+#[tauri::command]
+fn jarvis_set_reasoning_model(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    provider_id: Option<String>,
+    model_id: Option<String>,
+) -> jarvis_session::JarvisSnapshot {
+    get_jarvis_manager(&state).set_reasoning_model(provider_id, model_id, Some(&app))
 }
 
 #[tauri::command]
@@ -4804,20 +5065,90 @@ async fn jarvis_submit_input(
             j.set_context_observation(Some(cap.frame_id), cap.active_window_title.clone(), None, Some(&app));
         }
 
-        // Prefer a real vision-capable model if available; otherwise report real window/capture context honestly.
+        // Resolve ALPHA VISION model strictly from Jarvis prefs (isolated from chat/orchestrator config).
         let entries = registry_with_prefs();
-        let chosen_entry = input
-            .provider_id
+        let j_snap = j.snapshot();
+        let explicit_vision_pid = j_snap
+            .vision_provider_id
             .as_deref()
-            .and_then(|pid| entries.iter().find(|e| e.id == pid && (e.configured || e.local)))
-            .or_else(|| entries.iter().find(|e| (e.configured || e.local) && e.capabilities.vision));
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let chosen_entry = if let Some(vpid) = explicit_vision_pid {
+            entries.iter().find(|e| e.id == vpid && (e.configured || e.local))
+        } else {
+            entries
+                .iter()
+                .find(|e| (e.configured || e.local) && e.capabilities.vision)
+        };
 
-        let reply = if let Some(entry) = chosen_entry {
-            let mid = input
-                .model_id
+        let reply = if let Some(vpid) = explicit_vision_pid {
+            if let Some(entry) = chosen_entry {
+                let mid = j_snap
+                    .vision_model_id
+                    .clone()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        entry
+                            .selected_model
+                            .clone()
+                            .unwrap_or_else(|| entry.default_model.clone())
+                    });
+                if !vision_bridge::check_vision_model_support(entry, &mid) {
+                    format!(
+                        "Selected ALPHA VISION model '{}/{}' does not support vision/image inputs. Pick a vision-capable model in ALPHA VISION's model selector.",
+                        entry.name, mid
+                    )
+                } else {
+                    let _ = j.set_state(
+                        jarvis_session::JarvisState::Thinking,
+                        Some(Some("Analyzing screen…".to_string())),
+                        None,
+                        Some(&app),
+                    );
+                    let analysis = vision_bridge::analyze_screen_impl(
+                        &app,
+                        &state.vision,
+                        &alpha_home(),
+                        &legacy_secrets_path(),
+                        entry,
+                        &mid,
+                        &clean,
+                        Some("primary"),
+                        cap_opt.as_ref().map(|c| c.frame_id),
+                        &entries,
+                    )
+                    .await;
+                    if analysis.ok {
+                        analysis
+                            .analysis
+                            .unwrap_or_else(|| "Screen analyzed with no text returned.".to_string())
+                    } else {
+                        let win_summary = if wins.is_empty() {
+                            "No other visible windows detected.".to_string()
+                        } else {
+                            let names: Vec<String> =
+                                wins.iter().take(5).map(|w| w.title.clone()).collect();
+                            format!("Open windows: {}.", names.join(", "))
+                        };
+                        format!(
+                            "{} ({})",
+                            analysis
+                                .error
+                                .unwrap_or_else(|| "Vision analysis unavailable.".to_string()),
+                            win_summary
+                        )
+                    }
+                }
+            } else {
+                format!(
+                    "ALPHA VISION provider '{vpid}' is not currently configured or reachable. Choose another vision-capable model in ALPHA VISION."
+                )
+            }
+        } else if let Some(entry) = chosen_entry {
+            let mid = entry
+                .selected_model
                 .clone()
-                .filter(|m| !m.trim().is_empty())
-                .unwrap_or_else(|| entry.selected_model.clone().unwrap_or_else(|| entry.default_model.clone()));
+                .unwrap_or_else(|| entry.default_model.clone());
             let _ = j.set_state(
                 jarvis_session::JarvisState::Thinking,
                 Some(Some("Analyzing screen…".to_string())),
@@ -4838,7 +5169,9 @@ async fn jarvis_submit_input(
             )
             .await;
             if analysis.ok {
-                analysis.analysis.unwrap_or_else(|| "Screen analyzed with no text returned.".to_string())
+                analysis
+                    .analysis
+                    .unwrap_or_else(|| "Screen analyzed with no text returned.".to_string())
             } else {
                 let win_summary = if wins.is_empty() {
                     "No other visible windows detected.".to_string()
@@ -4848,17 +5181,19 @@ async fn jarvis_submit_input(
                 };
                 format!(
                     "{} ({})",
-                    analysis.error.unwrap_or_else(|| "Vision analysis unavailable.".to_string()),
+                    analysis
+                        .error
+                        .unwrap_or_else(|| "Vision analysis unavailable.".to_string()),
                     win_summary
                 )
             }
         } else {
             let names: Vec<String> = wins.iter().take(6).map(|w| w.title.clone()).collect();
             if names.is_empty() {
-                "Screen captured. No other visible desktop windows were detected, and no vision-capable model is configured for visual reasoning.".to_string()
+                "Screen captured. No other visible desktop windows were detected, and no vision-capable model is selected for visual reasoning.".to_string()
             } else {
                 format!(
-                    "I captured your screen. Visible windows: {}. Configure a vision-capable model in Settings to analyze screenshots in detail.",
+                    "I captured your screen. Visible windows: {}. Select a vision-capable model in ALPHA VISION to analyze screenshots in detail.",
                     names.join(", ")
                 )
             }
@@ -4907,12 +5242,30 @@ async fn jarvis_submit_input(
         None,
         Some(&app),
     );
+    let j_snap_gen = j.snapshot();
+    let gen_provider_id = j_snap_gen
+        .reasoning_provider_id
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(input.provider_id);
+    let gen_model_id = if j_snap_gen
+        .reasoning_provider_id
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        j_snap_gen
+            .reasoning_model_id
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+    } else {
+        input.model_id
+    };
     let exec_input = StartExecutionInput {
         session_id: Some(conv_id.clone()),
         prompt: clean.clone(),
         project_id: input.project_id,
-        provider_id: input.provider_id,
-        model: input.model_id,
+        provider_id: gen_provider_id,
+        model: gen_model_id,
         mode: Some("assist".to_string()),
         agent_profile_id: None,
         multi_agent: Some(false),
@@ -5545,7 +5898,14 @@ pub fn run() {
             set_command_bar_expanded,
             show_command_bar,
             hide_command_bar,
+            get_orchestration_config,
+            save_orchestration_config,
+            toggle_favorite_model,
+            record_recent_model,
+            set_conversation_model,
             jarvis_get_state,
+            jarvis_set_vision_model,
+            jarvis_set_reasoning_model,
             jarvis_set_modality,
             jarvis_set_session_mode,
             jarvis_new_conversation,
@@ -5622,6 +5982,16 @@ pub fn run() {
             add_mcp_server,
             remove_mcp_server,
             launch_terminal_in_project,
+            opencode_get_status,
+            opencode_set_enabled,
+            opencode_connect,
+            opencode_disconnect,
+            opencode_authenticate,
+            opencode_launch_auth_login,
+            opencode_new_session,
+            opencode_select_model,
+            opencode_cancel_task,
+            opencode_respond_permission,
             start_daemon,
         ])
         .build(tauri::generate_context!())
@@ -5646,9 +6016,13 @@ pub fn run() {
             }
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let daemon = Arc::clone(&state.daemon);
+            let opencode = state.opencode.lock().ok().and_then(|g| g.clone());
             tauri::async_runtime::block_on(async move {
                 if let Some(mgr) = exec_mgr {
                     mgr.shutdown_all().await;
+                }
+                if let Some(oc) = opencode {
+                    oc.disconnect(None).await;
                 }
                 daemon.disconnect().await;
             });

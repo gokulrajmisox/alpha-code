@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  Eye,
   RefreshCw,
   Shield,
   Volume2,
@@ -19,6 +20,7 @@ import type {
   VoiceStatus,
 } from "../../lib/types";
 import { cn } from "../../lib/utils";
+import { ModelSelector } from "../model-selector";
 import { JarvisCircle, jarvisStateLabel } from "./JarvisCircle";
 import { JarvisPanel } from "./JarvisPanel";
 
@@ -35,12 +37,14 @@ const MODALITIES: { id: ResponseModality; label: string }[] = [
  * and strictly opt-in diagnostics hidden by default.
  */
 export function AlphaVisionWorkspace() {
-  const { settings, toggleCommandBar } = useAppStore();
+  const { settings, toggleCommandBar, openSettingsSection } = useAppStore();
+  const visionBtnRef = useRef<HTMLButtonElement | null>(null);
   const [snap, setSnap] = useState<JarvisSnapshot | null>(null);
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [micLevel, setMicLevel] = useState(0);
   const [panelOpen, setPanelOpen] = useState(true);
   const [diagOpen, setDiagOpen] = useState(false);
+  const [visionPickerOpen, setVisionPickerOpen] = useState(false);
   const [capture, setCapture] = useState<GatedCaptureReply | null>(null);
   const [windows, setWindows] = useState<VisionWindowSnapshot[]>([]);
   const [diagBusy, setDiagBusy] = useState(false);
@@ -168,7 +172,48 @@ export function AlphaVisionWorkspace() {
               </button>
             ))}
           </div>
+
+          <button
+            ref={visionBtnRef}
+            type="button"
+            onClick={() => setVisionPickerOpen((v) => !v)}
+            aria-label="Choose independent ALPHA VISION model"
+            aria-expanded={visionPickerOpen}
+            aria-haspopup="dialog"
+            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3 font-mono text-[11px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer max-w-[240px]"
+          >
+            <Eye className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+            <span className="truncate">
+              {snap?.vision_model_id
+                ? `${snap.vision_provider_id ? `${snap.vision_provider_id}/` : ""}${snap.vision_model_id}`
+                : "Vision model"}
+            </span>
+          </button>
         </div>
+
+        <ModelSelector
+          open={visionPickerOpen}
+          anchorRef={visionBtnRef}
+          selectedProviderId={snap?.vision_provider_id ?? null}
+          selectedModel={snap?.vision_model_id ?? ""}
+          providersFallback={settings?.providers ?? []}
+          title="ALPHA VISION model"
+          visionOnly={true}
+          persistGlobalHistory={false}
+          placement="bottom"
+          align="center"
+          width={560}
+          maxHeight={420}
+          onSelect={(sel) => {
+            if (!isTauriRuntime()) return;
+            void alphaIpc
+              .jarvisSetVisionModel(sel?.providerId ?? null, sel?.model ?? null)
+              .then((next) => setSnap(next))
+              .catch(() => {});
+          }}
+          onClose={() => setVisionPickerOpen(false)}
+          onOpenSettings={() => openSettingsSection("providers")}
+        />
       </div>
 
       {/* Unified inline conversation surface (same SQLite v4 session as floating circle) */}
