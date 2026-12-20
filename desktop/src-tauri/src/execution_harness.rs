@@ -2290,6 +2290,7 @@ impl ExecutionManager {
 }
 
 /// Build multi-agent DAG nodes strictly from configured profiles + resolved providers.
+#[allow(dead_code)]
 pub fn build_default_multi_agent_nodes(
     prompt: &str,
     profiles: &[AgentRoleProfile],

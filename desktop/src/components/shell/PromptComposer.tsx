@@ -12,6 +12,7 @@ import {
   FolderGit2,
   FolderPlus,
   Image as ImageIcon,
+  Layers,
   Mic,
   MicOff,
   Paperclip,
@@ -23,9 +24,11 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
-import type { ExecutionMode } from "../../lib/types";
+import type { ExecutionMode, ExecutionRecord, OrchestrationConfig } from "../../lib/types";
 import { cn, formatBytes } from "../../lib/utils";
-import { ContextualPopover, ModelSelector } from "../studio";
+import { ModelSelector } from "../model-selector";
+import { OrchestrationPanel } from "../orchestration";
+import { ContextualPopover } from "../studio";
 import { Input, Kbd } from "../ui";
 import "./PromptComposer.css";
 
@@ -56,7 +59,7 @@ function getSpeechCtor(): SpeechRecCtor | null {
   return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
 }
 
-type PopoverId = "workspace" | "model" | "agent" | "mode" | "limits";
+type PopoverId = "workspace" | "model" | "orchestration" | "agent" | "mode" | "limits";
 
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const BLOCKED_EXT = /\.(exe|dll|so|dylib|msi|dmg|iso)$/i;
@@ -102,6 +105,13 @@ interface PromptComposerProps {
   onSubmit: () => void;
   onStop: () => void;
   textareaRef: React.RefObject<HTMLTextAreaElement | null>;
+  orchestrationConfig?: OrchestrationConfig | null;
+  onOrchestrationConfigChange?: (next: OrchestrationConfig) => void;
+  multiAgentEnabled?: boolean;
+  onMultiAgentChange?: (enabled: boolean) => void;
+  activeExecutions?: ExecutionRecord[];
+  onStopExecution?: (execId: string) => void;
+  openOrchNonce?: number;
 }
 
 export function PromptComposer({
@@ -121,6 +131,13 @@ export function PromptComposer({
   onSubmit,
   onStop,
   textareaRef,
+  orchestrationConfig = null,
+  onOrchestrationConfigChange,
+  multiAgentEnabled = false,
+  onMultiAgentChange,
+  activeExecutions = [],
+  onStopExecution,
+  openOrchNonce = 0,
 }: PromptComposerProps) {
   const {
     projects,
@@ -139,6 +156,7 @@ export function PromptComposer({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const workspaceBtnRef = useRef<HTMLButtonElement | null>(null);
   const modelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const orchBtnRef = useRef<HTMLButtonElement | null>(null);
   const agentBtnRef = useRef<HTMLButtonElement | null>(null);
   const modeBtnRef = useRef<HTMLButtonElement | null>(null);
   const limitsBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -181,6 +199,7 @@ export function PromptComposer({
         const refMap: Record<PopoverId, React.RefObject<HTMLButtonElement | null>> = {
           workspace: workspaceBtnRef,
           model: modelBtnRef,
+          orchestration: orchBtnRef,
           agent: agentBtnRef,
           mode: modeBtnRef,
           limits: limitsBtnRef,
@@ -190,6 +209,12 @@ export function PromptComposer({
     },
     []
   );
+
+  useEffect(() => {
+    if (openOrchNonce > 0) {
+      setOpenPopover("orchestration");
+    }
+  }, [openOrchNonce]);
 
   const togglePopover = (id: PopoverId) => {
     setOpenPopover((curr) => (curr === id ? null : id));
@@ -735,6 +760,31 @@ export function PromptComposer({
                 <ChevronDown className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
               </button>
 
+              {orchestrationConfig && onOrchestrationConfigChange && onMultiAgentChange && (
+                <button
+                  ref={orchBtnRef}
+                  type="button"
+                  onClick={() => togglePopover("orchestration")}
+                  aria-label="Orchestration settings"
+                  aria-expanded={openPopover === "orchestration"}
+                  aria-haspopup="dialog"
+                  title={
+                    multiAgentEnabled
+                      ? `Multi-agent orchestration ON (${orchestrationConfig.preset})`
+                      : "Configure orchestrator & worker models"
+                  }
+                  className={cn(
+                    "alpha-composer-trigger",
+                    multiAgentEnabled && "border-[var(--text-primary)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                  )}
+                >
+                  <Layers className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+                  <span className="hidden sm:inline truncate">
+                    {multiAgentEnabled ? `Orch · ${orchestrationConfig.preset}` : "Orch"}
+                  </span>
+                </button>
+              )}
+
               {settings?.advanced_mode && (
                 <button
                   ref={agentBtnRef}
@@ -906,6 +956,23 @@ export function PromptComposer({
         onClose={(restore) => closePopover("model", restore)}
         onOpenSettings={() => openSettingsSection("providers")}
       />
+
+      {orchestrationConfig && onOrchestrationConfigChange && onMultiAgentChange && (
+        <OrchestrationPanel
+          open={openPopover === "orchestration"}
+          anchorRef={orchBtnRef}
+          config={orchestrationConfig}
+          multiAgentEnabled={multiAgentEnabled}
+          onMultiAgentChange={onMultiAgentChange}
+          onConfigChange={onOrchestrationConfigChange}
+          onClose={(restore) => closePopover("orchestration", restore)}
+          onOpenSettings={() => openSettingsSection("providers")}
+          fallbackProviderId={selectedProviderId}
+          fallbackModel={selectedModel}
+          activeExecutions={activeExecutions}
+          onStopExecution={onStopExecution}
+        />
+      )}
 
       {/* PORTAL POPOVER: Agent / Team Selector */}
       <ContextualPopover

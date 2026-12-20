@@ -2,16 +2,27 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, FolderGit2, FolderPlus, Plus } from "lucide-react";
 import { AnimatedContent } from "../components/alpha-motion";
 import { AlphaMark } from "../components/brand/AlphaMark";
+import { ChatHeader, ChatTimeline } from "../components/chat";
+import { OrchestrationActivityBar } from "../components/orchestration";
 import { LatticeLoader } from "../components/react-bits";
-import { ExecutionPanel } from "../components/shell/ExecutionPanel";
 import { PromptComposer, type ComposerAttachment } from "../components/shell/PromptComposer";
 import { useAppStore } from "../lib/app-store";
-import { alphaIpc } from "../lib/ipc";
-import type { ExecutionMode } from "../lib/types";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
+import type { ExecutionMode, OrchestrationConfig } from "../lib/types";
 import { isTerminalExecutionStatus } from "../lib/types";
 import { formatRelativeTime } from "../lib/utils";
 
 const DRAFT_KEY = "alpha-desktop-prompt-draft";
+const DEFAULT_ORCH_CONFIG: OrchestrationConfig = {
+  orchestrator_provider_id: null,
+  orchestrator_model_id: null,
+  assignment_mode: "single",
+  preset: "standard",
+  disabled_agent_ids: [],
+  favorite_models: [],
+  recent_models: [],
+  conversation_models: {},
+};
 
 const SUGGESTED_ACTIONS = [
   {
@@ -103,7 +114,34 @@ export default function HomePage() {
   const [mode, setMode] = useState<ExecutionMode>("assist");
   const [attachments, setAttachments] = useState<ComposerAttachment[]>([]);
   const [submitting, setSubmitting] = useState(false);
+  const [orchConfig, setOrchConfig] = useState<OrchestrationConfig>(DEFAULT_ORCH_CONFIG);
+  const [multiAgentEnabled, setMultiAgentEnabled] = useState(false);
+  const [openOrchNonce, setOpenOrchNonce] = useState(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let mounted = true;
+    void alphaIpc
+      .getOrchestrationConfig()
+      .then((cfg) => {
+        if (mounted) setOrchConfig(cfg);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, []);
+
+  // Restore per-conversation model binding when switching chats.
+  useEffect(() => {
+    if (!activeConversationId) return;
+    const binding = orchConfig.conversation_models?.[activeConversationId];
+    if (binding && binding.provider_id && binding.model_id) {
+      setSelectedProviderId(binding.provider_id);
+      setSelectedModel(binding.model_id);
+    }
+  }, [activeConversationId, orchConfig.conversation_models]);
 
   useEffect(() => {
     try {
@@ -233,9 +271,22 @@ export default function HomePage() {
         provider_id: providerId,
         model: selectedModel || null,
         mode,
+        multi_agent: multiAgentEnabled,
         attachments: attachments.map((a) => a.path ?? a.name),
       });
       upsertExecution(rec);
+      if (isTauriRuntime() && providerId && selectedModel) {
+        void alphaIpc
+          .setConversationModel(
+            convId,
+            providerId,
+            selectedModel,
+            multiAgentEnabled ? orchConfig.orchestrator_provider_id : null,
+            multiAgentEnabled ? orchConfig.orchestrator_model_id : null
+          )
+          .then((saved) => setOrchConfig(saved))
+          .catch(() => {});
+      }
       setPrompt("");
       setAttachments([]);
       void refreshConversations();
@@ -361,66 +412,34 @@ export default function HomePage() {
           )}
         </AnimatedContent>
 
-        {/* Conversation Switcher + Always-Visible New Chat */}
+        {/* Conversation Header + Active Orchestration Bar + Timeline */}
         <AnimatedContent delay={0.03}>
-          <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-[11.5px] text-[var(--text-secondary)]">
-            <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-              {activeConversation &&
-                !conversations.slice(0, 3).some((c) => c.id === activeConversation.id) && (
-                <span className="truncate font-mono text-[10.5px] text-[var(--text-tertiary)] max-w-[220px]">
-                  {activeConversation.title}
-                </span>
-              )}
-              {conversations.slice(0, 3).map((conv) => {
-                const selected = conv.id === activeConversationId;
-                return (
-                  <button
-                    key={conv.id}
-                    type="button"
-                    onClick={() => void selectConversation(conv.id)}
-                    className={`rounded-[var(--radius-sm)] border px-2 py-0.5 font-mono text-[10.5px] cursor-pointer transition-colors max-w-[160px] truncate ${
-                      selected
-                        ? "border-[var(--border)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
-                        : "border-[var(--border-subtle)] text-[var(--text-tertiary)] hover:text-[var(--text-primary)]"
-                    }`}
-                  >
-                    {conv.title}
-                  </button>
-                );
-              })}
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleNewChat()}
-              className="inline-flex shrink-0 items-center gap-1 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-            >
-              <Plus className="h-3 w-3" aria-hidden="true" />
-              New chat
-            </button>
+          <ChatHeader
+            conversations={conversations}
+            activeConversation={activeConversation}
+            activeConversationId={activeConversationId}
+            selectedProviderId={selectedProviderId}
+            selectedModel={selectedModel}
+            multiAgentEnabled={multiAgentEnabled}
+            orchestratorModel={orchConfig.orchestrator_model_id}
+            activeExecution={activeExecution}
+            onSelectConversation={(id) => void selectConversation(id)}
+            onNewChat={() => void handleNewChat()}
+            onOpenOrchestration={() => setOpenOrchNonce((n) => n + 1)}
+          />
+          <div className="mt-2.5">
+            <OrchestrationActivityBar
+              config={orchConfig}
+              multiAgentEnabled={multiAgentEnabled}
+              executions={sessionExecutions}
+              onStop={(id) => void handleStop(id)}
+              onOpenOrchestration={() => setOpenOrchNonce((n) => n + 1)}
+            />
           </div>
-          {activeMessagesLoading && sessionExecutions.length === 0 && (
-            <p className="mt-3 font-mono text-[11px] text-[var(--text-tertiary)]">
-              Loading conversation messages…
-            </p>
-          )}
-          {orphanMessages.length > 0 && (
-            <div className="mt-3 space-y-2 border-y border-[var(--border-subtle)] py-3">
-              {orphanMessages.map((m) => (
-                <div key={m.id} className="space-y-1 text-[13px]">
-                  <div className="flex items-center gap-2 font-mono text-[10.5px] text-[var(--text-tertiary)]">
-                    <span className="uppercase">{m.role}</span>
-                    {m.model_id && <span>· {m.model_id}</span>}
-                    <span>· {m.status}</span>
-                  </div>
-                  <p className="whitespace-pre-wrap text-[var(--text-body)]">
-                    {m.content || m.error_message || ""}
-                  </p>
-                </div>
-              ))}
-            </div>
-          )}
-          <ExecutionPanel
-            key={activeConversationId || "empty"}
+          <ChatTimeline
+            conversationId={activeConversationId}
+            loading={activeMessagesLoading}
+            orphanMessages={orphanMessages}
             executions={sessionExecutions}
             onStop={(id) => void handleStop(id)}
             onRetry={(id) => void handleRetry(id)}
@@ -543,6 +562,18 @@ export default function HomePage() {
           setSelectedProviderId(pid);
           if (pid && model) {
             void setProviderModel(pid, model).catch(() => {});
+            if (isTauriRuntime() && activeConversationId) {
+              void alphaIpc
+                .setConversationModel(
+                  activeConversationId,
+                  pid,
+                  model,
+                  orchConfig.orchestrator_provider_id,
+                  orchConfig.orchestrator_model_id
+                )
+                .then((saved) => setOrchConfig(saved))
+                .catch(() => {});
+            }
           }
         }}
         mode={mode}
@@ -554,6 +585,13 @@ export default function HomePage() {
         onSubmit={() => void handleSubmit()}
         onStop={() => void handleStop()}
         textareaRef={textareaRef}
+        orchestrationConfig={orchConfig}
+        onOrchestrationConfigChange={setOrchConfig}
+        multiAgentEnabled={multiAgentEnabled}
+        onMultiAgentChange={setMultiAgentEnabled}
+        activeExecutions={sessionExecutions}
+        onStopExecution={(id) => void handleStop(id)}
+        openOrchNonce={openOrchNonce}
       />
     </div>
   );

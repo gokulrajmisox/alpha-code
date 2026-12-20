@@ -477,10 +477,83 @@ export const alphaIpc = {
     return invoke("hide_command_bar");
   },
 
+  // --- CHAT ORCHESTRATION CONFIG, FAVORITES, RECENTS, CONVERSATION BINDINGS ---
+  async getOrchestrationConfig(): Promise<import("./types").OrchestrationConfig> {
+    if (!isTauriRuntime()) {
+      return {
+        orchestrator_provider_id: null,
+        orchestrator_model_id: null,
+        assignment_mode: "single",
+        preset: "standard",
+        disabled_agent_ids: [],
+        favorite_models: [],
+        recent_models: [],
+        conversation_models: {},
+      };
+    }
+    return invoke("get_orchestration_config");
+  },
+
+  async saveOrchestrationConfig(
+    config: import("./types").OrchestrationConfig
+  ): Promise<import("./types").OrchestrationConfig> {
+    requireTauri();
+    return invoke("save_orchestration_config", { config });
+  },
+
+  async toggleFavoriteModel(
+    providerId: string,
+    modelId: string
+  ): Promise<import("./types").OrchestrationConfig> {
+    requireTauri();
+    return invoke("toggle_favorite_model", { providerId, modelId });
+  },
+
+  async recordRecentModel(
+    providerId: string,
+    modelId: string
+  ): Promise<import("./types").OrchestrationConfig> {
+    requireTauri();
+    return invoke("record_recent_model", { providerId, modelId });
+  },
+
+  async setConversationModel(
+    conversationId: string,
+    providerId: string,
+    modelId: string,
+    orchestratorProviderId?: string | null,
+    orchestratorModelId?: string | null
+  ): Promise<import("./types").OrchestrationConfig> {
+    requireTauri();
+    return invoke("set_conversation_model", {
+      conversationId,
+      providerId,
+      modelId,
+      orchestratorProviderId: orchestratorProviderId ?? null,
+      orchestratorModelId: orchestratorModelId ?? null,
+    });
+  },
+
   // --- ALPHA VISION: JARVIS MODE UNIFIED SESSION ---
   async jarvisGetState(): Promise<import("./types").JarvisSnapshot | null> {
     if (!isTauriRuntime()) return null;
     return invoke("jarvis_get_state");
+  },
+
+  async jarvisSetVisionModel(
+    providerId: string | null,
+    modelId: string | null
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_vision_model", { providerId, modelId });
+  },
+
+  async jarvisSetReasoningModel(
+    providerId: string | null,
+    modelId: string | null
+  ): Promise<import("./types").JarvisSnapshot> {
+    requireTauri();
+    return invoke("jarvis_set_reasoning_model", { providerId, modelId });
   },
 
   async jarvisSetModality(

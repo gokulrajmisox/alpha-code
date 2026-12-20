@@ -1,47 +1,35 @@
-# Monochrome Product Redesign — Implementation Report
+# Redesign Implementation Report
 
-This report summarizes the complete monochrome visual reset, dual-brand identity, floating global header, rebuilt chat composer, unified button system, and chat/vision workspace redesign implemented across ALPHA CODE Desktop and ALPHA VISION.
+**Branch:** `feat/opencode-acp`  
+**Prior Audit:** [`docs/REDESIGN_INITIAL_AUDIT.md`](REDESIGN_INITIAL_AUDIT.md)
 
----
+## Summary of Changes
 
-## 1. Design Tokens Reset (`desktop/src/styles/tokens.css`, `crates/alpha-vision/src/lib.rs`)
+### Rust Backend (`desktop/src-tauri/src/`)
+- **`orchestration_config.rs`** *(new)*: Atomic BOM-safe persistence at `<alpha_home>/desktop-orchestration.json` for `OrchestrationConfig`, `AssignmentMode`, `RecentModelEntry`, `ConversationModelBinding`, `favorite_models`, and `build_orchestrated_multi_agent_nodes(...)` (real 3-stage DAG: `orchestrator-plan` → enabled workers → `orchestrator-synthesize`, no silent fallback).
+- **`jarvis_session.rs`**: Added isolated `vision_provider_id`, `vision_model_id`, `reasoning_provider_id`, `reasoning_model_id` to `JarvisPrefs` / `JarvisSnapshot` with `set_vision_model` and `set_reasoning_model`.
+- **`lib.rs`**:
+  - Wired `mod orchestration_config;` and replaced `build_default_multi_agent_nodes` with `build_orchestrated_multi_agent_nodes`.
+  - Recorded recents and per-conversation model bindings on single-turn and multi-agent dispatches.
+  - Updated `jarvis_submit_input` (`vision_guide`) to resolve strictly from `j.snapshot().vision_provider_id`/`vision_model_id` (or first configured vision-capable provider when unset), never borrowing chat's model or silently falling back to text-only models.
+  - Updated `jarvis_submit_input` (general reasoning) to prefer `reasoning_provider_id`/`reasoning_model_id` when explicitly set.
+  - Registered IPC commands: `get_orchestration_config`, `save_orchestration_config`, `toggle_favorite_model`, `record_recent_model`, `set_conversation_model`, `jarvis_set_vision_model`, `jarvis_set_reasoning_model`.
+- **`execution_harness.rs`**: Preserved `build_default_multi_agent_nodes` with `#[allow(dead_code)]`.
 
-- **Zero blue anywhere:** Removed all 11 blue occurrences (`#648BFF`, `#7EA0FF`, `#4F76F4`, `rgba(100, 139, 255, *)`) in `desktop/src/`. Automated scan confirmed **`BLUE_MATCH_COUNT=0`**.
-- **Dark theme:** `#08090B` app canvas, `#0E0F12` rail, `#111216` surface, `#14161B` composer, `#181A1F` elevated, `#262930` borders, `#F4F4F2` primary text & accent (`#08090B` ink), neutral silver focus ring (`#D4D6DC`).
-- **Light theme:** `#FFFFFF` app canvas, `#F7F7F5` surface, `#FAFAFA` composer, `#EFEFED` elevated, `#E2E2DD` borders, `#141416` primary text & accent (`#FFFFFF` ink), neutral charcoal focus ring (`#141416`).
-- **Annotation default:** Updated `crates/alpha-vision/src/lib.rs` default annotation stroke color from `#8EA4F8` to `#E5E7EB`.
+### Frontend (`desktop/src/`)
+- **`lib/types.ts` & `lib/ipc.ts`**: Added orchestration config, favorite/recent, conversation binding, and Jarvis Vision/Reasoning model types & typed IPC wrappers.
+- **`design-system/`** *(new)*: `motion.ts` (`micro` 140ms / `popover` 190ms / `panel` 260ms / `major` 360ms, reduced-motion safe), `tokens.md`, `index.ts`.
+- **`components/model-selector/`** *(new)*: Upgraded `ModelSelector` with backend-persisted favorites & recents, verified `local`/`free`/`paid` tags, capability tags, `visionOnly` filter, `persistGlobalHistory` isolation flag, responsive provider rail, and keyboard nav. Re-exported from `components/studio/ModelSelector.tsx` for backward compatibility.
+- **`components/orchestration/`** *(new)*: `OrchestrationPanel` (orchestrator model picker, team presets, assignment modes, per-agent worker model editors via `saveAgentProfile`, enable/disable toggles, live Stop shortcut) and `OrchestrationActivityBar`.
+- **`components/chat/`** *(new)*: `ChatHeader`, `ChatTimeline`, and `CodeBlock`.
+- **`components/shell/PromptComposer.tsx` & `pages/HomePage.tsx`**: Added **Orch** trigger + popover in composer toolbar, `ChatHeader`, `OrchestrationActivityBar`, `ChatTimeline`, `multi_agent` dispatch, and per-conversation model binding restoration on switch.
+- **`components/vision/JarvisPanel.tsx` & `AlphaVisionWorkspace.tsx`**: Added independent Vision model selectors (`visionOnly={true}`, `persistGlobalHistory={false}`) wired strictly to `jarvisSetVisionModel`.
 
----
-
-## 2. Components Changed
-
-| File | Summary of Changes |
-|---|---|
-| `desktop/src/components/brand/AlphaMark.tsx` | Created two distinct monochrome geometric vector marks sharing one stroke grid: `AlphaMark` / `AlphaWordmark` (`ALPHA CODE`) and `AlphaVisionMark` / `AlphaVisionWordmark` (`ALPHA VISION` optical focus-frame reticle). |
-| `desktop/src/components/ui/index.tsx` | Unified monochrome `Button` variants (`primary`, `secondary`, `ghost`, `danger`, and new square `icon` variant) — zero glassmorphism or bright accent fills. |
-| `desktop/src/components/shell/AppShell.tsx` | Replaced traditional sidebar shell with a **floating dual-brand global header** (`ALPHA CODE` / `ALPHA VISION` switcher left, `Home` / `Projects` / `Agents` / `Desktop` nav center, model/status/search/voice/theme/notifications/settings/inspector controls right), plus optional collapsible Workspaces rail (`Ctrl+B`) and mobile bottom navigation (`< 768px`). |
-| `desktop/src/components/shell/PromptComposer.tsx` & `PromptComposer.css` | Rebuilt Codex/Claude-inspired monochrome rectangular composer (`16px` radius, neutral border/focus shadow, auto-grow textarea, `onPaste` clipboard image support, drag/drop attachments, live 5-bar monochrome voice waveform strip with Cloud STT badge + Cancel, bottom-left attach/workspace/limits, bottom-right model/mode/mic/circular monochrome Send ↔ Stop). |
-| `desktop/src/components/shell/ExecutionPanel.tsx` | Reworked conversation layout: right-aligned user prompt block, clean assistant response column, fenced markdown code block parser with monochrome card + language tag + **Copy** button, **Speak / Stop** TTS controls, plain-English tool timeline, and expandable details drawer. |
-| `desktop/src/components/shell/FloatingCommandBar.tsx` | Switched to `AlphaVisionMark`, wired directly to `voiceProcessTranscript` and `voiceInterruptAll` (stops voice, active executions, and Vision emergency stop together). |
-| `desktop/src/pages/VisionPage.tsx` | Branded header with `AlphaVisionWordmark`, embedded `alpha-vision` runtime controls, monitor selector with DPI, change-gated preview + annotation overlay, `Guide` / `Dry Run` / `Act` / `Background` modes, **Voice command** button, `Take Control` / `Pause` / `Resume` / `Stop (Esc)`, and `AgentGate` confirmation. |
-| `desktop/src/pages/SettingsPage.tsx` | Added **Voice** tab, live **Discover models** UI (HF Router / OpenAI-compatible / Ollama), Hugging Face / Z.AI / NaraRouter key options, and updated Keyboard Shortcuts reference (`Ctrl+Shift+Space`, `Ctrl+Alt+Space`, `Esc`, `Ctrl+K`, `Ctrl+B`, `Ctrl+I`). |
-| `desktop/src/pages/HomePage.tsx` | Updated heading to *"What would you like to accomplish?"* and 4 quick actions (*Code a project*, *Control my desktop*, *Research something*, *Automate a workflow*). |
-| `desktop/src/pages/WorkspacePage.tsx` | Added project-scoped **History** tab filtering `executions` by `project_id`, with contextual links to Memory and Product. |
-
----
-
-## 3. Functionality Preserved & Verified
-
-All existing Tauri IPC commands, SQLite schema v3 execution lifecycle, Named Pipe daemon client, provider registry, MCP config atomicity, secret vault (`keyring`), Memory, Product Engine, Activity ledger, and embedded ALPHA VISION runtime remain intact.
-
-- `BLUE_MATCH_COUNT=0` (and live computed CSS verified in WebView2 for both Dark `#f4f4f2` and Light `#141416`).
-- `npm run typecheck && npm run build`: **0 errors** (`12.63s`).
-- `desktop/src-tauri` release build: **EXIT 0**.
-- WebView2 E2E (`suite_monochrome_voice_e2e.mjs`): **All checks passed, `consoleErrors: []`, `exceptions: []`, `STDERR_LEN=0`**.
-
----
-
-## 4. Known Limitations
-
-- ESLint script is not configured in `desktop/package.json`; TypeScript strict checking (`tsc --noEmit` + `tsc -b`) and Vite production bundling were verified.
-- Full multi-window native drag testing of the detached `#command-bar` window and visual screenshot checks across custom DPI scales remain manual spot-checks on the installed desktop build.
+## Documentation Produced
+- [`docs/REDESIGN_INITIAL_AUDIT.md`](REDESIGN_INITIAL_AUDIT.md)
+- [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md)
+- [`docs/CHAT_ORCHESTRATION_MODEL.md`](CHAT_ORCHESTRATION_MODEL.md)
+- [`docs/AGENT_MODEL_ASSIGNMENT.md`](AGENT_MODEL_ASSIGNMENT.md)
+- [`docs/ALPHA_VISION_MODEL_SELECTION.md`](ALPHA_VISION_MODEL_SELECTION.md)
+- [`docs/PROVIDER_MODEL_CAPABILITIES.md`](PROVIDER_MODEL_CAPABILITIES.md)
+- [`docs/REDESIGN_TEST_REPORT.md`](REDESIGN_TEST_REPORT.md) *(populated after live E2E execution)*

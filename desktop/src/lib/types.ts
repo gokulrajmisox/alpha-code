@@ -1412,6 +1412,10 @@ export interface JarvisSnapshot {
   active_window_title: string | null;
   last_app_launched: string | null;
   last_observation_frame_id: number | null;
+  vision_provider_id: string | null;
+  vision_model_id: string | null;
+  reasoning_provider_id: string | null;
+  reasoning_model_id: string | null;
   user_subtitle: string;
   user_subtitle_final: boolean;
   assistant_subtitle: string;
@@ -1528,5 +1532,34 @@ export interface OpenCodeStreamEvent {
   permission: OpenCodePermissionRequest | null;
   payload: unknown;
   timestamp_ms: number;
+}
+
+// --- CHAT ORCHESTRATION & PER-CONVERSATION MODEL BINDINGS ---
+export type AssignmentMode = "single" | "per_agent" | "auto";
+
+export type OrchestrationPreset = "minimal" | "standard" | "full" | "custom";
+
+export interface OrchestrationRecentModel {
+  provider_id: string;
+  model_id: string;
+  used_at_ms: number;
+}
+
+export interface ConversationModelBinding {
+  provider_id: string;
+  model_id: string;
+  orchestrator_provider_id: string | null;
+  orchestrator_model_id: string | null;
+}
+
+export interface OrchestrationConfig {
+  orchestrator_provider_id: string | null;
+  orchestrator_model_id: string | null;
+  assignment_mode: AssignmentMode;
+  preset: OrchestrationPreset | string;
+  disabled_agent_ids: string[];
+  favorite_models: string[];
+  recent_models: OrchestrationRecentModel[];
+  conversation_models: Record<string, ConversationModelBinding>;
 }
 
