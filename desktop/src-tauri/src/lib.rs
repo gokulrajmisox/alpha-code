@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 mod agent_profiles;
+mod alpha_swarm;
+mod computer_use_agent;
 mod daemon_client;
+mod daemon_session;
 mod execution_harness;
 mod execution_tools;
 mod execution_types;
@@ -10,13 +13,18 @@ mod logger;
 mod mcp_config;
 mod memory_commands;
 mod models;
+mod ollama_runtime;
 mod opencode_acp;
 mod orchestration_config;
+mod parity_commands;
+mod permissions;
 mod product_commands;
 mod provider_adapter;
 mod provider_registry;
 mod secret_store;
+mod slash_commands;
 mod swarm_traffic;
+mod tui_parity;
 mod vision_bridge;
 mod voice_engine;
 mod voice_intent;
@@ -27,6 +35,7 @@ use agent_profiles::{
 use alpha_memory::AlphaMemoryEngine;
 use chrono::Utc;
 use daemon_client::{DaemonClientManager, DaemonConnectionStatus, DaemonError};
+use daemon_session::DaemonSessionManager;
 use execution_harness::{ExecutionManager, HarnessRunConfig};
 use execution_types::{
     ExecutionDetail, ExecutionRecord, ExecutionRole, StartExecutionInput,
@@ -64,11 +73,11 @@ use uuid::Uuid;
 const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 const BLOCKED_ATTACHMENT_EXTS: [&str; 7] = ["exe", "dll", "so", "dylib", "msi", "dmg", "iso"];
 
-#[derive(Default)]
 struct AppState {
     vision_sidecar: Mutex<Option<Child>>,
     running_tasks: Arc<Mutex<HashMap<String, Child>>>,
     daemon: Arc<DaemonClientManager>,
+    daemon_session: Arc<DaemonSessionManager>,
     memory_engine: Mutex<Option<Arc<AlphaMemoryEngine>>>,
     memory_cancel: Arc<AtomicBool>,
     execution_manager: Mutex<Option<Arc<ExecutionManager>>>,
@@ -76,6 +85,35 @@ struct AppState {
     voice: Mutex<Option<Arc<voice_engine::VoiceManager>>>,
     jarvis: Mutex<Option<Arc<jarvis_session::JarvisManager>>>,
     opencode: Mutex<Option<Arc<opencode_acp::OpenCodeAcpManager>>>,
+    ollama: Mutex<Option<Arc<ollama_runtime::OllamaManager>>>,
+    computer_use: Mutex<Option<Arc<computer_use_agent::ComputerUseManager>>>,
+    permissions: Arc<permissions::PermissionStore>,
+    swarm_orchestrator: Arc<alpha_swarm::AlphaSwarmOrchestrator>,
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        let home = alpha_home();
+        let perms = permissions::PermissionStore::new(home.clone());
+        let swarm = alpha_swarm::AlphaSwarmOrchestrator::new(home, Arc::clone(&perms));
+        Self {
+            vision_sidecar: Mutex::new(None),
+            running_tasks: Arc::new(Mutex::new(HashMap::new())),
+            daemon: Arc::new(DaemonClientManager::default()),
+            daemon_session: Arc::new(DaemonSessionManager::default()),
+            memory_engine: Mutex::new(None),
+            memory_cancel: Arc::new(AtomicBool::new(false)),
+            execution_manager: Mutex::new(None),
+            vision: vision_bridge::EmbeddedVisionState::default(),
+            voice: Mutex::new(None),
+            jarvis: Mutex::new(None),
+            opencode: Mutex::new(None),
+            ollama: Mutex::new(None),
+            computer_use: Mutex::new(None),
+            permissions: perms,
+            swarm_orchestrator: swarm,
+        }
+    }
 }
 
 fn alpha_home() -> PathBuf {
@@ -1473,6 +1511,11 @@ fn get_or_init_execution_manager(
     }
     let memory = memory_commands::open_memory_engine(state)?;
     let mgr = ExecutionManager::new_shared(memory);
+    let perms_for_mgr = Arc::clone(&state.permissions);
+    let mgr_for_perms = Arc::clone(&mgr);
+    tauri::async_runtime::spawn(async move {
+        mgr_for_perms.set_permission_store(perms_for_mgr).await;
+    });
     match mgr.reconcile_stale_on_startup() {
         Ok(ids) if !ids.is_empty() => {
             log_event(
@@ -1724,9 +1767,18 @@ async fn dispatch_execution_internal(
     });
 
     // If the user explicitly selected a non-local provider without credentials, fail honestly
-    // instead of silently routing to a different provider or the CLI fallback.
+    // instead of silently routing to a different provider — EXCEPT when the provider is
+    // authenticated via the official local CLI OAuth/ACP runtime (ChatGPT OAuth or Antigravity `agy`),
+    // in which case Route 2 executes via the real `alpha` CLI runtime.
+    let cli_oauth_backed = match explicit_provider_id.map(|s| s.to_ascii_lowercase()).as_deref() {
+        Some("openai") => parity_commands::find_chatgpt_oauth_file(&alpha_home()).is_some(),
+        Some("antigravity") => parity_commands::find_agy_binary().is_some(),
+        Some("claude") | Some("anthropic") => parity_commands::find_claude_oauth_file(&alpha_home()).is_some(),
+        Some("copilot") => parity_commands::find_copilot_auth_file(&alpha_home()).is_some() || find_alpha_binary().is_some(),
+        _ => false,
+    };
     if let (Some(_), Some(entry)) = (explicit_provider_id, chosen_provider) {
-        if !entry.local && direct_key.is_none() && !multi_agent {
+        if !entry.local && direct_key.is_none() && !multi_agent && !cli_oauth_backed {
             return mgr
                 .fail_before_running(
                     &cfg,
@@ -3601,10 +3653,15 @@ fn resolve_provider_env_name(provider_id: &str) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply, String> {
+async fn save_provider_key(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+    api_key: String,
+) -> Result<ActionReply, String> {
     let env_name = resolve_provider_env_name(&provider_id)?;
     let clean = validate_api_key(&api_key)?;
     save_secret_to_keyring(&env_name, &clean)?;
+    state.daemon_session.notify_auth_changed_all(Some(&provider_id)).await;
     append_activity(
         "system",
         format!("Updated credential for {provider_id}"),
@@ -3620,9 +3677,13 @@ fn save_provider_key(provider_id: String, api_key: String) -> Result<ActionReply
 }
 
 #[tauri::command]
-fn remove_provider_key(provider_id: String) -> Result<ActionReply, String> {
+async fn remove_provider_key(
+    state: tauri::State<'_, AppState>,
+    provider_id: String,
+) -> Result<ActionReply, String> {
     let env_name = resolve_provider_env_name(&provider_id)?;
     delete_secret_from_keyring(&env_name)?;
+    state.daemon_session.notify_auth_changed_all(Some(&provider_id)).await;
     append_activity(
         "system",
         format!("Removed credential for {provider_id}"),
@@ -4216,6 +4277,205 @@ fn hide_command_bar(app: tauri::AppHandle) -> Result<bool, String> {
     vision_bridge::hide_command_bar_window(&app)
 }
 
+fn get_ollama_manager(state: &AppState) -> Arc<ollama_runtime::OllamaManager> {
+    let mut guard = state.ollama.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let mgr = Arc::new(ollama_runtime::OllamaManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&mgr));
+    mgr
+}
+
+fn get_computer_use_manager(state: &AppState) -> Arc<computer_use_agent::ComputerUseManager> {
+    let mut guard = state.computer_use.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.as_ref() {
+        return Arc::clone(existing);
+    }
+    let mgr = Arc::new(computer_use_agent::ComputerUseManager::new(alpha_home()));
+    *guard = Some(Arc::clone(&mgr));
+    mgr
+}
+
+#[tauri::command]
+async fn ollama_get_status(
+    state: tauri::State<'_, AppState>,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    Ok(get_ollama_manager(&state).get_status().await)
+}
+
+#[tauri::command]
+async fn ollama_save_config(
+    state: tauri::State<'_, AppState>,
+    config: ollama_runtime::OllamaConfig,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    let om = get_ollama_manager(&state);
+    om.update_config(config)?;
+    Ok(om.get_status().await)
+}
+
+#[tauri::command]
+async fn ollama_load_model(
+    state: tauri::State<'_, AppState>,
+    model: String,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    let om = get_ollama_manager(&state);
+    om.load_model(&model).await?;
+    Ok(om.get_status().await)
+}
+
+#[tauri::command]
+async fn ollama_unload_model(
+    state: tauri::State<'_, AppState>,
+    model: String,
+) -> Result<ollama_runtime::OllamaRuntimeStatus, String> {
+    let om = get_ollama_manager(&state);
+    om.unload_model(&model).await?;
+    Ok(om.get_status().await)
+}
+
+#[tauri::command]
+async fn ollama_unload_all(
+    state: tauri::State<'_, AppState>,
+) -> Result<usize, String> {
+    get_ollama_manager(&state).unload_all().await
+}
+
+#[tauri::command]
+async fn ollama_vision_analyze(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    prompt: String,
+    monitor_id: Option<String>,
+    model_override: Option<String>,
+) -> Result<ollama_runtime::OllamaChatResponse, String> {
+    let om = get_ollama_manager(&state);
+    let cap = {
+        let _guard = vision_bridge::TempMainCaptureGuard::enter(&app, &state.vision);
+        vision_bridge::capture_gated_impl(&state.vision, monitor_id.as_deref(), true)?
+    };
+    let Some(data_url) = cap.data_url else {
+        return Err("Screen capture returned no image bytes.".to_string());
+    };
+    let resp = om
+        .chat(
+            ollama_runtime::ModelRole::Vision,
+            model_override.as_deref(),
+            vec![ollama_runtime::OllamaChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+                images: vec![data_url],
+            }],
+            0.1,
+            None,
+            None,
+        )
+        .await;
+    Ok(resp)
+}
+
+#[tauri::command]
+async fn ollama_chat_local(
+    state: tauri::State<'_, AppState>,
+    messages: Vec<ollama_runtime::OllamaChatMessage>,
+    model_override: Option<String>,
+    temperature: Option<f32>,
+) -> Result<ollama_runtime::OllamaChatResponse, String> {
+    let om = get_ollama_manager(&state);
+    Ok(om
+        .chat(
+            ollama_runtime::ModelRole::Reasoning,
+            model_override.as_deref(),
+            messages,
+            temperature.unwrap_or(0.2),
+            None,
+            None,
+        )
+        .await)
+}
+
+#[tauri::command]
+fn vision_get_unified_observation(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    monitor_id: Option<String>,
+    include_screenshot: Option<bool>,
+) -> Result<computer_use_agent::UnifiedObservation, String> {
+    computer_use_agent::capture_unified_observation(
+        Some(&app),
+        &state.vision,
+        monitor_id.as_deref(),
+        include_screenshot.unwrap_or(true),
+    )
+}
+
+#[tauri::command]
+fn vision_discover_apps() -> Vec<computer_use_agent::DiscoveredApp> {
+    computer_use_agent::discover_installed_apps()
+}
+
+#[tauri::command]
+async fn vision_start_autonomous_task(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    goal: String,
+    conversation_id: Option<String>,
+    dry_run: Option<bool>,
+    limits: Option<computer_use_agent::TaskLimits>,
+) -> Result<computer_use_agent::ComputerUseTaskRecord, String> {
+    let cu = get_computer_use_manager(&state);
+    let om = get_ollama_manager(&state);
+    let j = get_jarvis_manager(&state);
+    let cid = conversation_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| j.snapshot().conversation_id);
+    cu.run_task(
+        Some(app),
+        &state.vision,
+        &om,
+        Some(&j),
+        goal,
+        cid,
+        limits.unwrap_or_default(),
+        dry_run.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+fn vision_pause_task(state: tauri::State<'_, AppState>) -> bool {
+    state.vision.runtime.take_control("User paused autonomous task");
+    get_computer_use_manager(&state).pause_active()
+}
+
+#[tauri::command]
+fn vision_resume_task(state: tauri::State<'_, AppState>) -> bool {
+    let _ = state.vision.runtime.resume("alpha_desktop_user");
+    get_computer_use_manager(&state).resume_active()
+}
+
+#[tauri::command]
+fn vision_cancel_task(state: tauri::State<'_, AppState>) -> bool {
+    state.vision.runtime.emergency_stop("alpha_desktop_user", "Cancelled autonomous task");
+    get_computer_use_manager(&state).cancel_active()
+}
+
+#[tauri::command]
+fn vision_approve_step(
+    state: tauri::State<'_, AppState>,
+    approval_id: String,
+    approved: bool,
+) -> Result<(), String> {
+    get_computer_use_manager(&state).resolve_approval(&approval_id, approved)
+}
+
+#[tauri::command]
+fn vision_get_task_history(
+    state: tauri::State<'_, AppState>,
+) -> Vec<computer_use_agent::ComputerUseTaskRecord> {
+    get_computer_use_manager(&state).history()
+}
+
 fn get_jarvis_manager(state: &AppState) -> Arc<jarvis_session::JarvisManager> {
     let mut guard = state.jarvis.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(existing) = guard.as_ref() {
@@ -4446,6 +4706,7 @@ async fn jarvis_interrupt(
     vm.cancel_recording();
     vm.stop_speaking();
     state.vision.runtime.emergency_stop("jarvis_interrupt", &why);
+    let _ = get_computer_use_manager(&state).cancel_active();
     state
         .vision
         .esc_active
@@ -4698,6 +4959,7 @@ async fn jarvis_submit_input(
                 .runtime
                 .emergency_stop("jarvis_user", "User stop command");
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+            let _ = get_computer_use_manager(&state).cancel_active();
             let mut cancelled = 0usize;
             if let Some(mgr) = exec_mgr {
                 for r in mgr.list_executions(None, 50).await.unwrap_or_default() {
@@ -4767,6 +5029,7 @@ async fn jarvis_submit_input(
         }
         "pause" => {
             state.vision.runtime.take_control("User pause command");
+            let _ = get_computer_use_manager(&state).pause_active();
             let reply = "Paused. You have control.".to_string();
             persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
             persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
@@ -4787,6 +5050,7 @@ async fn jarvis_submit_input(
         }
         "resume" => {
             let _ = state.vision.runtime.resume("jarvis_user");
+            let _ = get_computer_use_manager(&state).resume_active();
             let reply = "Resumed.".to_string();
             persist_jarvis_turn(&state, &app, &conv_id, "user", &clean, None, None, "COMPLETED");
             persist_jarvis_turn(&state, &app, &conv_id, "assistant", &reply, None, None, "COMPLETED");
@@ -5577,6 +5841,7 @@ async fn voice_process_transcript(
                 .esc_active
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
+            let _ = get_computer_use_manager(&state).cancel_active();
             let mut cancelled = 0usize;
             if let Some(mgr) = exec_mgr {
                 let ids: Vec<String> = mgr
@@ -5607,6 +5872,7 @@ async fn voice_process_transcript(
         }
         "pause" => {
             state.vision.runtime.take_control("Voice pause command");
+            let _ = get_computer_use_manager(&state).pause_active();
             state
                 .vision
                 .esc_active
@@ -5625,6 +5891,7 @@ async fn voice_process_transcript(
         }
         "resume" => {
             let _ = state.vision.runtime.resume("voice_user");
+            let _ = get_computer_use_manager(&state).resume_active();
             VoiceCommandOutcome {
                 intent,
                 handled: true,
@@ -5802,10 +6069,37 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let daemon = Arc::clone(&app.state::<AppState>().daemon);
+            let daemon_session = Arc::clone(&app.state::<AppState>().daemon_session);
+            let session_handle = app.handle().clone();
+            let perms_store = Arc::clone(&app.state::<AppState>().permissions);
+            let perm_handle_req = app.handle().clone();
+            let perm_handle_upd = app.handle().clone();
+            let swarm_orch = Arc::clone(&app.state::<AppState>().swarm_orchestrator);
+            let swarm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 daemon
                     .set_event_callback(Arc::new(move |ev| {
                         let _ = handle.emit("alpha://daemon-event", ev);
+                    }))
+                    .await;
+                daemon_session
+                    .set_event_callback(Arc::new(move |ev| {
+                        let _ = session_handle.emit("alpha://daemon-session-event", ev);
+                    }))
+                    .await;
+                perms_store
+                    .set_callbacks(
+                        Arc::new(move |req| {
+                            let _ = perm_handle_req.emit("alpha://permission-approval", &req);
+                        }),
+                        Arc::new(move |scope_id| {
+                            let _ = perm_handle_upd.emit("alpha://permission-updated", scope_id);
+                        }),
+                    )
+                    .await;
+                swarm_orch
+                    .set_event_callback(Arc::new(move |run| {
+                        let _ = swarm_handle.emit("alpha://swarm-event", &run);
                     }))
                     .await;
             });
@@ -5891,6 +6185,21 @@ pub fn run() {
             vision_analyze_screen,
             vision_get_timeline,
             vision_clear_timeline,
+            ollama_get_status,
+            ollama_save_config,
+            ollama_load_model,
+            ollama_unload_model,
+            ollama_unload_all,
+            ollama_vision_analyze,
+            ollama_chat_local,
+            vision_get_unified_observation,
+            vision_discover_apps,
+            vision_start_autonomous_task,
+            vision_pause_task,
+            vision_resume_task,
+            vision_cancel_task,
+            vision_approve_step,
+            vision_get_task_history,
             toggle_command_bar,
             get_command_bar_position,
             set_command_bar_position,
@@ -5993,6 +6302,89 @@ pub fn run() {
             opencode_cancel_task,
             opencode_respond_permission,
             start_daemon,
+            parity_commands::daemon_ensure_running,
+            parity_commands::daemon_list_sessions,
+            parity_commands::daemon_attach_session,
+            parity_commands::daemon_detach_session,
+            parity_commands::daemon_get_session_snapshot,
+            parity_commands::daemon_send_message,
+            parity_commands::daemon_soft_interrupt,
+            parity_commands::daemon_cancel_soft_interrupts,
+            parity_commands::daemon_cancel_session,
+            parity_commands::daemon_background_tool,
+            parity_commands::daemon_stdin_response,
+            parity_commands::daemon_input_shell,
+            parity_commands::daemon_get_history,
+            parity_commands::daemon_get_compacted_history,
+            parity_commands::daemon_clear_session,
+            parity_commands::daemon_rewind,
+            parity_commands::daemon_rewind_undo,
+            parity_commands::daemon_rename_session,
+            parity_commands::daemon_set_session_saved,
+            parity_commands::daemon_split_session,
+            parity_commands::daemon_transfer_session,
+            parity_commands::daemon_compact,
+            parity_commands::daemon_get_todos,
+            parity_commands::daemon_resume_all_sessions,
+            parity_commands::daemon_get_model_catalog,
+            parity_commands::daemon_refresh_models,
+            parity_commands::daemon_set_model,
+            parity_commands::daemon_set_route,
+            parity_commands::get_cli_integrations_status,
+            parity_commands::daemon_cycle_model,
+            parity_commands::daemon_set_reasoning_effort,
+            parity_commands::daemon_set_service_tier,
+            parity_commands::daemon_set_transport,
+            parity_commands::daemon_set_context_cap,
+            parity_commands::daemon_set_compaction_mode,
+            parity_commands::daemon_account_usage,
+            parity_commands::daemon_switch_account,
+            parity_commands::daemon_notify_auth_changed,
+            parity_commands::daemon_list_tools,
+            parity_commands::daemon_configure_tools,
+            parity_commands::daemon_set_feature,
+            parity_commands::daemon_set_agent_model,
+            parity_commands::daemon_set_subagent_model,
+            parity_commands::daemon_run_subagent,
+            parity_commands::daemon_runtime_command,
+            parity_commands::daemon_trigger_memory_extraction,
+            parity_commands::daemon_comm_spawn,
+            parity_commands::daemon_comm_assign_role,
+            parity_commands::daemon_comm_plan_decision,
+            parity_commands::daemon_comm_list_channels,
+            parity_commands::daemon_reload_server,
+            parity_commands::get_alpha_config,
+            parity_commands::save_alpha_config_patch,
+            parity_commands::export_full_config,
+            parity_commands::import_full_config,
+            parity_commands::list_skills,
+            parity_commands::save_skill,
+            parity_commands::read_skill_file,
+            parity_commands::list_slash_commands,
+            parity_commands::run_slash_command,
+            parity_commands::write_workspace_file,
+            parity_commands::delete_workspace_file,
+            parity_commands::create_workspace_dir,
+            parity_commands::get_workspace_git_diff,
+            parity_commands::git_stage_files,
+            parity_commands::git_commit_changes,
+            parity_commands::git_list_project_branches,
+            parity_commands::git_checkout_project_branch,
+            parity_commands::git_list_project_worktrees,
+            parity_commands::search_workspace_files,
+            parity_commands::launch_provider_login,
+            permissions::permissions_get_state,
+            permissions::permissions_set_preset,
+            permissions::permissions_set_capability,
+            permissions::permissions_revoke_capability,
+            permissions::permissions_revoke_all,
+            permissions::permissions_respond_approval,
+            permissions::permissions_get_audit_log,
+            permissions::permissions_clear_audit_log,
+            alpha_swarm::swarm_get_available_agents,
+            alpha_swarm::swarm_start_run,
+            alpha_swarm::swarm_get_active_runs,
+            alpha_swarm::swarm_cancel_run,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ALPHA CODE Desktop");
@@ -6016,6 +6408,7 @@ pub fn run() {
             }
             let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let daemon = Arc::clone(&state.daemon);
+            let daemon_session = Arc::clone(&state.daemon_session);
             let opencode = state.opencode.lock().ok().and_then(|g| g.clone());
             tauri::async_runtime::block_on(async move {
                 if let Some(mgr) = exec_mgr {
@@ -6024,6 +6417,7 @@ pub fn run() {
                 if let Some(oc) = opencode {
                     oc.disconnect(None).await;
                 }
+                daemon_session.disconnect_all().await;
                 daemon.disconnect().await;
             });
             cleanup_children(&state);

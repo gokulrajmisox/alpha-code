@@ -8,6 +8,21 @@ use std::io::{BufRead, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
+enum SpawnOutcome {
+    AuthUrl {
+        url: String,
+        input: mpsc::Sender<String>,
+    },
+    AlreadyAuthenticated {
+        detail: String,
+    },
+}
+
+fn is_active_unified_session(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .contains("unified google session is active")
+}
+
 impl App {
     /// Use the official CLI's login when available. Returns false to fall back.
     pub(super) fn try_start_antigravity_cli_login(&mut self) -> bool {
@@ -15,7 +30,10 @@ impl App {
             return false;
         };
         match spawn(&cli) {
-            Ok((auth_url, input)) => {
+            Ok(SpawnOutcome::AuthUrl {
+                url: auth_url,
+                input,
+            }) => {
                 let browser_opened = Self::open_auth_browser(&auth_url);
                 self.show_oauth_login_progress(
                     auth_progress::ANTIGRAVITY_LOGIN_TITLE,
@@ -29,6 +47,16 @@ impl App {
                 );
                 self.set_status_notice("Login: antigravity waiting...");
                 self.begin_pending_login(PendingLogin::AntigravityCli { input });
+            }
+            Ok(SpawnOutcome::AlreadyAuthenticated { detail }) => {
+                self.set_status_notice("Login: antigravity ready");
+                Bus::global().publish(BusEvent::LoginCompleted(LoginCompleted {
+                    provider: "antigravity".to_string(),
+                    success: true,
+                    message: format!(
+                        "Already signed in to Antigravity via your active unified Google session ({detail}). To switch Google accounts, run `agy login` in a terminal."
+                    ),
+                }));
             }
             Err(e) => {
                 self.push_display_message(DisplayMessage::error(format!(
@@ -56,9 +84,10 @@ impl App {
     }
 }
 
-/// Start the login process, returning its OAuth URL and a channel for the
-/// pasted code. Completion is published on the bus as `LoginCompleted`.
-fn spawn(cli: &std::path::Path) -> anyhow::Result<(String, mpsc::Sender<String>)> {
+/// Start the login process, returning either its OAuth URL and a channel for
+/// the pasted code, or confirming that a unified Google session is already
+/// active. Completion is published on the bus as `LoginCompleted`.
+fn spawn(cli: &std::path::Path) -> anyhow::Result<SpawnOutcome> {
     let mut child = alpha_env::command(cli)
         .args(["acp", "--login"])
         .env("BROWSER", "true")
@@ -74,22 +103,52 @@ fn spawn(cli: &std::path::Path) -> anyhow::Result<(String, mpsc::Sender<String>)
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!("no stdout"))?;
-    let stderr = child.stderr.take();
+    let mut stderr = child.stderr.take();
     let (url_tx, url_rx) = mpsc::channel::<String>();
     let (out_tx, out_rx) = mpsc::channel::<String>();
-    std::thread::spawn(move || read_output(stdout, url_tx, out_tx));
+    let reader = std::thread::spawn(move || read_output(stdout, url_tx, out_tx));
     let url = match url_rx.recv_timeout(Duration::from_secs(15)) {
         Ok(url) => url,
-        Err(_) => {
-            if let Err(e) = child.kill() {
+        Err(recv_err) => {
+            drop(stdin);
+            if (matches!(recv_err, mpsc::RecvTimeoutError::Timeout)
+                || matches!(child.try_wait(), Ok(None)))
+                && let Err(e) = child.kill()
+            {
                 crate::logging::info(&format!("agy login kill failed: {e}"));
+            }
+            let _ = child.wait();
+            let _ = reader.join();
+            let mut err = String::new();
+            if let Some(mut child_stderr) = stderr.take()
+                && let Err(error) = child_stderr.read_to_string(&mut err)
+            {
+                crate::logging::info(&format!("agy login stderr read failed: {error}"));
+            }
+            let out: Vec<String> = out_rx.try_iter().collect();
+            let lines: Vec<&str> = out
+                .iter()
+                .map(String::as_str)
+                .chain(err.lines().map(str::trim))
+                .filter(|l| !l.is_empty())
+                .collect();
+            let detail = lines.last().copied().unwrap_or("").to_string();
+            let combined = lines.join("\n");
+            if is_active_unified_session(&combined) {
+                return Ok(SpawnOutcome::AlreadyAuthenticated { detail });
+            }
+            if !detail.is_empty() {
+                anyhow::bail!("{detail}");
             }
             anyhow::bail!("agy did not print a login URL");
         }
     };
     let (code_tx, code_rx) = mpsc::channel::<String>();
     std::thread::spawn(move || finish(child, stdin, stderr, code_rx, out_rx));
-    Ok((url, code_tx))
+    Ok(SpawnOutcome::AuthUrl {
+        url,
+        input: code_tx,
+    })
 }
 
 fn read_output(
@@ -97,16 +156,21 @@ fn read_output(
     url_tx: mpsc::Sender<String>,
     out_tx: mpsc::Sender<String>,
 ) {
+    read_output_lines(std::io::BufReader::new(stdout), url_tx, out_tx);
+}
+
+fn read_output_lines<R: BufRead>(
+    reader: R,
+    url_tx: mpsc::Sender<String>,
+    out_tx: mpsc::Sender<String>,
+) {
     let mut sent = false;
-    for line in std::io::BufReader::new(stdout)
-        .lines()
-        .map_while(Result::ok)
-    {
+    for line in reader.lines().map_while(Result::ok) {
         let t = line.trim();
         let msg = if !sent && t.starts_with("https://") {
             sent = true;
             url_tx.send(t.to_string())
-        } else if sent && !t.is_empty() && !t.starts_with("Then paste") {
+        } else if !t.is_empty() && !t.starts_with("Then paste") {
             out_tx.send(t.to_string())
         } else {
             Ok(())
@@ -164,4 +228,59 @@ fn finish(
         success: ok,
         message: message.trim().to_string(),
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_active_unified_session, read_output_lines};
+    use std::io::Cursor;
+    use std::sync::mpsc;
+
+    #[test]
+    fn detects_active_unified_google_session_case_insensitively() {
+        assert!(is_active_unified_session(
+            "unified Google session is active; run 'agy login' to sign in again"
+        ));
+        assert!(is_active_unified_session(
+            "INFO: UNIFIED GOOGLE SESSION IS ACTIVE"
+        ));
+        assert!(!is_active_unified_session("network unreachable"));
+        assert!(!is_active_unified_session(""));
+    }
+
+    #[test]
+    fn read_output_forwards_pre_url_diagnostics_when_no_url_is_printed() {
+        let input = Cursor::new(
+            "\n  unified Google session is active; run 'agy login' to sign in again  \nThen paste code\n",
+        );
+        let (url_tx, url_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+
+        read_output_lines(input, url_tx, out_tx);
+
+        assert!(url_rx.try_recv().is_err());
+        let lines: Vec<String> = out_rx.try_iter().collect();
+        assert_eq!(
+            lines,
+            vec!["unified Google session is active; run 'agy login' to sign in again"]
+        );
+    }
+
+    #[test]
+    fn read_output_sends_url_and_post_url_lines() {
+        let input = Cursor::new(
+            "Starting login...\nhttps://accounts.google.com/o/oauth2/auth?x=1\nThen paste code\nWaiting for callback\n",
+        );
+        let (url_tx, url_rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+
+        read_output_lines(input, url_tx, out_tx);
+
+        assert_eq!(
+            url_rx.try_recv().unwrap(),
+            "https://accounts.google.com/o/oauth2/auth?x=1"
+        );
+        let lines: Vec<String> = out_rx.try_iter().collect();
+        assert_eq!(lines, vec!["Starting login...", "Waiting for callback"]);
+    }
 }

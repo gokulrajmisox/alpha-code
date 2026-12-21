@@ -98,11 +98,29 @@ pub fn save_api_key(key: &str) -> Result<()> {
 }
 
 fn gemini_client_id() -> String {
-    alpha_env::var(GEMINI_CLIENT_ID_ENV).unwrap_or_else(|_| GEMINI_CLIENT_ID.to_string())
+    alpha_env::var(GEMINI_CLIENT_ID_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| GEMINI_CLIENT_ID.to_string())
 }
 
 fn gemini_client_secret() -> String {
-    alpha_env::var(GEMINI_CLIENT_SECRET_ENV).unwrap_or_else(|_| GEMINI_CLIENT_SECRET.to_string())
+    alpha_env::var(GEMINI_CLIENT_SECRET_ENV)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| GEMINI_CLIENT_SECRET.to_string())
+}
+
+fn require_gemini_client_id() -> Result<String> {
+    let client_id = gemini_client_id();
+    if client_id.is_empty() {
+        anyhow::bail!(
+            "Gemini OAuth client_id is not configured in this build. Set GEMINI_CLIENT_ID and GEMINI_CLIENT_SECRET from your Google Cloud OAuth Desktop client, or sign in with a Google AI Studio API key instead: run `alpha login --provider gemini-api` (or set GEMINI_API_KEY)."
+        );
+    }
+    Ok(client_id)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -342,9 +360,10 @@ pub async fn refresh_tokens(tokens: &GeminiTokens) -> Result<GeminiTokens> {
 
 async fn refresh_tokens_uncoordinated(tokens: &GeminiTokens) -> Result<GeminiTokens> {
     let result: Result<GeminiTokens> = async {
+        let client_id = require_gemini_client_id()?;
         let refreshed = crate::auth::google_oauth::refresh_access_token(
             "Gemini",
-            &gemini_client_id(),
+            &client_id,
             &gemini_client_secret(),
             &tokens.refresh_token,
             None,
@@ -553,10 +572,11 @@ async fn exchange_authorization_code(
     verifier: Option<&str>,
     redirect_uri: &str,
 ) -> Result<GeminiTokens> {
+    let client_id = require_gemini_client_id()?;
     let client = crate::provider::shared_http_client();
     let resp = authorization_code_request(
         &client,
-        gemini_client_id(),
+        client_id,
         gemini_client_secret(),
         code,
         verifier,
@@ -617,7 +637,7 @@ pub async fn fetch_email(access_token: &str) -> Result<String> {
 
 pub fn build_web_auth_url(redirect_uri: &str, challenge: &str, state: &str) -> Result<String> {
     let scope = GEMINI_SCOPES.join(" ");
-    let client_id = gemini_client_id();
+    let client_id = require_gemini_client_id()?;
     Ok(format!(
         "{base}?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope={scope}&code_challenge={challenge}&code_challenge_method=S256&state={state}&access_type=offline&prompt=consent",
         base = GOOGLE_AUTHORIZE_URL,
@@ -631,7 +651,7 @@ pub fn build_web_auth_url(redirect_uri: &str, challenge: &str, state: &str) -> R
 
 pub fn build_manual_auth_url(redirect_uri: &str, challenge: &str, state: &str) -> Result<String> {
     let scope = GEMINI_SCOPES.join(" ");
-    let client_id = gemini_client_id();
+    let client_id = require_gemini_client_id()?;
     Ok(format!(
         "{base}?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope={scope}&code_challenge={challenge}&code_challenge_method=S256&state={state}&access_type=offline&prompt=consent",
         base = GOOGLE_AUTHORIZE_URL,

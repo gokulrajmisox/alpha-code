@@ -12,15 +12,15 @@ export function ToastViewport() {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="pointer-events-none fixed bottom-4 right-4 z-50 flex w-full max-w-sm flex-col gap-2"
+      className="pointer-events-none fixed right-4 top-[52px] z-50 flex w-full max-w-sm flex-col gap-2"
     >
       <AnimatePresence initial={false}>
         {toasts.map((t) => (
           <motion.div
             key={t.id}
-            initial={reduced ? false : { opacity: 0, y: 12, scale: 0.98 }}
+            initial={reduced ? false : { opacity: 0, y: -12, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={reduced ? undefined : { opacity: 0, y: 6, scale: 0.98 }}
+            exit={reduced ? undefined : { opacity: 0, y: -6, scale: 0.98 }}
             transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
             className="pointer-events-auto flex items-start gap-2.5 rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-composer)] px-3.5 py-2.5"
             style={{ boxShadow: "var(--shadow-md)" }}

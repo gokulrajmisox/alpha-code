@@ -556,6 +556,115 @@ export const alphaIpc = {
     return invoke("jarvis_set_reasoning_model", { providerId, modelId });
   },
 
+  // --- LOCAL OLLAMA DUAL-MODEL RUNTIME & AUTONOMOUS COMPUTER-USE ---
+  async ollamaGetStatus(): Promise<import("./types").OllamaRuntimeStatus | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("ollama_get_status");
+  },
+
+  async ollamaSaveConfig(
+    config: import("./types").OllamaConfig
+  ): Promise<import("./types").OllamaRuntimeStatus> {
+    requireTauri();
+    return invoke("ollama_save_config", { config });
+  },
+
+  async ollamaLoadModel(model: string): Promise<import("./types").OllamaRuntimeStatus> {
+    requireTauri();
+    return invoke("ollama_load_model", { model });
+  },
+
+  async ollamaUnloadModel(model: string): Promise<import("./types").OllamaRuntimeStatus> {
+    requireTauri();
+    return invoke("ollama_unload_model", { model });
+  },
+
+  async ollamaUnloadAll(): Promise<number> {
+    requireTauri();
+    return invoke("ollama_unload_all");
+  },
+
+  async ollamaVisionAnalyze(
+    prompt: string,
+    monitorId?: string | null,
+    modelOverride?: string | null
+  ): Promise<import("./types").OllamaChatResponse> {
+    requireTauri();
+    return invoke("ollama_vision_analyze", {
+      prompt,
+      monitorId: monitorId ?? null,
+      modelOverride: modelOverride ?? null,
+    });
+  },
+
+  async ollamaChatLocal(
+    messages: import("./types").OllamaChatMessage[],
+    modelOverride?: string | null,
+    temperature?: number
+  ): Promise<import("./types").OllamaChatResponse> {
+    requireTauri();
+    return invoke("ollama_chat_local", {
+      messages,
+      modelOverride: modelOverride ?? null,
+      temperature: temperature ?? null,
+    });
+  },
+
+  async visionGetUnifiedObservation(
+    monitorId?: string | null,
+    includeScreenshot = true
+  ): Promise<import("./types").UnifiedObservation> {
+    requireTauri();
+    return invoke("vision_get_unified_observation", {
+      monitorId: monitorId ?? null,
+      includeScreenshot,
+    });
+  },
+
+  async visionDiscoverApps(): Promise<import("./types").DiscoveredApp[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_discover_apps");
+  },
+
+  async visionStartAutonomousTask(input: {
+    goal: string;
+    conversationId?: string | null;
+    dryRun?: boolean;
+  }): Promise<import("./types").ComputerUseTaskRecord> {
+    requireTauri();
+    return invoke("vision_start_autonomous_task", {
+      goal: input.goal,
+      conversationId: input.conversationId ?? null,
+      dryRun: input.dryRun ?? false,
+      limits: null,
+    });
+  },
+
+  async visionPauseTask(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision_pause_task");
+  },
+
+  async visionResumeTask(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision_resume_task");
+  },
+
+  async visionCancelTask(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision_cancel_task");
+  },
+
+  async visionApproveStep(approvalId: string, approved: boolean): Promise<void> {
+    requireTauri();
+    return invoke("vision_approve_step", { approvalId, approved });
+  },
+
+  async visionGetTaskHistory(): Promise<import("./types").ComputerUseTaskRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision_get_task_history");
+  },
+
   async jarvisSetModality(
     modality: import("./types").ResponseModality
   ): Promise<import("./types").JarvisSnapshot> {
@@ -1253,5 +1362,585 @@ export const alphaIpc = {
   ): Promise<import("./types").ConversationRecord[]> {
     if (!isTauriRuntime()) return [];
     return invoke("search_conversations", { query, limit });
+  },
+
+  // === Shared Daemon Session & Full TUI Parity ===
+  async daemonEnsureRunning(): Promise<DaemonConnectionStatus> {
+    requireTauri();
+    return invoke<DaemonConnectionStatus>("daemon_ensure_running");
+  },
+  async daemonListSessions(
+    includeArchived = false,
+    limit = 100
+  ): Promise<import("./types").SharedSessionSummary[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("daemon_list_sessions", { includeArchived, limit });
+  },
+  async daemonAttachSession(opts?: {
+    workingDir?: string | null;
+    targetSessionId?: string | null;
+    allowTakeover?: boolean;
+    autoStart?: boolean;
+  }): Promise<import("./types").AttachSessionResult> {
+    requireTauri();
+    return invoke("daemon_attach_session", {
+      workingDir: opts?.workingDir ?? null,
+      targetSessionId: opts?.targetSessionId ?? null,
+      allowTakeover: opts?.allowTakeover ?? true,
+      autoStart: opts?.autoStart ?? true,
+    });
+  },
+  async daemonDetachSession(sessionId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("daemon_detach_session", { sessionId });
+  },
+  async daemonGetSessionSnapshot(
+    sessionId: string
+  ): Promise<import("./types").DaemonSessionSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("daemon_get_session_snapshot", { sessionId });
+  },
+  async daemonSendMessage(input: {
+    sessionId: string;
+    content: string;
+    images?: [string, string][];
+    activeSkill?: string | null;
+    noReply?: boolean;
+    systemReminder?: string | null;
+  }): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_send_message", {
+      sessionId: input.sessionId,
+      content: input.content,
+      images: input.images ?? [],
+      activeSkill: input.activeSkill ?? null,
+      noReply: input.noReply ?? false,
+      systemReminder: input.systemReminder ?? null,
+    });
+  },
+  async daemonSoftInterrupt(input: {
+    sessionId: string;
+    content: string;
+    images?: [string, string][];
+    urgent?: boolean;
+    clientId?: string | null;
+  }): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_soft_interrupt", {
+      sessionId: input.sessionId,
+      content: input.content,
+      images: input.images ?? [],
+      urgent: input.urgent ?? false,
+      clientId: input.clientId ?? null,
+    });
+  },
+  async daemonCancelSoftInterrupts(
+    sessionId: string,
+    clientIds?: string[] | null
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_cancel_soft_interrupts", {
+      sessionId,
+      clientIds: clientIds ?? null,
+    });
+  },
+  async daemonCancelSession(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_cancel_session", { sessionId });
+  },
+  async daemonBackgroundTool(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_background_tool", { sessionId });
+  },
+  async daemonStdinResponse(
+    sessionId: string,
+    requestId: string,
+    input: string
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_stdin_response", { sessionId, requestId, input });
+  },
+  async daemonInputShell(sessionId: string, command: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_input_shell", { sessionId, command });
+  },
+  async daemonGetHistory(sessionId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_get_history", { sessionId });
+  },
+  async daemonClearSession(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_clear_session", { sessionId });
+  },
+  async daemonRewind(sessionId: string, messageIndex: number): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_rewind", { sessionId, messageIndex });
+  },
+  async daemonRewindUndo(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_rewind_undo", { sessionId });
+  },
+  async daemonRenameSession(sessionId: string, title: string | null): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_rename_session", { sessionId, title });
+  },
+  async daemonSetSessionSaved(
+    sessionId: string,
+    saved: boolean,
+    label?: string | null
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_session_saved", { sessionId, saved, label: label ?? null });
+  },
+  async daemonSplitSession(sessionId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_split_session", { sessionId });
+  },
+  async daemonTransferSession(sessionId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_transfer_session", { sessionId });
+  },
+  async daemonCompact(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_compact", { sessionId });
+  },
+  async daemonGetTodos(sessionId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_get_todos", { sessionId });
+  },
+  async daemonResumeAllSessions(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_resume_all_sessions", { sessionId });
+  },
+  async daemonGetModelCatalog(
+    sessionId: string,
+    subscribeUsageUpdates = true
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_get_model_catalog", { sessionId, subscribeUsageUpdates });
+  },
+  async daemonRefreshModels(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_refresh_models", { sessionId });
+  },
+  async daemonSetModel(sessionId: string, model: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_model", { sessionId, model });
+  },
+  async daemonCycleModel(sessionId: string, direction: number): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_cycle_model", { sessionId, direction });
+  },
+  async daemonSetReasoningEffort(sessionId: string, effort: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_reasoning_effort", { sessionId, effort });
+  },
+  async daemonSetServiceTier(sessionId: string, serviceTier: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_service_tier", { sessionId, serviceTier });
+  },
+  async daemonSetTransport(sessionId: string, transport: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_transport", { sessionId, transport });
+  },
+  async daemonSetContextCap(
+    sessionId: string,
+    maxContextTokens: number | null
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_context_cap", { sessionId, maxContextTokens });
+  },
+  async daemonSetCompactionMode(sessionId: string, mode: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_compaction_mode", { sessionId, mode });
+  },
+  async daemonAccountUsage(sessionId: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_account_usage", { sessionId });
+  },
+  async daemonSwitchAccount(
+    sessionId: string,
+    provider: string,
+    label: string
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_switch_account", { sessionId, provider, label });
+  },
+  async daemonNotifyAuthChanged(provider?: string | null): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("daemon_notify_auth_changed", { provider: provider ?? null });
+  },
+  async daemonListTools(sessionId: string): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("daemon_list_tools", { sessionId });
+  },
+  async daemonConfigureTools(input: {
+    sessionId: string;
+    enabled?: string[] | null;
+    disabled: string[];
+    systemPromptAppend?: string | null;
+  }): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_configure_tools", {
+      sessionId: input.sessionId,
+      enabled: input.enabled ?? null,
+      disabled: input.disabled,
+      systemPromptAppend: input.systemPromptAppend ?? null,
+    });
+  },
+  async daemonSetFeature(
+    sessionId: string,
+    feature: "Memory" | "Swarm" | "Autoreview" | "Autojudge",
+    enabled: boolean
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_feature", { sessionId, feature, enabled });
+  },
+  async daemonSetAgentModel(
+    sessionId: string,
+    target: string,
+    model: string | null,
+    global = false
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_agent_model", { sessionId, target, model, global });
+  },
+  async daemonSetSubagentModel(sessionId: string, model: string | null): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_set_subagent_model", { sessionId, model });
+  },
+  async daemonRunSubagent(input: {
+    sessionId: string;
+    prompt: string;
+    subagentType?: string;
+    model?: string | null;
+  }): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_run_subagent", {
+      sessionId: input.sessionId,
+      prompt: input.prompt,
+      subagentType: input.subagentType ?? "general",
+      model: input.model ?? null,
+    });
+  },
+  async daemonRuntimeCommand(
+    sessionId: string,
+    command: string,
+    args: string[] = []
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_runtime_command", { sessionId, command, args });
+  },
+  async daemonTriggerMemoryExtraction(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_trigger_memory_extraction", { sessionId });
+  },
+  async daemonCommSpawn(input: {
+    sessionId: string;
+    initialMessage?: string;
+    workingDir?: string;
+    model?: string;
+    effort?: string;
+    label?: string;
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_comm_spawn", {
+      sessionId: input.sessionId,
+      initialMessage: input.initialMessage ?? null,
+      workingDir: input.workingDir ?? null,
+      model: input.model ?? null,
+      effort: input.effort ?? null,
+      label: input.label ?? null,
+    });
+  },
+  async daemonCommAssignRole(
+    sessionId: string,
+    targetSession: string,
+    role: string
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_comm_assign_role", { sessionId, targetSession, role });
+  },
+  async daemonCommPlanDecision(
+    sessionId: string,
+    proposerSession: string,
+    approved: boolean,
+    reason?: string
+  ): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_comm_plan_decision", {
+      sessionId,
+      proposerSession,
+      approved,
+      reason: reason ?? null,
+    });
+  },
+  async daemonReloadServer(sessionId: string): Promise<unknown> {
+    requireTauri();
+    return invoke("daemon_reload_server", { sessionId });
+  },
+  async getAlphaConfig(): Promise<import("./types").AlphaConfigSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("get_alpha_config");
+  },
+  async saveAlphaConfigPatch(
+    patches: import("./types").ConfigPatchEntry[]
+  ): Promise<import("./types").AlphaConfigSnapshot> {
+    requireTauri();
+    return invoke("save_alpha_config_patch", { patches });
+  },
+  async exportFullConfig(): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("export_full_config");
+  },
+  async importFullConfig(bundle: Record<string, unknown>): Promise<string[]> {
+    requireTauri();
+    return invoke("import_full_config", { bundle });
+  },
+  async listSkills(projectId?: string | null): Promise<import("./types").DiscoveredSkill[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_skills", { projectId: projectId ?? null });
+  },
+  async saveSkill(input: {
+    projectId?: string | null;
+    scope: "workspace" | "global";
+    name: string;
+    content: string;
+  }): Promise<import("./types").DiscoveredSkill> {
+    requireTauri();
+    return invoke("save_skill", {
+      projectId: input.projectId ?? null,
+      scope: input.scope,
+      name: input.name,
+      content: input.content,
+    });
+  },
+  async readSkillFile(path: string): Promise<string> {
+    requireTauri();
+    return invoke("read_skill_file", { path });
+  },
+  async listSlashCommands(
+    projectId?: string | null
+  ): Promise<import("./types").SlashCommandDef[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_slash_commands", { projectId: projectId ?? null });
+  },
+  async runSlashCommand(input: {
+    sessionId?: string | null;
+    projectId?: string | null;
+    rawInput: string;
+  }): Promise<import("./types").SlashCommandOutcome> {
+    requireTauri();
+    return invoke("run_slash_command", {
+      sessionId: input.sessionId ?? null,
+      projectId: input.projectId ?? null,
+      rawInput: input.rawInput,
+    });
+  },
+  async writeWorkspaceFile(
+    projectId: string,
+    relativePath: string,
+    content: string
+  ): Promise<number> {
+    requireTauri();
+    return invoke("write_workspace_file", { projectId, relativePath, content });
+  },
+  async deleteWorkspaceFile(projectId: string, relativePath: string): Promise<void> {
+    requireTauri();
+    return invoke("delete_workspace_file", { projectId, relativePath });
+  },
+  async createWorkspaceDir(projectId: string, relativePath: string): Promise<void> {
+    requireTauri();
+    return invoke("create_workspace_dir", { projectId, relativePath });
+  },
+  async getWorkspaceGitDiff(
+    projectId: string,
+    relativePath?: string | null,
+    staged = false
+  ): Promise<import("./types").GitDiffSnapshot> {
+    requireTauri();
+    return invoke("get_workspace_git_diff", {
+      projectId,
+      relativePath: relativePath ?? null,
+      staged,
+    });
+  },
+  async gitStageFiles(
+    projectId: string,
+    paths: string[],
+    unstage = false
+  ): Promise<void> {
+    requireTauri();
+    return invoke("git_stage_files", { projectId, paths, unstage });
+  },
+  async gitCommitChanges(projectId: string, message: string): Promise<string> {
+    requireTauri();
+    return invoke("git_commit_changes", { projectId, message });
+  },
+  async gitListProjectBranches(
+    projectId: string
+  ): Promise<import("./types").GitBranchList> {
+    requireTauri();
+    return invoke("git_list_project_branches", { projectId });
+  },
+  async gitCheckoutProjectBranch(
+    projectId: string,
+    branch: string,
+    create = false
+  ): Promise<string> {
+    requireTauri();
+    return invoke("git_checkout_project_branch", { projectId, branch, create });
+  },
+  async gitListProjectWorktrees(
+    projectId: string
+  ): Promise<import("./types").GitWorktreeEntry[]> {
+    requireTauri();
+    return invoke("git_list_project_worktrees", { projectId });
+  },
+  async searchWorkspaceFiles(
+    projectId: string,
+    query: string,
+    maxResults = 80
+  ): Promise<import("./types").WorkspaceSearchHit[]> {
+    requireTauri();
+    return invoke("search_workspace_files", { projectId, query, maxResults });
+  },
+  async daemonSetRoute(input: {
+    sessionId: string;
+    model: string;
+    providerLabel: string;
+    apiMethod: string;
+    detail?: string | null;
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("daemon_set_route", {
+      sessionId: input.sessionId,
+      model: input.model,
+      providerLabel: input.providerLabel,
+      apiMethod: input.apiMethod,
+      detail: input.detail ?? null,
+    });
+  },
+  async getCliIntegrationsStatus(
+    sessionId?: string | null
+  ): Promise<import("./types").CliIntegrationsSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("get_cli_integrations_status", { sessionId: sessionId ?? null });
+  },
+  async launchProviderLogin(provider: string): Promise<string> {
+    requireTauri();
+    return invoke("launch_provider_login", { provider });
+  },
+  // --- Granular Agent Access Control ---
+  async permissionsGetState(
+    sessionId?: string | null,
+    workspaceId?: string | null
+  ): Promise<import("./types").PermissionStateSnapshot | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("permissions_get_state", {
+      sessionId: sessionId ?? null,
+      workspaceId: workspaceId ?? null,
+    });
+  },
+  async permissionsSetPreset(input: {
+    scope: import("./types").PermissionScope;
+    scopeId?: string | null;
+    preset: import("./types").PermissionPreset;
+    confirmFullControl?: boolean;
+  }): Promise<import("./types").PermissionPolicy> {
+    requireTauri();
+    return invoke("permissions_set_preset", {
+      scope: input.scope,
+      scopeId: input.scopeId ?? null,
+      preset: input.preset,
+      confirmFullControl: input.confirmFullControl ?? false,
+    });
+  },
+  async permissionsSetCapability(input: {
+    scope: import("./types").PermissionScope;
+    scopeId?: string | null;
+    capability: import("./types").PermissionCapability;
+    rule: import("./types").CapabilityRule;
+  }): Promise<import("./types").PermissionPolicy> {
+    requireTauri();
+    return invoke("permissions_set_capability", {
+      scope: input.scope,
+      scopeId: input.scopeId ?? null,
+      capability: input.capability,
+      rule: input.rule,
+    });
+  },
+  async permissionsRevokeCapability(input: {
+    scope: import("./types").PermissionScope;
+    scopeId?: string | null;
+    capability: import("./types").PermissionCapability;
+  }): Promise<import("./types").PermissionPolicy> {
+    requireTauri();
+    return invoke("permissions_revoke_capability", {
+      scope: input.scope,
+      scopeId: input.scopeId ?? null,
+      capability: input.capability,
+    });
+  },
+  async permissionsRevokeAll(input: {
+    scope: import("./types").PermissionScope;
+    scopeId?: string | null;
+  }): Promise<import("./types").PermissionPolicy> {
+    requireTauri();
+    return invoke("permissions_revoke_all", {
+      scope: input.scope,
+      scopeId: input.scopeId ?? null,
+    });
+  },
+  async permissionsRespondApproval(input: {
+    requestId: string;
+    approved: boolean;
+    rememberScope?: import("./types").PermissionScope | null;
+  }): Promise<boolean> {
+    requireTauri();
+    return invoke("permissions_respond_approval", {
+      requestId: input.requestId,
+      approved: input.approved,
+      rememberScope: input.rememberScope ?? null,
+    });
+  },
+  async permissionsGetAuditLog(
+    limit = 100
+  ): Promise<import("./types").PermissionAuditEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("permissions_get_audit_log", { limit });
+  },
+  async permissionsClearAuditLog(): Promise<void> {
+    requireTauri();
+    return invoke("permissions_clear_audit_log");
+  },
+  // --- Alpha Swarm (Orchestrator) ---
+  async swarmGetAvailableAgents(): Promise<import("./types").ConnectedSwarmAgent[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("swarm_get_available_agents");
+  },
+  async swarmStartRun(input: {
+    sessionId: string;
+    workspaceId?: string | null;
+    workingDir?: string | null;
+    prompt: string;
+    maxParallel?: number;
+  }): Promise<import("./types").SwarmOrchestratorRun> {
+    requireTauri();
+    return invoke("swarm_start_run", {
+      sessionId: input.sessionId,
+      workspaceId: input.workspaceId ?? null,
+      workingDir: input.workingDir ?? null,
+      prompt: input.prompt,
+      maxParallel: input.maxParallel ?? 2,
+    });
+  },
+  async swarmGetActiveRuns(): Promise<import("./types").SwarmOrchestratorRun[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("swarm_get_active_runs");
+  },
+  async swarmCancelRun(runId: string): Promise<boolean> {
+    requireTauri();
+    return invoke("swarm_cancel_run", { runId });
   },
 };

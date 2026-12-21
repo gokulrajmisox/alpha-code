@@ -128,20 +128,40 @@ fn resolve_callback_or_manual_code_validates_state_for_callback_input() {
 }
 
 #[test]
-fn uses_hardcoded_credentials_when_env_missing() {
+fn requires_client_id_when_env_and_builtin_missing() {
     let _guard = lock_test_env();
     crate::env::remove_var(GEMINI_CLIENT_ID_ENV);
     crate::env::remove_var(GEMINI_CLIENT_SECRET_ENV);
 
-    // Should succeed with hardcoded credentials
-    let url = build_manual_auth_url(GEMINI_MANUAL_REDIRECT_URI, "challenge-123", "state-123")
-        .expect("should use hardcoded credentials");
-    assert!(url.contains("codeassist.google.com%2Fauthcode"));
-    assert!(url.contains("code_challenge=challenge-123"));
-    // Should contain the hardcoded client ID
-    assert!(
-        url.contains("681255809395-oo8ft2oprdrnp9e3aqf6av3hmdib135j.apps.googleusercontent.com")
+    let manual = build_manual_auth_url(GEMINI_MANUAL_REDIRECT_URI, "challenge-123", "state-123");
+    let web = build_web_auth_url(
+        "http://127.0.0.1:45619/oauth2callback",
+        "challenge-123",
+        "state-123",
     );
+
+    if GEMINI_CLIENT_ID.is_empty() {
+        let manual_err = manual
+            .expect_err("manual auth url should reject empty client_id")
+            .to_string();
+        assert!(manual_err.contains("GEMINI_CLIENT_ID"), "{manual_err}");
+        assert!(manual_err.contains("gemini-api"), "{manual_err}");
+
+        let web_err = web
+            .expect_err("web auth url should reject empty client_id")
+            .to_string();
+        assert!(web_err.contains("GEMINI_CLIENT_ID"), "{web_err}");
+        assert!(web_err.contains("gemini-api"), "{web_err}");
+    } else {
+        let url = manual.expect("should use configured compile-time client id");
+        assert!(url.contains("codeassist.google.com%2Fauthcode"));
+        assert!(url.contains("code_challenge=challenge-123"));
+        assert!(url.contains(&format!(
+            "client_id={}",
+            urlencoding::encode(GEMINI_CLIENT_ID)
+        )));
+        web.expect("web auth url should use configured compile-time client id");
+    }
 }
 
 #[test]

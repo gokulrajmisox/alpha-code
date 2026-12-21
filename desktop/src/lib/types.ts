@@ -9,6 +9,7 @@ export type AppRoute =
   | "memory"
   | "product"
   | "activity"
+  | "weather"
   | "settings";
 
 export type ExecutionMode = "assist" | "autonomous" | "review";
@@ -1563,3 +1564,522 @@ export interface OrchestrationConfig {
   conversation_models: Record<string, ConversationModelBinding>;
 }
 
+// --- LOCAL OLLAMA DUAL-MODEL RUNTIME & SKYDIVE COMPUTER-USE ---
+export interface OllamaConfig {
+  endpoint: string;
+  vision_model: string;
+  reasoning_model: string;
+  dual_model_mode: boolean;
+  max_context_tokens: number;
+  idle_unload_secs: number;
+  inference_timeout_secs: number;
+  local_only_enforced: boolean;
+  max_image_width: number;
+}
+
+export interface OllamaModelTag {
+  name: string;
+  size_bytes: number;
+  modified_at: string | null;
+  parameter_size: string | null;
+  quantization_level: string | null;
+  family: string | null;
+  supports_vision_hint: boolean;
+}
+
+export interface OllamaRunningModel {
+  name: string;
+  size_bytes: number;
+  size_vram_bytes: number;
+  context_length: number | null;
+  expires_at: string | null;
+}
+
+export interface GpuMemoryInfo {
+  name: string;
+  total_mb: number;
+  used_mb: number;
+  free_mb: number;
+}
+
+export interface HostResourceSnapshot {
+  total_ram_mb: number;
+  available_ram_mb: number;
+  gpu: GpuMemoryInfo | null;
+  dual_model_recommended: boolean;
+}
+
+export interface OllamaRuntimeStatus {
+  reachable: boolean;
+  endpoint: string;
+  version: string | null;
+  error: string | null;
+  installed_models: OllamaModelTag[];
+  running_models: OllamaRunningModel[];
+  vision_model_installed: boolean;
+  reasoning_model_installed: boolean;
+  config: OllamaConfig;
+  resources: HostResourceSnapshot;
+}
+
+export interface OllamaChatMessage {
+  role: string;
+  content: string;
+  images?: string[];
+}
+
+export interface OllamaChatResponse {
+  ok: boolean;
+  model: string;
+  content: string;
+  done_reason: string | null;
+  prompt_eval_count: number;
+  eval_count: number;
+  duration_ms: number;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export interface UnifiedElement {
+  element_id: string;
+  type: string;
+  name: string;
+  text: string;
+  bounds: { x: number; y: number; width: number; height: number };
+  confidence: number;
+  source: "uia" | "ocr" | "vision" | string;
+  enabled: boolean;
+  visible: boolean;
+}
+
+export interface UnifiedObservation {
+  frame_id: number | null;
+  timestamp_ms: number;
+  active_window: VisionWindowSnapshot | null;
+  visible_windows: VisionWindowSnapshot[];
+  screen_width: number;
+  screen_height: number;
+  ocr_engine: string;
+  ocr_available: boolean;
+  ocr_text_preview: string;
+  a11y_engine: string;
+  a11y_available: boolean;
+  elements: UnifiedElement[];
+  screenshot_data_url: string | null;
+  summary: string;
+}
+
+export interface DiscoveredApp {
+  id: string;
+  name: string;
+  executable: string;
+  installed: boolean;
+  path: string | null;
+  safe_auto_launch: boolean;
+}
+
+export interface ActionExecutionRecord {
+  execution_id: string;
+  action_id: string;
+  type: string;
+  target: unknown;
+  parameters: unknown;
+  timestamp_ms: number;
+  timeout_ms: number;
+  result: string;
+  verification_state: string;
+  frame_diff_ratio: number | null;
+  model_used: string | null;
+  risk_level: string;
+}
+
+export interface PendingStepApproval {
+  approval_id: string;
+  execution_id: string;
+  action_id: string;
+  summary: string;
+  reason: string;
+  risk_level: string;
+  action: unknown;
+  created_at_ms: number;
+}
+
+export interface ComputerUseTaskRecord {
+  execution_id: string;
+  conversation_id: string;
+  goal: string;
+  status: string;
+  current_activity: string;
+  plan_steps: string[];
+  completed_steps: string[];
+  failed_steps: string[];
+  iterations: number;
+  tool_calls: number;
+  vision_model: string;
+  reasoning_model: string;
+  active_window: string | null;
+  actions: ActionExecutionRecord[];
+  pending_approval: PendingStepApproval | null;
+  final_summary: string | null;
+  error: string | null;
+  started_at_ms: number;
+  completed_at_ms: number | null;
+}
+
+export interface ComputerUseEvent {
+  execution_id: string;
+  conversation_id: string;
+  kind: string;
+  activity: string;
+  status: string;
+  iteration: number;
+  tool_calls: number;
+  active_window: string | null;
+  action: ActionExecutionRecord | null;
+  pending_approval: PendingStepApproval | null;
+  message: string | null;
+  timestamp_ms: number;
+}
+
+
+// =====================================================================
+// TUI -> DESKTOP SHARED DAEMON & PARITY TYPES
+// =====================================================================
+
+export interface DaemonSessionEvent {
+  session_id: string;
+  event_type: string;
+  turn_id: number | null;
+  runtime_generation: string | null;
+  payload: Record<string, unknown>;
+}
+
+export interface SharedSessionSummary {
+  id: string;
+  title: string;
+  working_dir: string | null;
+  provider: string | null;
+  model: string | null;
+  created_at: string | null;
+  updated_at: string | null;
+  last_active_at: string | null;
+  status: string;
+  saved: boolean;
+  archived: boolean;
+  is_live: boolean;
+  is_attached: boolean;
+  message_count: number;
+  short_name: string | null;
+  parent_id: string | null;
+}
+
+export interface DaemonSessionSnapshot {
+  session_id: string;
+  title: string | null;
+  working_dir: string | null;
+  provider: string | null;
+  model: string | null;
+  reasoning_effort: string | null;
+  service_tier: string | null;
+  transport: string | null;
+  compaction_mode: string | null;
+  context_cap: number | null;
+  effective_budget: number | null;
+  is_processing: boolean;
+  connected: boolean;
+  memory_enabled: boolean | null;
+  swarm_enabled: boolean | null;
+  autoreview_enabled: boolean | null;
+  autojudge_enabled: boolean | null;
+  agent_models: Record<string, string>;
+  todos: Record<string, unknown> | null;
+  side_panel: Record<string, unknown> | null;
+  mcp_status: Record<string, unknown> | null;
+  last_tokens: Record<string, unknown> | null;
+  queued_interrupts: Record<string, unknown>[];
+  swarm_members: Record<string, unknown> | null;
+  swarm_plan: Record<string, unknown> | null;
+  last_error: string | null;
+}
+
+export interface AttachSessionResult {
+  session_id: string;
+  snapshot: DaemonSessionSnapshot;
+  history: Record<string, unknown>;
+  model_catalog: Record<string, unknown> | null;
+  tools: Record<string, unknown>[];
+}
+
+export interface DaemonToolCard {
+  id: string;
+  name: string;
+  input: string;
+  output: string;
+  error?: string | null;
+  status: "starting" | "running" | "done" | "error";
+}
+
+export interface DaemonChatItem {
+  id: string;
+  role: "user" | "assistant" | "command" | "shell" | "system";
+  content: string;
+  reasoning?: string;
+  reasoningDone?: boolean;
+  tools?: DaemonToolCard[];
+  images?: { media_type?: string; data?: string; label?: string }[];
+  title?: string;
+  command?: string;
+  ok?: boolean;
+  timestamp?: string;
+  source?: "local" | "peer_tui" | "daemon";
+}
+
+export interface AlphaConfigSnapshot {
+  path: string;
+  exists: boolean;
+  memory: boolean;
+  swarm: boolean;
+  auto_poke: boolean;
+  autoreview: boolean;
+  autojudge: boolean;
+  compaction_mode: string;
+  anthropic_cache_ttl_1h: boolean;
+  default_provider: string;
+  default_model: string;
+  theme: string;
+  diff_mode: string;
+  queue_mode: string;
+  show_thinking: boolean;
+  tool_call_details: boolean;
+  latex_rendering: string;
+  swarm_model: string;
+  autoreview_model: string;
+  autojudge_model: string;
+  memory_model: string;
+  raw_sections: Record<string, Record<string, string>>;
+}
+
+export interface ConfigPatchEntry {
+  section: string;
+  key: string;
+  value: string;
+}
+
+export interface DiscoveredSkill {
+  name: string;
+  description: string;
+  scope: "workspace" | "global" | string;
+  source: string;
+  path: string;
+  allowed_tools: string[];
+}
+
+export interface SlashCommandDef {
+  name: string;
+  aliases: string[];
+  category: string;
+  args_hint: string;
+  description: string;
+  execution_kind: string;
+  requires_daemon: boolean;
+}
+
+export interface UiActionHint {
+  action: string;
+  target?: string | null;
+  payload?: Record<string, unknown> | null;
+}
+
+export interface SlashCommandOutcome {
+  handled: boolean;
+  ok: boolean;
+  command: string;
+  kind: string;
+  title: string;
+  message: string;
+  data?: unknown;
+  ui_action?: UiActionHint | null;
+}
+
+export interface GitChangedFile {
+  path: string;
+  index_status: string;
+  worktree_status: string;
+  staged: boolean;
+  unstaged: boolean;
+}
+
+export interface GitDiffSnapshot {
+  branch: string;
+  status_lines: string[];
+  files: GitChangedFile[];
+  diff: string;
+  recent_commits: string[];
+}
+
+export interface GitBranchList {
+  current: string;
+  local: string[];
+  remote: string[];
+}
+
+export interface GitWorktreeEntry {
+  path: string;
+  head: string;
+  branch: string;
+  bare: boolean;
+}
+
+export interface WorkspaceSearchHit {
+  path: string;
+  line_number: number;
+  line_text: string;
+}
+
+export interface CliProviderIntegrationStatus {
+  id: string;
+  name: string;
+  cli_label: string;
+  installed: boolean;
+  executable_path: string | null;
+  authenticated: boolean;
+  auth_detail: string;
+  connected: boolean;
+  active_for_session: boolean;
+  active_session_id: string | null;
+  active_model: string | null;
+  is_processing: boolean;
+  last_error: string | null;
+  raw_status_line: string | null;
+}
+
+export interface CliIntegrationsSnapshot {
+  alpha_installed: boolean;
+  alpha_path: string | null;
+  daemon_connected: boolean;
+  active_session_id: string | null;
+  active_provider: string | null;
+  active_model: string | null;
+  providers: CliProviderIntegrationStatus[];
+}
+
+export type PermissionPreset =
+  | "plan_only"
+  | "ask_before_actions"
+  | "allow_selected_access"
+  | "full_control";
+
+export type PermissionCapability =
+  | "workspace_read"
+  | "workspace_write"
+  | "file_deletion"
+  | "terminal_execution"
+  | "git_operations"
+  | "network_access"
+  | "browser_interaction"
+  | "dependency_installation"
+  | "environment_variable_access"
+  | "external_tool_execution";
+
+export type CapabilityRule = "allow" | "ask" | "deny";
+export type PermissionScope = "global" | "workspace" | "session";
+export type RiskTier = "low" | "medium" | "high" | "critical";
+
+export interface PermissionPolicy {
+  preset: PermissionPreset;
+  rules: Record<PermissionCapability, CapabilityRule>;
+  full_control_confirmed: boolean;
+  version: number;
+}
+
+export interface PermissionApprovalRequest {
+  request_id: string;
+  session_id: string;
+  agent_id: string;
+  workspace_id: string | null;
+  capability: PermissionCapability;
+  action: string;
+  target: string;
+  reason: string;
+  risk_level: RiskTier;
+  destructive: boolean;
+  created_at_ms: number;
+}
+
+export interface PermissionAuditEntry {
+  id: string;
+  timestamp_ms: number;
+  session_id: string;
+  agent_id: string;
+  workspace_id: string | null;
+  capability: PermissionCapability;
+  action: string;
+  target: string;
+  reason: string;
+  decision: "allow" | "ask" | "deny" | "blocked_baseline";
+  decided_by: string;
+}
+
+export interface PermissionStateSnapshot {
+  global: PermissionPolicy;
+  workspace_id: string | null;
+  workspace: PermissionPolicy | null;
+  session_id: string | null;
+  session: PermissionPolicy | null;
+  effective: PermissionPolicy;
+  pending_approvals: PermissionApprovalRequest[];
+  session_grants: PermissionCapability[];
+  workspace_grants: PermissionCapability[];
+}
+
+export interface ConnectedSwarmAgent {
+  id: string;
+  display_name: string;
+  transport: string;
+  provider_id: string;
+  available: boolean;
+  detail: string;
+}
+
+export interface SwarmTaskNode {
+  id: string;
+  title: string;
+  role: string;
+  assigned_agent_id: string;
+  assigned_agent_name: string;
+  depends_on: string[];
+  target_files: string[];
+  status: "pending" | "running" | "retrying" | "completed" | "failed" | "cancelled" | "skipped";
+  attempts: number;
+  effective_preset: string;
+  output_preview: string;
+  error: string | null;
+  started_at_ms: number | null;
+  finished_at_ms: number | null;
+}
+
+export interface SwarmFileConflict {
+  path: string;
+  holder_task_id: string;
+  contender_task_id: string;
+  resolution: string;
+}
+
+export interface SwarmOrchestratorRun {
+  run_id: string;
+  session_id: string;
+  workspace_id: string | null;
+  prompt: string;
+  status: string;
+  inherited_preset: PermissionPreset;
+  connected_agents: ConnectedSwarmAgent[];
+  tasks: SwarmTaskNode[];
+  file_conflicts: SwarmFileConflict[];
+  events: string[];
+  final_summary: string | null;
+  error: string | null;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export type InspectorTab = "todos" | "tools" | "diff" | "swarm" | "context" | "side_panel";

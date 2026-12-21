@@ -4,6 +4,10 @@
 use crate::execution_types::HarnessError;
 use crate::logger::redact_secrets;
 use crate::provider_adapter::{BoxFuture, ToolSpec};
+use crate::permissions::PermissionStore;
+use alpha_agent_runtime::permissions::{
+    classify_tool_call, Capability, PermissionPolicy, PermissionPreset,
+};
 use alpha_agent_runtime::InterruptSignal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -22,12 +26,17 @@ pub struct ToolExecutionOutput {
     pub duration_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ToolExecContext {
     pub workspace_root: Option<PathBuf>,
     pub mode: String, // "review" (read-only) | "assist" | "autonomous"
     pub allowed_tools: Vec<String>,
     pub timeout: Duration,
+    pub session_id: String,
+    pub agent_id: String,
+    pub workspace_id: Option<String>,
+    pub permissions: Option<std::sync::Arc<PermissionStore>>,
+    pub policy_ceiling: PermissionPolicy,
 }
 
 pub trait ToolExecutor: Send + Sync {
@@ -83,7 +92,7 @@ pub fn builtin_tool_specs(mode: &str, allowed_tools: &[String]) -> Vec<ToolSpec>
         },
         ToolSpec {
             name: "write_file".to_string(),
-            description: "Write UTF-8 text to a file inside the active workspace (blocked in Plan/review mode).".to_string(),
+            description: "Write UTF-8 text to a file inside the active workspace (requires Workspace Write permission).".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": {
@@ -94,8 +103,17 @@ pub fn builtin_tool_specs(mode: &str, allowed_tools: &[String]) -> Vec<ToolSpec>
             }),
         },
         ToolSpec {
+            name: "delete_file".to_string(),
+            description: "Permanently delete a file inside the active workspace (destructive — requires File Deletion permission).".to_string(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            }),
+        },
+        ToolSpec {
             name: "run_command".to_string(),
-            description: "Run a shell command inside the active workspace with timeout and cancellation.".to_string(),
+            description: "Run a shell command inside the active workspace with timeout, cancellation, and granular capability enforcement.".to_string(),
             parameters_schema: json!({
                 "type": "object",
                 "properties": { "command": { "type": "string" } },
@@ -109,7 +127,7 @@ pub fn builtin_tool_specs(mode: &str, allowed_tools: &[String]) -> Vec<ToolSpec>
 }
 
 pub fn is_tool_permitted(name: &str, mode: &str, allowed_tools: &[String]) -> bool {
-    let write_or_exec = matches!(name, "write_file" | "run_command" | "edit_file");
+    let write_or_exec = matches!(name, "write_file" | "delete_file" | "run_command" | "edit_file");
     if mode.eq_ignore_ascii_case("review") && write_or_exec {
         return false;
     }
@@ -315,13 +333,103 @@ impl ToolExecutor for WorkspaceToolExecutor {
                 message: format!("Tool '{name}' requires an active workspace project."),
             })?;
 
-            if name == "run_command" {
-                let command = arguments
+            // Extract target/command for granular permission checks & baseline enforcement.
+            let target_or_cmd = match name {
+                "run_command" => arguments
                     .get("command")
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
-                    .to_string();
+                    .to_string(),
+                "search_files" => arguments
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                _ => arguments
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            };
+
+            let baseline_blocked = if name == "run_command" {
+                is_destructive_shell_command(&target_or_cmd)
+            } else if matches!(name, "read_file" | "write_file" | "delete_file") {
+                is_protected_workspace_path(&target_or_cmd)
+            } else {
+                false
+            };
+
+            // Enforce EVERY capability required by this tool call (including shell subprocess classification).
+            let required_caps = classify_tool_call(name, Some(&target_or_cmd));
+            let mut allow_env_vars = false;
+            if let Some(ref store) = ctx.permissions {
+                for (cap, reason) in &required_caps {
+                    if *cap == Capability::EnvironmentVariableAccess {
+                        allow_env_vars = true;
+                    }
+                    store
+                        .authorize_action(
+                            &ctx.session_id,
+                            &ctx.agent_id,
+                            ctx.workspace_id.as_deref(),
+                            &ctx.policy_ceiling,
+                            *cap,
+                            name,
+                            if target_or_cmd.is_empty() { name } else { &target_or_cmd },
+                            reason,
+                            baseline_blocked,
+                            cancel,
+                        )
+                        .await
+                        .map_err(|message| HarnessError::InvalidRequest { message })?;
+                }
+                // Check live policy for env var access even when command didn't explicitly mention env.
+                let eff = store
+                    .effective_policy(Some(&ctx.session_id), ctx.workspace_id.as_deref())
+                    .await
+                    .inherit_child(&ctx.policy_ceiling);
+                if eff.rule_for(Capability::EnvironmentVariableAccess)
+                    == alpha_agent_runtime::permissions::CapabilityRule::Allow
+                {
+                    allow_env_vars = true;
+                }
+            } else {
+                // Standalone execution without PermissionStore: still strictly enforce ceiling + baseline!
+                if ctx.mode.eq_ignore_ascii_case("review") {
+                    let plan = PermissionPolicy::from_preset(PermissionPreset::PlanOnly);
+                    for (cap, _) in &required_caps {
+                        if matches!(
+                            plan.evaluate(*cap, baseline_blocked),
+                            alpha_agent_runtime::permissions::PermissionDecision::Deny
+                                | alpha_agent_runtime::permissions::PermissionDecision::BlockedBaseline
+                        ) {
+                            return Err(HarnessError::InvalidRequest {
+                                message: format!("Tool '{name}' blocked by Plan Only policy."),
+                            });
+                        }
+                    }
+                }
+                for (cap, _) in &required_caps {
+                    if matches!(
+                        ctx.policy_ceiling.evaluate(*cap, baseline_blocked),
+                        alpha_agent_runtime::permissions::PermissionDecision::Deny
+                            | alpha_agent_runtime::permissions::PermissionDecision::BlockedBaseline
+                    ) {
+                        return Err(HarnessError::InvalidRequest {
+                            message: format!(
+                                "Permission denied for '{}' ({}).",
+                                cap.display_name(),
+                                name
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if name == "run_command" {
+                let command = target_or_cmd;
                 if command.is_empty() {
                     return Err(HarnessError::MalformedToolCall {
                         message: "run_command requires a non-empty 'command' string.".to_string(),
@@ -332,7 +440,8 @@ impl ToolExecutor for WorkspaceToolExecutor {
                         message: "Refusing potentially destructive shell wipe command.".to_string(),
                     });
                 }
-                return run_shell_cancellable(&root, &command, ctx.timeout, cancel).await;
+                return run_shell_cancellable(&root, &command, ctx.timeout, cancel, allow_env_vars)
+                    .await;
             }
 
             let name_owned = name.to_string();
@@ -407,6 +516,24 @@ impl ToolExecutor for WorkspaceToolExecutor {
                     }
                     fs::write(&path, content).map_err(|e| format!("write failed: {e}"))?;
                     Ok((format!("Wrote {} bytes to {rel}.", content.len()), false))
+                }
+                "delete_file" => {
+                    let rel = args_owned.get("path").and_then(Value::as_str).unwrap_or("");
+                    if is_protected_workspace_path(rel) {
+                        return Err("Deleting protected/sensitive file is blocked.".to_string());
+                    }
+                    let path = resolve_workspace_path(&root, rel)?;
+                    if is_protected_workspace_path(&path.to_string_lossy()) {
+                        return Err("Deleting protected/sensitive file is blocked.".to_string());
+                    }
+                    if !path.exists() {
+                        return Err(format!("File '{rel}' does not exist."));
+                    }
+                    if path.is_dir() {
+                        return Err("Refusing to recursively delete directories via delete_file.".to_string());
+                    }
+                    fs::remove_file(&path).map_err(|e| format!("delete failed: {e}"))?;
+                    Ok((format!("Deleted {rel}."), false))
                 }
                 other => Err(format!("Unsupported tool '{other}'.")),
             });
@@ -507,6 +634,7 @@ async fn run_shell_cancellable(
     command: &str,
     timeout: Duration,
     cancel: &InterruptSignal,
+    allow_env_vars: bool,
 ) -> Result<ToolExecutionOutput, HarnessError> {
     let start = Instant::now();
     let mut cmd = if cfg!(windows) {
@@ -527,6 +655,25 @@ async fn run_shell_cancellable(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    // Prevent subprocess bypass of EnvironmentVariableAccess by stripping sensitive vars
+    // unless EnvironmentVariableAccess is explicitly allowed.
+    if !allow_env_vars {
+        for (k, _) in std::env::vars() {
+            let up = k.to_ascii_uppercase();
+            if up.contains("API_KEY")
+                || up.contains("TOKEN")
+                || up.contains("SECRET")
+                || up.contains("PASSWORD")
+                || up.contains("DATABASE_URL")
+                || up.starts_with("AWS_")
+                || up.starts_with("OPENAI_")
+                || up.starts_with("ANTHROPIC_")
+                || up.starts_with("GEMINI_")
+            {
+                cmd.env_remove(&k);
+            }
+        }
+    }
 
     let child = cmd.spawn().map_err(|e| HarnessError::Provider {
         message: format!("Failed to spawn command: {e}"),

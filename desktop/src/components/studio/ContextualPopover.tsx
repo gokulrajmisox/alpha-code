@@ -180,7 +180,7 @@ export function ContextualPopover({
             aria-label={label}
             initial={reduced ? false : { opacity: 0, scale: 0.96, y: yOffset }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduced ? undefined : { opacity: 0, scale: 0.97, y: yOffset * 0.5 }}
+            exit={reduced ? undefined : { opacity: 0, scale: 0.97, y: yOffset * 0.4, transition: { duration: 0.11, ease: STUDIO_EASE } }}
             transition={reduced ? { duration: 0 } : STUDIO_SPRING.popover}
             style={{
               position: "fixed",

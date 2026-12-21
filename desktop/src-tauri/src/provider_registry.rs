@@ -438,9 +438,9 @@ pub fn build_provider_registry_with_prefs(
     manual_models_map: &std::collections::BTreeMap<String, Vec<String>>,
 ) -> Vec<ProviderRegistryEntry> {
     let legacy_keys = legacy_secret_keys(legacy_secrets_path);
-    let has_auth_file = alpha_home.join("auth.json").is_file()
-        || alpha_home.join(".auth.json").is_file()
-        || alpha_home.join(".openai-auth.json").is_file();
+    let has_anthropic_auth = alpha_home.join("auth.json").is_file()
+        || alpha_home.join(".auth.json").is_file();
+    let has_openai_oauth = crate::parity_commands::find_chatgpt_oauth_file(alpha_home).is_some();
 
     let mut entries = Vec::new();
     for spec in BUILTIN_PROVIDERS {
@@ -452,7 +452,8 @@ pub fn build_provider_registry_with_prefs(
         let configured = env_present
             || in_keyring
             || in_legacy
-            || (has_auth_file && (spec.id == "anthropic" || spec.id == "openai"));
+            || (has_anthropic_auth && spec.id == "anthropic")
+            || (has_openai_oauth && spec.id == "openai");
         let base_url = match spec.id {
             "ollama" => std::env::var("OLLAMA_HOST")
                 .ok()

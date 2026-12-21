@@ -10,6 +10,7 @@ import { MotionConfig } from "framer-motion";
 import "./index.css";
 import { ThemeProvider } from "./lib/theme";
 import { AppStoreProvider } from "./lib/app-store";
+import { DaemonStoreProvider } from "./lib/daemon-store";
 import App from "./App";
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
@@ -17,7 +18,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <MotionConfig reducedMotion="user">
       <ThemeProvider>
         <AppStoreProvider>
-          <App />
+          <DaemonStoreProvider>
+            <App />
+          </DaemonStoreProvider>
         </AppStoreProvider>
       </ThemeProvider>
     </MotionConfig>

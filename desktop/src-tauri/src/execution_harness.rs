@@ -87,6 +87,7 @@ pub struct ExecutionManager {
     recent_dedupe: Arc<Mutex<HashMap<String, (String, Instant)>>>,
     sink: Arc<Mutex<Option<ExecutionEventSink>>>,
     tool_executor: Arc<dyn ToolExecutor>,
+    permissions: Arc<Mutex<Option<Arc<crate::permissions::PermissionStore>>>>,
 }
 
 impl Default for ExecutionManager {
@@ -97,6 +98,7 @@ impl Default for ExecutionManager {
             recent_dedupe: Arc::new(Mutex::new(HashMap::new())),
             sink: Arc::new(Mutex::new(None)),
             tool_executor: Arc::new(WorkspaceToolExecutor),
+            permissions: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -112,6 +114,7 @@ impl ExecutionManager {
             recent_dedupe: Arc::new(Mutex::new(HashMap::new())),
             sink: Arc::new(Mutex::new(None)),
             tool_executor,
+            permissions: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -122,7 +125,12 @@ impl ExecutionManager {
             recent_dedupe: Arc::new(Mutex::new(HashMap::new())),
             sink: Arc::new(Mutex::new(None)),
             tool_executor: Arc::new(WorkspaceToolExecutor),
+            permissions: Arc::new(Mutex::new(None)),
         })
+    }
+
+    pub async fn set_permission_store(&self, store: Arc<crate::permissions::PermissionStore>) {
+        *self.permissions.lock().await = Some(store);
     }
 
     pub async fn set_event_sink(&self, sink: ExecutionEventSink) {
@@ -1399,11 +1407,27 @@ impl ExecutionManager {
 
                 let remaining_tool = total_deadline.saturating_duration_since(Instant::now());
                 let tool_timeout = cfg.budget.tool_timeout().min(remaining_tool);
+                let perm_store = self.permissions.lock().await.clone();
+                let mut policy_ceiling = alpha_agent_runtime::permissions::PermissionPolicy::default();
+                if cfg.mode.eq_ignore_ascii_case("review") {
+                    policy_ceiling = alpha_agent_runtime::permissions::PermissionPolicy::from_preset(
+                        alpha_agent_runtime::permissions::PermissionPreset::PlanOnly,
+                    );
+                } else if let Some(ref ps) = perm_store {
+                    policy_ceiling = ps
+                        .effective_policy(Some(&cfg.session_id), cfg.project_id.as_deref())
+                        .await;
+                }
                 let ctx = ToolExecContext {
                     workspace_root: cfg.workspace_root.clone(),
                     mode: cfg.mode.clone(),
                     allowed_tools: allowed_tools.to_vec(),
                     timeout: tool_timeout,
+                    session_id: cfg.session_id.clone(),
+                    agent_id: agent_id.to_string(),
+                    workspace_id: cfg.project_id.clone(),
+                    permissions: perm_store,
+                    policy_ceiling,
                 };
 
                 let exec_res = self
@@ -1915,6 +1939,14 @@ impl ExecutionManager {
 
         let mut cmd = tokio::process::Command::new(&alpha_bin);
         cmd.args(["run", "--no-update"]);
+        cmd.env("PATH", crate::parity_commands::augmented_windows_path());
+        let pid_lower = cfg.provider_id.trim().to_ascii_lowercase();
+        if matches!(
+            pid_lower.as_str(),
+            "openai" | "antigravity" | "anthropic" | "claude" | "gemini" | "copilot" | "openrouter" | "cursor" | "bedrock"
+        ) {
+            cmd.args(["--provider", &pid_lower]);
+        }
         if !cfg.model_id.trim().is_empty() && cfg.model_id != "default" {
             cmd.args(["--model", &cfg.model_id]);
         }

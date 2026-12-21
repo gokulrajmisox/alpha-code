@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { ALPHA_EASE } from "../../design-system";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
+import { useDaemonStore } from "../../lib/daemon-store";
 import type {
   DiscoveredModelInfo,
   ModelDiscoveryResult,
@@ -193,6 +194,7 @@ export function ModelSelector({
   persistGlobalHistory = true,
 }: ModelSelectorProps) {
   const reduced = useReducedMotion();
+  const { modelCatalog: daemonCatalog } = useDaemonStore();
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const listParentRef = useRef<HTMLDivElement | null>(null);
 
@@ -405,8 +407,52 @@ export function ModelSelector({
         }
       }
     }
+
+    // Merge live `alpha serve` daemon catalog (all 39+ providers including Antigravity, OAuth, local).
+    const rawCatalog = (daemonCatalog?.available_models ?? daemonCatalog?.models) as unknown;
+    if (Array.isArray(rawCatalog)) {
+      for (const item of rawCatalog) {
+        let modelId = "";
+        let providerId = "daemon";
+        let displayName = "";
+        if (typeof item === "string") {
+          modelId = item.trim();
+          displayName = modelId;
+        } else if (item && typeof item === "object") {
+          const rec = item as Record<string, unknown>;
+          modelId = String(rec.id ?? rec.model ?? "").trim();
+          providerId = String(rec.provider ?? rec.provider_id ?? "daemon").trim() || "daemon";
+          displayName = String(rec.name ?? rec.display_name ?? modelId).trim() || modelId;
+        }
+        if (!modelId) continue;
+        if (activeProvider !== "all" && providerId !== activeProvider) continue;
+        const key = `${providerId}::${modelId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rows.push({
+          key,
+          providerId,
+          providerName: providerId === "daemon" ? "Shared Daemon" : providerId,
+          modelId,
+          displayName,
+          available: true,
+          isDefault: false,
+          local: providerId === "ollama" || providerId === "lmstudio",
+          contextLength: null,
+          supportsVision: null,
+          supportsTools: null,
+          supportsStreaming: true,
+          supportsChat: true,
+          pricingInputPerM: null,
+          pricingOutputPerM: null,
+          inferenceProviders: [],
+          ownedBy: providerId,
+          source: "discovered",
+        });
+      }
+    }
     return rows;
-  }, [activeProvider, effectiveProviders, discoveryMap]);
+  }, [activeProvider, effectiveProviders, discoveryMap, daemonCatalog]);
 
   const modelRows = useMemo<ModelRowItem[]>(() => {
     let rows = allUnfilteredRows;

@@ -20,10 +20,10 @@ use sysinfo::{Pid, System};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot, Mutex};
 
-const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_NDJSON_LINE_BYTES: usize = 8 * 1024 * 1024;
 const REQUEST_QUEUE_CAPACITY: usize = 64;
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
-const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(3000);
+pub(crate) const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
+pub(crate) const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_millis(3000);
 
 /// Exact `TaskControlAction` variants supported by `crates/alpha-plan/src/lib.rs`.
 /// Notably, `pause` and `cancel` are NOT variants of `TaskControlAction`.
@@ -298,7 +298,7 @@ impl ActiveConnection {
 }
 
 #[cfg(windows)]
-async fn open_pipe_stream(
+pub(crate) async fn open_pipe_stream(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<(impl AsyncRead + Unpin + Send + 'static, impl AsyncWrite + Unpin + Send + 'static), DaemonError> {
@@ -332,7 +332,7 @@ async fn open_pipe_stream(
 }
 
 #[cfg(unix)]
-async fn open_pipe_stream(
+pub(crate) async fn open_pipe_stream(
     socket_path: &Path,
     timeout: Duration,
 ) -> Result<(impl AsyncRead + Unpin + Send + 'static, impl AsyncWrite + Unpin + Send + 'static), DaemonError> {
@@ -353,7 +353,7 @@ async fn open_pipe_stream(
     Ok(tokio::io::split(stream))
 }
 
-async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
+pub(crate) async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
@@ -388,7 +388,7 @@ async fn read_bounded_line<R: AsyncBufReadExt + Unpin>(
     }
 }
 
-fn classify_daemon_error(msg: &str, retry_after_secs: Option<u64>) -> DaemonError {
+pub(crate) fn classify_daemon_error(msg: &str, retry_after_secs: Option<u64>) -> DaemonError {
     let lower = msg.to_ascii_lowercase();
     let kind = if lower.contains("only the coordinator")
         || lower.contains("refusing to stop")

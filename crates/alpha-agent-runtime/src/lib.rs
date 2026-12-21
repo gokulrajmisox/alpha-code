@@ -1,6 +1,13 @@
 #![deny(unsafe_code)]
 use std::sync::Arc;
 
+pub mod permissions;
+pub use permissions::{
+    Capability, CapabilityRule, PermissionApprovalRequest, PermissionAuditEntry,
+    PermissionDecision, PermissionPolicy, PermissionPreset, PermissionScope, RiskTier,
+    classify_shell_command, classify_tool_call,
+};
+
 /// A soft interrupt message queued for injection at the next safe point.
 #[derive(Debug, Clone)]
 pub struct SoftInterruptMessage {

@@ -530,7 +530,7 @@ export function JarvisPanel({
         className
       )}
     >
-      {/* Compact Unified Header */}
+      {/* Compact Unified Header (single Vision model trigger, zero duplicate bar) */}
       <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
         <div className="flex min-w-0 items-center gap-2">
           <AlphaVisionMark size={16} className="shrink-0 text-[var(--text-primary)]" />
@@ -540,25 +540,24 @@ export function JarvisPanel({
           >
             ALPHA
           </span>
-          <span className="truncate font-mono text-[10.5px] text-[var(--text-tertiary)]">
+          <span className="hidden sm:inline truncate font-mono text-[10px] text-[var(--text-tertiary)]">
             · {jarvisStateLabel(state)}
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-0.5">
+        <div className="flex shrink-0 items-center gap-1">
           <button
+            ref={visionModelBtnRef}
             type="button"
-            onClick={() => void handleCycleModality()}
-            title={modalityMeta.title}
-            aria-label={`Response mode: ${modalityMeta.label}. Click to switch`}
-            className="inline-flex h-6 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] px-1.5 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+            onClick={() => setVisionPickerOpen((v) => !v)}
+            aria-label="Select ALPHA VISION model"
+            aria-expanded={visionPickerOpen}
+            aria-haspopup="dialog"
+            title="Vision model (isolated from chat)"
+            className="inline-flex h-6 max-w-[156px] items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
           >
-            {modalityMeta.id === "text_only" ? (
-              <VolumeX className="h-2.5 w-2.5" aria-hidden="true" />
-            ) : (
-              <Volume2 className="h-2.5 w-2.5" aria-hidden="true" />
-            )}
-            {modalityMeta.label}
+            <Eye className="h-2.5 w-2.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
+            <span className="truncate">{snap?.vision_model_id || "Vision model"}</span>
           </button>
           <button
             type="button"
@@ -572,7 +571,7 @@ export function JarvisPanel({
           <button
             type="button"
             onClick={() => setShowDiag((v) => !v)}
-            title="Diagnostics & permissions"
+            title="Voice mode, permissions & diagnostics"
             aria-label="Toggle diagnostics"
             aria-expanded={showDiag}
             className={cn(
@@ -607,29 +606,6 @@ export function JarvisPanel({
         </div>
       </header>
 
-      {/* Independent ALPHA VISION Model Bar (strictly isolated from chat/orchestrator) */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-1.5 text-[10.5px]">
-        <button
-          ref={visionModelBtnRef}
-          type="button"
-          onClick={() => setVisionPickerOpen((v) => !v)}
-          aria-label="Select ALPHA VISION model"
-          aria-expanded={visionPickerOpen}
-          aria-haspopup="dialog"
-          className="inline-flex min-w-0 items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-        >
-          <Eye className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
-          <span className="truncate">
-            {snap?.vision_model_id
-              ? `${snap.vision_provider_id ? `${snap.vision_provider_id}/` : ""}${snap.vision_model_id}`
-              : "Auto vision model"}
-          </span>
-        </button>
-        <span className="shrink-0 font-mono text-[9.5px] text-[var(--text-tertiary)]">
-          Vision only · isolated
-        </span>
-      </div>
-
       <ModelSelector
         open={visionPickerOpen}
         anchorRef={visionModelBtnRef}
@@ -638,8 +614,8 @@ export function JarvisPanel({
         title="ALPHA VISION model"
         visionOnly={true}
         persistGlobalHistory={false}
-        placement="bottom"
-        align="left"
+        placement="auto"
+        align="right"
         width={standalone ? 360 : 500}
         maxHeight={380}
         onSelect={(sel) => {
@@ -656,9 +632,26 @@ export function JarvisPanel({
         }}
       />
 
-      {/* Optional Diagnostics (hidden by default) */}
+      {/* Optional Progressive-Disclosure Controls & Diagnostics */}
       {showDiag && (
         <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3.5 py-2.5 text-[11px] text-[var(--text-secondary)]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-mono text-[10px] text-[var(--text-tertiary)]">Response mode</span>
+            <button
+              type="button"
+              onClick={() => void handleCycleModality()}
+              title={modalityMeta.title}
+              aria-label={`Response mode: ${modalityMeta.label}. Click to switch`}
+              className="inline-flex h-6 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+            >
+              {modalityMeta.id === "text_only" ? (
+                <VolumeX className="h-2.5 w-2.5" aria-hidden="true" />
+              ) : (
+                <Volume2 className="h-2.5 w-2.5" aria-hidden="true" />
+              )}
+              {modalityMeta.label}
+            </button>
+          </div>
           <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
             <span>Conv: {(snap?.conversation_id ?? "—").slice(0, 14)}</span>
             <span>STT: {voiceStatus?.local_whisper_available ? "whisper-cli" : voiceStatus?.settings.stt_engine ?? "web_speech"}</span>

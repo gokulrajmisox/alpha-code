@@ -1,309 +1,371 @@
 @import "tailwindcss";
-@import "./styles/tokens.css";
+@import "@fontsource/geist-sans/400.css";
+@import "@fontsource/geist-sans/500.css";
+@import "@fontsource/geist-sans/600.css";
+@import "@fontsource/geist-sans/700.css";
+@import "@fontsource/geist-mono/400.css";
+@import "@fontsource/geist-mono/500.css";
+@import "@fontsource/geist-mono/600.css";
+
+/* ==========================================================================
+   ALPHA DESKTOP — SWISS EDITORIAL / ARCHITECTURAL BRUTALISM
+   Zero glassmorphism. Zero backdrop blur. Zero gradients.
+   Architectural grid, razor typography, cobalt accents, 3-tier button system.
+   ========================================================================== */
+
+:root {
+  --font-sans: "Geist", "Inter", "Helvetica Neue", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --bg-canvas: #E8E8E6;
+  --bg-primary: #E8E8E6;
+  --bg-surface: #F5F5F3;
+  --bg-elevated: #F5F5F3;
+  --bg-muted: #DFDFDD;
+  --bg-hover: rgba(17, 17, 17, 0.05);
+  --bg-active: rgba(17, 17, 17, 0.09);
+
+  --glass-bg-rail: #F5F5F3;
+  --glass-bg-card: #F5F5F3;
+  --glass-bg-elevated: #DFDFDD;
+
+  --text-primary: #111111;
+  --text-secondary: #626262;
+  --text-muted: #626262;
+  --text-tertiary: rgba(17, 17, 17, 0.56);
+  --text-disabled: rgba(17, 17, 17, 0.36);
+
+  --accent: #3D4FE0;
+  --accent-hover: #2E3EC9;
+  --accent-secondary: #3D4FE0;
+  --accent-ink: #FFFFFF;
+  --accent-soft: rgba(61, 79, 224, 0.1);
+  --accent-border: rgba(61, 79, 224, 0.55);
+
+  --inverse-surface: #111111;
+  --inverse-text: #FFFFFF;
+
+  --border-subtle: #C9C9C7;
+  --border-default: #C9C9C7;
+  --border-strong: #9E9E9B;
+  --border-focus: #3D4FE0;
+  --grid-line: rgba(17, 17, 17, 0.09);
+
+  --radius-xs: 2px;
+  --radius-sm: 2px;
+  --radius-md: 2px;
+  --radius-lg: 4px;
+
+  --success: #157A3D;
+  --warning: #A65B00;
+  --error: #C62828;
+
+  --ease-swiss: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-med: 180ms;
+}
 
 @layer base {
-  *,
-  *::before,
-  *::after {
+  *, *::before, *::after {
     box-sizing: border-box;
-    border-color: var(--border);
+    border-color: var(--border-subtle);
   }
 
-  html,
-  body,
-  #root {
+  html, body, #root {
     height: 100%;
     margin: 0;
     padding: 0;
-    background-color: var(--bg-app);
-    color: var(--text-body);
+    background: var(--bg-canvas);
+    color: var(--text-primary);
     font-family: var(--font-sans);
-    font-size: 14px;
-    line-height: 1.52;
-    letter-spacing: -0.011em;
-    font-feature-settings: "ss01" on, "cv01" on;
+    font-size: 13.5px;
+    line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
-    text-rendering: optimizeLegibility;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     overflow: hidden;
   }
 
-  html[data-standalone-window="true"],
-  html[data-standalone-window="true"] body,
-  html[data-standalone-window="true"] #root {
-    background: transparent !important;
-  }
-
-  @keyframes alpha-jarvis-spin {
-    to {
-      transform: rotate(360deg);
-    }
-  }
-  @keyframes alpha-jarvis-breathe {
-    0%, 100% {
-      opacity: 0.45;
-      transform: scale(1);
-    }
-    50% {
-      opacity: 0.92;
-      transform: scale(1.035);
-    }
-  }
-  .alpha-jarvis-spin {
-    animation: alpha-jarvis-spin 2.2s linear infinite;
-  }
-  .alpha-jarvis-breathe {
-    animation: alpha-jarvis-breathe 2.6s ease-in-out infinite;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .alpha-jarvis-spin,
-    .alpha-jarvis-breathe {
-      animation: none !important;
-    }
-  }
-
-  h1,
-  h2,
-  h3,
-  h4 {
-    font-family: var(--font-display);
-    font-weight: 500;
-    letter-spacing: -0.03em;
-    color: var(--text-primary);
-  }
-
-  code,
-  pre,
-  kbd,
-  .font-mono {
-    font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
-  }
-
-  button,
-  a,
-  input,
-  select,
-  textarea {
-    outline: none;
-  }
-
-  select {
-    appearance: none;
-    -webkit-appearance: none;
-  }
-  select::picker-icon {
-    display: none;
+  button, input, textarea, select {
+    font-family: inherit;
   }
 
   :focus-visible {
-    box-shadow: var(--focus-ring);
-  }
-
-  /* Keep autofilled & password inputs matching the exact monochrome input surface */
-  input[type="password"],
-  input[type="text"],
-  input[type="number"] {
-    background-color: var(--bg-input);
-    color: var(--text-primary);
-  }
-  input:-webkit-autofill,
-  input:-webkit-autofill:hover,
-  input:-webkit-autofill:focus {
-    -webkit-box-shadow: 0 0 0 1000px var(--bg-input) inset;
-    -webkit-text-fill-color: var(--text-primary);
-    caret-color: var(--text-primary);
-  }
-  .alpha-composer-input:focus-visible {
-    box-shadow: none;
-  }
-
-  ::selection {
-    background-color: var(--bg-active);
-    color: var(--text-primary);
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
   }
 }
 
-/* Editorial type utility classes */
+/* ==========================================================================
+   ARCHITECTURAL SURFACES (FLAT, SOLID, ZERO BLUR)
+   ========================================================================== */
+
+.swiss-canvas {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+.swiss-surface {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.swiss-panel {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+}
+
+.swiss-popover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  box-shadow: 0 8px 24px rgba(17, 17, 17, 0.12);
+}
+
+.swiss-inverse {
+  background: var(--inverse-surface);
+  color: var(--inverse-text);
+}
+
+.swiss-input {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--dur-fast) var(--ease-swiss);
+}
+.swiss-input:hover {
+  border-color: var(--border-strong);
+}
+.swiss-input:focus,
+.swiss-input:focus-within {
+  border-color: var(--accent);
+  outline: none;
+}
+
+/* ==========================================================================
+   STRICT 3-TIER SWISS BUTTON DESIGN SYSTEM
+   PRIMARY · SECONDARY · TERTIARY — consistent heights, radii, padding, states
+   ========================================================================== */
+
+@layer components {
+.btn-primary,
+.btn-secondary,
+.btn-tertiary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 14px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background-color var(--dur-fast) var(--ease-swiss),
+    border-color var(--dur-fast) var(--ease-swiss),
+    color var(--dur-fast) var(--ease-swiss);
+}
+
+.btn-primary {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border: 1px solid var(--accent);
+}
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
+}
+.btn-primary:active:not(:disabled) {
+  opacity: 0.9;
+}
+
+.btn-secondary {
+  background: transparent;
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+}
+.btn-secondary:hover:not(:disabled) {
+  background: var(--bg-hover);
+  border-color: var(--text-primary);
+}
+.btn-secondary[data-active="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.btn-tertiary {
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  padding: 0 8px;
+}
+.btn-tertiary:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+.btn-tertiary[data-active="true"] {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.btn-sm {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.btn-icon {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+}
+
+.btn-primary:disabled,
+.btn-secondary:disabled,
+.btn-tertiary:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background: var(--error);
+  color: #FFFFFF;
+  border: 1px solid var(--error);
+}
+.btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+}
+
+/* ==========================================================================
+   SWISS EDITORIAL TYPOGRAPHY
+   ========================================================================== */
+
+.type-editorial-display {
+  font-size: clamp(40px, 5.4vw, 68px);
+  font-weight: 700;
+  letter-spacing: -0.045em;
+  line-height: 0.98;
+  color: var(--text-primary);
+}
+
 .type-display {
-  font-family: var(--font-display);
-  font-size: var(--type-display);
-  font-weight: 500;
-  line-height: 1.04;
-  letter-spacing: -0.042em;
+  font-size: clamp(28px, 3vw, 40px);
+  font-weight: 600;
+  letter-spacing: -0.035em;
+  line-height: 1.08;
   color: var(--text-primary);
 }
-.type-page {
-  font-family: var(--font-display);
-  font-size: var(--type-page);
-  font-weight: 500;
-  line-height: 1.12;
-  letter-spacing: -0.032em;
-  color: var(--text-primary);
-}
+
 .type-section {
-  font-family: var(--font-display);
-  font-size: var(--type-section);
-  font-weight: 500;
-  line-height: 1.28;
+  font-size: 15px;
+  font-weight: 600;
   letter-spacing: -0.02em;
+  line-height: 1.3;
   color: var(--text-primary);
 }
+
 .type-eyebrow {
   font-family: var(--font-mono);
-  font-size: var(--type-eyebrow);
-  font-weight: 400;
-  line-height: 1.2;
-  letter-spacing: 0.14em;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
   text-transform: uppercase;
-  color: var(--text-tertiary);
+  color: var(--text-secondary);
 }
+
 .type-meta {
   font-family: var(--font-mono);
-  font-size: var(--type-meta);
-  font-weight: 400;
-  line-height: 1.4;
-  letter-spacing: 0.005em;
-  font-variant-numeric: tabular-nums;
-  color: var(--text-tertiary);
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
-/* Composer subtle bottom mask */
-.alpha-composer-dock {
-  background: linear-gradient(
-    to top,
-    var(--bg-app) 62%,
-    color-mix(in srgb, var(--bg-app) 84%, transparent) 84%,
-    transparent 100%
-  );
+.alpha-watermark {
+  font-size: clamp(72px, 11vw, 156px);
+  font-weight: 700;
+  letter-spacing: -0.055em;
+  line-height: 0.85;
+  color: var(--text-primary);
+  opacity: 0.045;
+  user-select: none;
+  pointer-events: none;
 }
 
-/* Custom hairline scrollbars */
+/* ==========================================================================
+   ARCHITECTURAL RESIZE HANDLES & SCROLLBARS
+   ========================================================================== */
+
+.resize-handle {
+  width: 5px;
+  margin-left: -2px;
+  margin-right: -2px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 20;
+}
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2px;
+  width: 1px;
+  background: var(--border-subtle);
+  transition: background-color var(--dur-fast) var(--ease-swiss), width var(--dur-fast) var(--ease-swiss);
+}
+.resize-handle:hover::after,
+.resize-handle[data-dragging="true"]::after {
+  background: var(--accent);
+  width: 2px;
+}
+
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 ::-webkit-scrollbar-track {
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: var(--border);
-  border-radius: 999px;
-  border: 2px solid transparent;
-  background-clip: content-box;
+  background: var(--border-subtle);
 }
 ::-webkit-scrollbar-thumb:hover {
   background: var(--border-strong);
-  border: 2px solid transparent;
-  background-clip: content-box;
 }
 
-/* ShinyText shimmer (pure CSS, zero JS re-renders) */
-@keyframes alpha-shimmer {
-  0% {
-    background-position: 140% center;
-  }
-  100% {
-    background-position: -40% center;
-  }
-}
-
-.alpha-shiny-text {
-  background-image: linear-gradient(
-    110deg,
-    var(--text-secondary) 36%,
-    var(--shimmer-hi) 50%,
-    var(--text-secondary) 64%
-  );
-  background-size: 220% 100%;
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
-  animation: alpha-shimmer 2.6s linear infinite;
-}
-
-/* SpotlightCard radial hover via CSS vars updated on ref */
-.alpha-spotlight {
-  position: relative;
-  overflow: hidden;
-}
-.alpha-spotlight::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: var(--spot-opacity, 0);
-  transition: opacity var(--motion-base) var(--ease-out-quint);
-  background: radial-gradient(
-    360px circle at var(--spot-x, 50%) var(--spot-y, 50%),
-    var(--spotlight-color),
-    transparent 65%
-  );
-}
-
-/* Subtle loading skeleton sweep */
-@keyframes alpha-skeleton {
-  0% {
-    background-position: 100% 50%;
-  }
-  100% {
-    background-position: 0% 50%;
-  }
-}
-.alpha-skeleton {
-  background: linear-gradient(
-    90deg,
-    var(--bg-surface) 25%,
-    var(--bg-elevated) 50%,
-    var(--bg-surface) 75%
-  );
-  background-size: 240% 100%;
-  animation: alpha-skeleton 1.5s ease-in-out infinite;
-  border-radius: var(--radius-xs);
-}
-
-/* ClickSpark radial particle dots */
-@keyframes alpha-spark-out {
-  0% {
-    transform: translate(-50%, -50%) rotate(var(--spark-angle)) translateY(0) scale(1);
-    opacity: 0.9;
-  }
-  100% {
-    transform: translate(-50%, -50%) rotate(var(--spark-angle)) translateY(-18px) scale(0.2);
-    opacity: 0;
-  }
-}
-.alpha-spark-dot {
-  position: absolute;
-  width: 3px;
-  height: 7px;
-  border-radius: 999px;
-  background: var(--accent);
-  pointer-events: none;
-  animation: alpha-spark-out 420ms var(--ease-out-quint) forwards;
-}
+/* ==========================================================================
+   ACCESSIBILITY: REDUCED MOTION & FORCED COLORS
+   ========================================================================== */
 
 @media (prefers-reduced-motion: reduce) {
-  .alpha-shiny-text,
-  .alpha-skeleton,
-  .alpha-spark-dot {
-    animation: none !important;
-  }
-  .alpha-shiny-text {
-    color: var(--text-secondary);
-    background-image: none;
-  }
-  *,
-  *::before,
-  *::after {
-    transition-duration: 0.01ms !important;
+  *, *::before, *::after {
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
     scroll-behavior: auto !important;
   }
 }
 
 @media (forced-colors: active) {
-  .alpha-spotlight::before {
-    display: none;
+  .swiss-panel,
+  .swiss-popover,
+  .btn-primary,
+  .btn-secondary {
+    border: 1px solid CanvasText;
+  }
+  .btn-primary {
+    background: Highlight;
+    color: HighlightText;
   }
 }

@@ -113,6 +113,16 @@ fn antigravity_client_secret() -> String {
         .unwrap_or_else(|| ANTIGRAVITY_CLIENT_SECRET.to_string())
 }
 
+fn require_antigravity_client_id() -> Result<String> {
+    let client_id = antigravity_client_id();
+    if client_id.is_empty() {
+        anyhow::bail!(
+            "Antigravity OAuth client_id is not configured in this build. Sign in using the official Antigravity CLI (`agy acp --login` or `agy login`), or set ALPHA_ANTIGRAVITY_CLIENT_ID and ALPHA_ANTIGRAVITY_CLIENT_SECRET."
+        );
+    }
+    Ok(client_id)
+}
+
 fn antigravity_version() -> String {
     alpha_env::var(VERSION_ENV)
         .ok()
@@ -249,9 +259,10 @@ pub async fn refresh_tokens(tokens: &AntigravityTokens) -> Result<AntigravityTok
 
 async fn refresh_tokens_uncoordinated(tokens: &AntigravityTokens) -> Result<AntigravityTokens> {
     let result: Result<AntigravityTokens> = async {
+        let client_id = require_antigravity_client_id()?;
         let token = crate::auth::google_oauth::refresh_access_token(
             "Antigravity",
-            &antigravity_client_id(),
+            &client_id,
             &antigravity_client_secret(),
             &tokens.refresh_token,
             Some(GOOGLE_OAUTH_USER_AGENT),
@@ -429,7 +440,7 @@ async fn exchange_authorization_code(
     redirect_uri: &str,
 ) -> Result<AntigravityTokens> {
     let client = crate::provider::shared_http_client();
-    let client_id = antigravity_client_id();
+    let client_id = require_antigravity_client_id()?;
     let client_secret = antigravity_client_secret();
     let resp = client
         .post(GOOGLE_TOKEN_URL)
@@ -619,7 +630,7 @@ async fn fetch_project_id_from_endpoints(
 
 pub fn build_auth_url(redirect_uri: &str, challenge: &str, state: &str) -> Result<String> {
     let scope = ANTIGRAVITY_SCOPES.join(" ");
-    let client_id = antigravity_client_id();
+    let client_id = require_antigravity_client_id()?;
     Ok(format!(
         "{base}?response_type=code&client_id={client_id}&redirect_uri={redirect_uri}&scope={scope}&code_challenge={challenge}&code_challenge_method=S256&state={state}&access_type=offline&prompt=consent",
         base = GOOGLE_AUTHORIZE_URL,
@@ -778,16 +789,24 @@ mod tests {
     fn build_auth_url_uses_default_client_id_when_env_missing() {
         let _guard = lock_test_env();
         crate::env::remove_var(CLIENT_ID_ENV);
-        let url = build_auth_url(
+        let result = build_auth_url(
             "http://127.0.0.1:51121/oauth-callback",
             "challenge",
             "state",
-        )
-        .expect("missing env should use built-in client id");
-        assert!(url.contains(&format!(
-            "client_id={}",
-            urlencoding::encode(ANTIGRAVITY_CLIENT_ID)
-        )));
+        );
+        if ANTIGRAVITY_CLIENT_ID.is_empty() {
+            let err = result
+                .expect_err("empty built-in client id should fail fast instead of opening broken URL")
+                .to_string();
+            assert!(err.contains("ALPHA_ANTIGRAVITY_CLIENT_ID"), "{err}");
+            assert!(err.contains("agy"), "{err}");
+        } else {
+            let url = result.expect("non-empty built-in client id should build auth url");
+            assert!(url.contains(&format!(
+                "client_id={}",
+                urlencoding::encode(ANTIGRAVITY_CLIENT_ID)
+            )));
+        }
     }
 
     #[test]

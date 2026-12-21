@@ -9,9 +9,38 @@
 
 A modular Rust multi-agent coding runtime, shared-daemon TUI environment, MCP client/server host, and safety-gated desktop computer-use platform.
 
-[Getting Started](docs/GETTING_STARTED.md) · [Architecture](docs/ARCHITECTURE.md) · [Providers](docs/PROVIDERS.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
+[Download (Windows)](https://github.com/gokulrajmisox/alpha-code/releases/latest) · [Getting Started](docs/GETTING_STARTED.md) · [Architecture](docs/ARCHITECTURE.md) · [Providers](docs/PROVIDERS.md) · [Security](SECURITY.md) · [Roadmap](ROADMAP.md) · [Contributing](CONTRIBUTING.md)
 
 </div>
+
+---
+
+## Download & Run (Windows x64)
+
+No Rust or Node.js installation is required to run **ALPHA CODE Desktop** on Windows 10/11:
+
+1. **Download** [`alpha-code-desktop-windows-x64.zip`](https://github.com/gokulrajmisox/alpha-code/releases/latest) from the latest GitHub Release.
+2. **Extract** the entire ZIP to a folder (keep `alpha-code-desktop.exe` and `WebView2Loader.dll` in the same folder).
+3. **Run** `alpha-code-desktop.exe`.
+
+> **Windows SmartScreen:** Because the binary is unsigned, Windows may show *"Windows protected your PC"*. Click **More info → Run anyway** if you downloaded it directly from this repository's official [Releases](https://github.com/gokulrajmisox/alpha-code/releases) page.
+
+### Quick Requirements & Optional Integrations
+
+- **OS:** Windows 10 or Windows 11 (64-bit) with [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on Windows 11).
+- **Verify integrity (optional):** Compare against `SHA256SUMS.txt` attached to the release:
+  ```powershell
+  Get-FileHash .\alpha-code-desktop-windows-x64.zip -Algorithm SHA256
+  ```
+- **Connect AI providers (optional):** Configure API keys in **Settings → Models & CLI**, run local models via **Ollama** (`http://localhost:11434`), or sign in with supported CLI integrations (`ChatGPT CLI`, `Antigravity CLI`, `Claude CLI`, `GitHub Copilot`).
+- **Safety defaults:** Desktop launches in **`Ask Before Actions`** least-privilege mode with immutable baseline protections (`FG-P001`–`FG-P008`). `Full Control` requires explicit user confirmation.
+
+### What's New in Desktop `v0.2.0-desktop`
+
+- **Swiss Editorial UI:** Flat architectural workspace with 5 views (`Chat`, `Alpha Swarm`, `Workflow`, `Alpha Vision`, `Project`).
+- **Granular Agent Access Control:** 4 presets (`Plan Only`, `Ask Before Actions`, `Allow Selected Access`, `Full Control`), 10 individually controlled capabilities, interactive approval banners, instant revocation, and an auditable secret-redacted decision log.
+- **Alpha Swarm (Orchestrator):** Selectable directly inside the Chat model selector to coordinate connected CLI agents with task DAG scheduling, file lease conflict detection, and strict monotonic permission inheritance.
+- **CLI Route Switching:** Live detection and switching for ChatGPT CLI, Antigravity CLI, Claude CLI, and GitHub Copilot.
 
 ---
 
@@ -272,7 +301,7 @@ a sandbox).
 - **ALPHA VISION:** [ALPHA_VISION_ARCHITECTURE.md](docs/ALPHA_VISION_ARCHITECTURE.md) · [ALPHA_VISION_UX.md](docs/ALPHA_VISION_UX.md) · [DESKTOP_AUTOMATION_SAFETY.md](docs/DESKTOP_AUTOMATION_SAFETY.md) · [ALPHA_VISION_OPEN_SOURCE_RESEARCH.md](docs/ALPHA_VISION_OPEN_SOURCE_RESEARCH.md) · [OPEN_SOURCE_ATTRIBUTION.md](docs/OPEN_SOURCE_ATTRIBUTION.md)
 - **Voice System:** [VOICE_SYSTEM_AUDIT.md](docs/VOICE_SYSTEM_AUDIT.md) · [VOICE_SYSTEM_ARCHITECTURE.md](docs/VOICE_SYSTEM_ARCHITECTURE.md) · [VOICE_COMMAND_REFERENCE.md](docs/VOICE_COMMAND_REFERENCE.md) · [VOICE_PRIVACY_AND_SECURITY.md](docs/VOICE_PRIVACY_AND_SECURITY.md) · [VOICE_SETUP_GUIDE.md](docs/VOICE_SETUP_GUIDE.md) · [VOICE_TEST_REPORT.md](docs/VOICE_TEST_REPORT.md)
 - **Development & Release:** [DEVELOPMENT.md](docs/DEVELOPMENT.md) · [RELEASE_PROCESS.md](docs/RELEASE_PROCESS.md) · [RELEASING.md](RELEASING.md) · [DEPENDENCIES.md](docs/DEPENDENCIES.md)
-- **Legal & Compliance:** [LICENSE-MIT](LICENSE-MIT) · [LICENSE-APACHE](LICENSE-APACHE) · [NOTICE](NOTICE) · [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) · [LICENSE_COMPATIBILITY.md](docs/LICENSE_COMPATIBILITY.md)
+- **Legal & Compliance:** [LICENSE-MIT](LICENSE-MIT) · [LICENSE-APACHE](LICENSE-APACHE) · [NOTICE](NOTICE) · [LICENSE_COMPATIBILITY.md](docs/LICENSE_COMPATIBILITY.md)
 - **Community:** [CONTRIBUTING.md](CONTRIBUTING.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [SUPPORT.md](SUPPORT.md) · [ROADMAP.md](ROADMAP.md) · [CHANGELOG.md](CHANGELOG.md) · [AUTHORS.md](AUTHORS.md) · [CONTRIBUTORS.md](CONTRIBUTORS.md)
 
 ---
@@ -300,8 +329,8 @@ Apache-2.0 are standard OSI-approved open-source licenses.
 - Because this snapshot has no `.git` history and contains mixed-provenance
   identifiers on disk, per-file copyright verification is required before
   applying dual-license SPDX headers across existing source files. See
-  [docs/LICENSE_COMPATIBILITY.md](docs/LICENSE_COMPATIBILITY.md),
-  [NOTICE](NOTICE), and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+  [docs/LICENSE_COMPATIBILITY.md](docs/LICENSE_COMPATIBILITY.md) and
+  [NOTICE](NOTICE).
 
 ---
 
