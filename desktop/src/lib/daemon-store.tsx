@@ -177,9 +177,19 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
   const [lastError, setLastError] = useState<string | null>(null);
 
   const activeSidRef = useRef<string | null>(null);
+  const refreshHistoryRef = useRef<() => Promise<void>>(async () => {});
+  const messagesRef = useRef<DaemonChatItem[]>([]);
   useEffect(() => {
     activeSidRef.current = activeDaemonSessionId;
   }, [activeDaemonSessionId]);
+  useEffect(() => {
+    messagesRef.current = messages;
+  }, [messages]);
+
+  const setActiveDaemonSessionIdSync = useCallback((id: string | null) => {
+    activeSidRef.current = id;
+    setActiveDaemonSessionId(id);
+  }, []);
 
   const appendCard = useCallback((item: DaemonChatItem) => {
     setMessages((prev) => [...prev, item]);
@@ -235,6 +245,9 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
       setLastError(String(e));
     }
   }, []);
+  useEffect(() => {
+    refreshHistoryRef.current = refreshHistory;
+  }, [refreshHistory]);
 
   const refreshCatalog = useCallback(async () => {
     const sid = activeSidRef.current;
@@ -430,6 +443,10 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
         }
       } else if (ev.event_type === "text_delta" || ev.event_type === "text_replace") {
         const delta = String(p.text ?? "");
+        if (!delta && ev.event_type === "text_delta") {
+          // Ignore empty streaming chunks without terminating or overwriting the message.
+          return;
+        }
         setMessages((prev) => {
           const last = prev[prev.length - 1];
           if (last && last.role === "assistant" && last.source === "daemon") {
@@ -537,10 +554,18 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
         setLastError(msg);
         setMessages((prev) => [
           ...prev,
-          { id: `err-${Date.now()}`, role: "command", title: "Daemon error", content: msg, ok: false, timestamp: new Date().toISOString() },
+          { id: `err-${Date.now()}`, role: "system", title: "Provider error", content: msg, ok: false, timestamp: new Date().toISOString() },
         ]);
-      } else if (ev.event_type === "session_renamed" || ev.event_type === "done") {
+      } else if (ev.event_type === "turn_stopped" || ev.event_type === "done" || ev.event_type === "session_renamed") {
         void refreshSharedSessions();
+        if (ev.event_type === "done" || ev.event_type === "turn_stopped") {
+          const curMsgs = messagesRef.current;
+          const last = curMsgs[curMsgs.length - 1];
+          const hasVisibleAssistant = Boolean(last && last.role === "assistant" && last.content.trim().length > 0);
+          if (!hasVisibleAssistant) {
+            void refreshHistoryRef.current();
+          }
+        }
       }
     }).then((fn) => {
       unlisten = fn;
@@ -563,11 +588,17 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
           autoStart: opts?.autoStart ?? true,
         });
         setDaemonReady(true);
+        // Update ref synchronously BEFORE returning so immediate sendDaemonMessage()
+        // never drops turn_started / text_delta events waiting for React's next effect.
+        activeSidRef.current = res.session_id;
         setActiveDaemonSessionId(res.session_id);
         const hist = (res.history ?? {}) as Record<string, unknown>;
         const cat = (res.model_catalog ?? {}) as Record<string, unknown>;
         const seededSnapshot: DaemonSessionSnapshot = {
           ...res.snapshot,
+          is_processing: Boolean(
+            res.snapshot.is_processing || hist.is_processing || hist.pending_turn
+          ),
           model:
             res.snapshot.model ||
             (typeof hist.provider_model === "string" ? hist.provider_model : null) ||
@@ -602,11 +633,11 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
     if (sid) {
       await alphaIpc.daemonDetachSession(sid).catch(() => {});
     }
-    setActiveDaemonSessionId(null);
+    setActiveDaemonSessionIdSync(null);
     setSnapshot(null);
     setMessages([]);
     void refreshSharedSessions();
-  }, [refreshSharedSessions]);
+  }, [refreshSharedSessions, setActiveDaemonSessionIdSync]);
 
   const sendDaemonMessage = useCallback(
     async (opts: { content: string; images?: [string, string][]; activeSkill?: string | null; workingDir?: string | null }) => {
@@ -1137,7 +1168,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
       clearActive,
       refreshHistory,
       appendCard,
-      setActiveDaemonSessionId,
+      setActiveDaemonSessionId: setActiveDaemonSessionIdSync,
     }),
     [
       daemonReady, attaching, sharedSessions, activeDaemonSessionId, snapshot, messages,
@@ -1148,7 +1179,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
       runSlash, setModel, setRoute, refreshCliStatus, connectProviderCli, setEffort, setServiceTier, setContextCap, setCompactionMode,
       refreshCatalog, refreshUsage, refreshTools, toggleTool, refreshConfig, patchConfig,
       refreshSkillsAndCommands, forkActive, transferActive, compactActive, rewindTo, undoRewind,
-      renameActive, bookmarkActive, clearActive, refreshHistory, appendCard,
+      renameActive, bookmarkActive, clearActive, refreshHistory, appendCard, setActiveDaemonSessionIdSync,
     ]
   );
 

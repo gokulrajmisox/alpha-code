@@ -29,13 +29,12 @@ import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout, type RightPanelTab } from "../lib/layout-store";
 import type { FileEntry, GitDiffSnapshot } from "../lib/types";
 import { cn } from "../lib/utils";
-import { GranularAccessPanel } from "./GranularAccessPanel";
+import { RotateCcw, Save } from "lucide-react";
 
 const PRIMARY_TABS: { id: RightPanelTab; label: string }[] = [
-  { id: "timeline", label: "Timeline" },
-  { id: "diffs", label: "Diffs" },
-  { id: "permissions", label: "Access" },
-  { id: "tools", label: "Context" },
+  { id: "code", label: "Code" },
+  { id: "diffs", label: "Diff" },
+  { id: "timeline", label: "Task" },
 ];
 
 const SECONDARY_TABS: { id: RightPanelTab; label: string }[] = [
@@ -106,7 +105,15 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
     pushToast,
   } = useAppStore();
   const daemon = useDaemonStore();
-  const { rightTab, setRightTab, toggleRightCollapsed, setWorkspaceMode } = useLayout();
+  const {
+    rightTab,
+    setRightTab,
+    toggleRightCollapsed,
+    setWorkspaceMode,
+    activePreviewFile,
+    activeDiffFile,
+    openFileInEditor,
+  } = useLayout();
 
   const [gitSnap, setGitSnap] = useState<GitDiffSnapshot | null>(null);
   const [gitLoading, setGitLoading] = useState(false);
@@ -114,11 +121,16 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
   const [commitMsg, setCommitMsg] = useState("");
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [selectedFile, setSelectedFile] = useState<{ path: string; content: string } | null>(null);
+  const [editorDraft, setEditorDraft] = useState("");
+  const [editorDirty, setEditorDirty] = useState(false);
+  const [editorSaving, setEditorSaving] = useState(false);
+  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorLoading, setEditorLoading] = useState(false);
   const [expandedTimelineId, setExpandedTimelineId] = useState<string | null>(null);
   const [stdinReply, setStdinReply] = useState("");
   const [moreTabsOpen, setMoreTabsOpen] = useState(false);
 
-  const loadGitAndFiles = useCallback(async () => {
+  const loadGitAndFiles = useCallback(async (targetPath?: string | null) => {
     if (!isTauriRuntime() || !activeProjectId) {
       setGitSnap(null);
       setFiles([]);
@@ -128,7 +140,7 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
     setGitError(null);
     try {
       const [diff, dir] = await Promise.all([
-        alphaIpc.getWorkspaceGitDiff(activeProjectId, null, false).catch((e) => {
+        alphaIpc.getWorkspaceGitDiff(activeProjectId, targetPath ?? activeDiffFile ?? null, false).catch((e) => {
           setGitError(String(e));
           return null;
         }),
@@ -139,13 +151,54 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
     } finally {
       setGitLoading(false);
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, activeDiffFile]);
+
+  // Load real file content when clicking a file in the explorer or chat markdown.
+  useEffect(() => {
+    if (!activePreviewFile || !activeProjectId || !isTauriRuntime()) return;
+    let alive = true;
+    setEditorLoading(true);
+    setEditorError(null);
+    void alphaIpc
+      .readWorkspaceFile(activeProjectId, activePreviewFile)
+      .then((res) => {
+        if (!alive) return;
+        setSelectedFile({ path: activePreviewFile, content: res.content });
+        setEditorDraft(res.content);
+        setEditorDirty(false);
+      })
+      .catch((err) => {
+        if (alive) setEditorError(String(err));
+      })
+      .finally(() => {
+        if (alive) setEditorLoading(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [activePreviewFile, activeProjectId]);
+
+  const handleSaveEditorFile = async () => {
+    if (!activeProjectId || !selectedFile || !isTauriRuntime()) return;
+    setEditorSaving(true);
+    try {
+      await alphaIpc.writeWorkspaceFile(activeProjectId, selectedFile.path, editorDraft);
+      setSelectedFile({ path: selectedFile.path, content: editorDraft });
+      setEditorDirty(false);
+      pushToast({ tone: "success", title: `Saved ${selectedFile.path}` });
+      void loadGitAndFiles();
+    } catch (err) {
+      pushToast({ tone: "error", title: "Save failed", description: String(err) });
+    } finally {
+      setEditorSaving(false);
+    }
+  };
 
   useEffect(() => {
     if (rightTab === "diffs" || rightTab === "tools") {
-      void loadGitAndFiles();
+      void loadGitAndFiles(activeDiffFile || null);
     }
-  }, [rightTab, loadGitAndFiles]);
+  }, [rightTab, activeDiffFile, loadGitAndFiles]);
 
   const timelineItems = useMemo(() => {
     const items: {
@@ -367,6 +420,60 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
 
       {/* Body */}
       <div className="flex flex-1 flex-col overflow-y-auto p-3.5">
+        {rightTab === "code" && (
+          <div className="flex min-h-0 flex-1 flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+              <div className="min-w-0">
+                <div className="truncate font-mono text-[11.5px] font-semibold text-[var(--text-primary)]">
+                  {selectedFile?.path || activePreviewFile || "No file open"}
+                </div>
+                {editorDirty && (
+                  <div className="font-mono text-[10px] text-[var(--warning)]">Unsaved changes</div>
+                )}
+              </div>
+              {selectedFile && (
+                <button
+                  type="button"
+                  disabled={!editorDirty || editorSaving}
+                  onClick={() => void handleSaveEditorFile()}
+                  className="btn-primary btn-sm shrink-0 gap-1"
+                >
+                  <Save className="h-3 w-3" />
+                  <span>{editorSaving ? "Saving…" : "Save"}</span>
+                </button>
+              )}
+            </div>
+
+            {!activeProjectId ? (
+              <div className="border border-dashed border-[var(--border-subtle)] px-3 py-10 text-center text-[12px] text-[var(--text-secondary)]">
+                Select a project in the sidebar and click any file to preview or edit it here.
+              </div>
+            ) : editorLoading ? (
+              <div className="flex items-center gap-2 py-8 text-[12px] text-[var(--text-secondary)]">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" /> Loading file…
+              </div>
+            ) : editorError ? (
+              <div className="border border-[var(--error)]/40 bg-[var(--error)]/10 p-2.5 text-[11.5px] text-[var(--error)]">
+                {editorError}
+              </div>
+            ) : !selectedFile ? (
+              <div className="border border-dashed border-[var(--border-subtle)] px-3 py-10 text-center text-[12px] text-[var(--text-secondary)]">
+                Click a file in the sidebar tree or a file reference in chat to open it.
+              </div>
+            ) : (
+              <textarea
+                value={editorDraft}
+                onChange={(e) => {
+                  setEditorDraft(e.target.value);
+                  setEditorDirty(e.target.value !== selectedFile.content);
+                }}
+                spellCheck={false}
+                className="min-h-[360px] w-full flex-1 resize-none border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-[11.5px] leading-[1.6] text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
+              />
+            )}
+          </div>
+        )}
+
         {rightTab === "timeline" && (
           <div className="flex flex-1 flex-col">
             <div className="mb-3 flex items-center justify-between">
@@ -590,10 +697,27 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
                       >
                         <button
                           type="button"
-                          onClick={() => void handleOpenFile(f.path)}
+                          onClick={() => openFileInEditor(f.path)}
                           className="min-w-0 flex-1 truncate text-left font-mono text-[var(--text-primary)] hover:text-[var(--accent)] cursor-pointer"
                         >
                           {f.path}
+                        </button>
+                        <button
+                          type="button"
+                          title="Revert file"
+                          onClick={async () => {
+                            if (!activeProjectId) return;
+                            try {
+                              const msg = await alphaIpc.gitRevertFile(activeProjectId, f.path);
+                              pushToast({ tone: "success", title: "Reverted", description: msg });
+                              await loadGitAndFiles();
+                            } catch (err) {
+                              pushToast({ tone: "error", title: "Revert failed", description: String(err) });
+                            }
+                          }}
+                          className="shrink-0 p-1 text-[var(--text-secondary)] hover:text-[var(--error)] cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
@@ -672,7 +796,9 @@ export function RightContextPanel({ isDrawer = false }: RightContextPanelProps) 
               )}
             </div>
 
-            <GranularAccessPanel />
+            <div className="border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px] text-[var(--text-secondary)]">
+              Full Control is active for this desktop workspace. Immutable baseline safety guards (sensitive secrets, `.git/*`, `.aws/*`, destructive wipes, and workspace boundaries) remain enforced in the backend.
+            </div>
 
             {isTauriRuntime() && (
               <div className="rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--glass-bg-card)] p-2.5 space-y-1.5">

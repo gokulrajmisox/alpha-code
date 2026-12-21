@@ -2083,3 +2083,14 @@ export interface SwarmOrchestratorRun {
 }
 
 export type InspectorTab = "todos" | "tools" | "diff" | "swarm" | "context" | "side_panel";
+
+export interface PerChatModelSelection {
+  provider: string;
+  model: string;
+  api_method: string;
+  detail: string;
+  alpha_swarm: boolean;
+  context_window: number | null;
+  capabilities: string[];
+  updated_at: string;
+}

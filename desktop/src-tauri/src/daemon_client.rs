@@ -557,6 +557,8 @@ pub struct DaemonClientManager {
     event_cb: Mutex<Option<EventCallback>>,
     last_error: Mutex<Option<String>>,
     reconnect_attempts: AtomicU64,
+    last_drop_log_ms: AtomicU64,
+    backoff_until_ms: AtomicU64,
 }
 
 impl Default for DaemonClientManager {
@@ -566,6 +568,8 @@ impl Default for DaemonClientManager {
             event_cb: Mutex::new(None),
             last_error: Mutex::new(None),
             reconnect_attempts: AtomicU64::new(0),
+            last_drop_log_ms: AtomicU64::new(0),
+            backoff_until_ms: AtomicU64::new(0),
         }
     }
 }
@@ -588,7 +592,9 @@ impl DaemonClientManager {
         alpha_home: &Path,
         force_reconnect: bool,
     ) -> Result<DiscoveredDaemonEndpoint, DaemonError> {
+        let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
         if force_reconnect {
+            self.backoff_until_ms.store(0, Ordering::Relaxed);
             self.disconnect().await;
         } else {
             let guard = self.conn.lock().await;
@@ -596,6 +602,15 @@ impl DaemonClientManager {
                 if active.is_alive() {
                     return Ok(active.endpoint.clone());
                 }
+            }
+            drop(guard);
+            let wait_until = self.backoff_until_ms.load(Ordering::Relaxed);
+            if wait_until > now_ms {
+                let err = DaemonError::new(
+                    "daemon_offline",
+                    "Waiting before retrying daemon connection.",
+                );
+                return Err(err);
             }
         }
 
@@ -696,7 +711,14 @@ impl DaemonClientManager {
                 Err(e) if !retried && matches!(e.kind.as_str(), "daemon_offline" | "pipe_unavailable") => {
                     retried = true;
                     self.disconnect().await;
-                    log_event("WARN", &format!("Daemon pipe dropped ({}); attempting reconnect", e.message));
+                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                    let prev_log = self.last_drop_log_ms.load(Ordering::Relaxed);
+                    // Back off aggressively so closed control sockets never spin at 30+ reconnects/sec
+                    self.backoff_until_ms.store(now_ms + 3000, Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_log) > 10_000 {
+                        self.last_drop_log_ms.store(now_ms, Ordering::Relaxed);
+                        log_event("WARN", &format!("Daemon pipe dropped ({}); backing off 3s before reconnect", e.message));
+                    }
                 }
                 Err(e) => {
                     *self.last_error.lock().await = Some(e.message.clone());

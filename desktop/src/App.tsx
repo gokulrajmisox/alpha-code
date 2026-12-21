@@ -1,7 +1,9 @@
 import { useEffect, useState } from "react";
+import { DesktopCompanionApp } from "./components/companion/DesktopCompanionApp";
 import { FloatingCommandBar } from "./components/shell/FloatingCommandBar";
 import { ConfirmDialog, ToastViewport } from "./components/shell/Overlays";
 import { useAppStore } from "./lib/app-store";
+import { ChatModelProvider } from "./lib/chat-model-store";
 import { LayoutProvider } from "./lib/layout-store";
 import { PermissionsProvider } from "./lib/permissions-store";
 import { CommandPalette } from "./workspace/CommandPalette";
@@ -13,12 +15,18 @@ export default function App() {
   const [standaloneBar, setStandaloneBar] = useState(
     () => typeof window !== "undefined" && window.location.hash === "#command-bar"
   );
+  const [standaloneCompanion, setStandaloneCompanion] = useState(
+    () => typeof window !== "undefined" && window.location.hash === "#companion"
+  );
 
   useEffect(() => {
     const sync = () => {
-      const isBar = window.location.hash === "#command-bar";
+      const hash = window.location.hash;
+      const isBar = hash === "#command-bar";
+      const isComp = hash === "#companion";
       setStandaloneBar(isBar);
-      if (isBar) {
+      setStandaloneCompanion(isComp);
+      if (isBar || isComp) {
         document.documentElement.setAttribute("data-standalone-window", "true");
       } else {
         document.documentElement.removeAttribute("data-standalone-window");
@@ -33,20 +41,26 @@ export default function App() {
     return <FloatingCommandBar standalone defaultModel={settings?.default_model} />;
   }
 
+  if (standaloneCompanion) {
+    return <DesktopCompanionApp standalone defaultModel={settings?.default_model} />;
+  }
+
   return (
     <PermissionsProvider>
-      <LayoutProvider>
-        <WorkspaceShell />
-        <CommandPalette />
-        <SettingsModal />
-        <FloatingCommandBar
-          open={commandBarOpen}
-          onClose={() => setCommandBarOpen(false)}
-          defaultModel={settings?.default_model}
-        />
-        <ConfirmDialog />
-        <ToastViewport />
-      </LayoutProvider>
+      <ChatModelProvider>
+        <LayoutProvider>
+          <WorkspaceShell />
+          <CommandPalette />
+          <SettingsModal />
+          <FloatingCommandBar
+            open={commandBarOpen}
+            onClose={() => setCommandBarOpen(false)}
+            defaultModel={settings?.default_model}
+          />
+          <ConfirmDialog />
+          <ToastViewport />
+        </LayoutProvider>
+      </ChatModelProvider>
     </PermissionsProvider>
   );
 }

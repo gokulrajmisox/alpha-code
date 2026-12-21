@@ -10,7 +10,7 @@ use crate::slash_commands::{execute_slash_command, list_all_slash_commands, Slas
 use crate::tui_parity::{
     create_workspace_dir_safe, delete_workspace_file_safe, discover_skills, export_config_bundle,
     get_git_diff_snapshot, git_checkout_branch_safe, git_commit_safe, git_list_branches,
-    git_list_worktrees, git_stage_paths, import_config_bundle, patch_alpha_config,
+    git_list_worktrees, git_revert_file_safe, git_stage_paths, import_config_bundle, patch_alpha_config,
     read_alpha_config, save_custom_skill, search_workspace_files_safe, write_workspace_file_safe,
     AlphaConfigSnapshot, ConfigPatchEntry, DiscoveredSkill, GitBranchList, GitDiffSnapshot,
     GitWorktreeEntry, WorkspaceSearchHit,
@@ -786,10 +786,30 @@ pub async fn daemon_set_route(
     api_method: String,
     detail: Option<String>,
 ) -> Result<Value, String> {
+    let raw_model = model.trim();
+    if raw_model.is_empty() {
+        return Err("Model identifier cannot be empty.".to_string());
+    }
+    // Strip redundant `<provider>:` prefix matching target provider (never cross-rewriting providers).
+    let norm_prov = provider_label.trim().to_ascii_lowercase();
+    let cleaned_model = if norm_prov.contains("copilot") {
+        raw_model.strip_prefix("copilot:").unwrap_or(raw_model).trim()
+    } else if norm_prov.contains("openai") || norm_prov.contains("chatgpt") {
+        raw_model.strip_prefix("openai:").unwrap_or(raw_model).trim()
+    } else if norm_prov.contains("antigravity") || norm_prov == "agy" {
+        raw_model.strip_prefix("antigravity:").unwrap_or(raw_model).trim()
+    } else {
+        raw_model
+    };
+    let effective_method = if api_method.trim().is_empty() || api_method.eq_ignore_ascii_case("current") {
+        provider_label.trim().to_string()
+    } else {
+        api_method.trim().to_string()
+    };
     let selection = json!({
-        "model": model,
-        "runtime_key": runtime_key_json(&api_method, &provider_label),
-        "api_method": api_method,
+        "model": cleaned_model,
+        "runtime_key": runtime_key_json(&effective_method, &provider_label),
+        "api_method": effective_method,
         "provider_label": provider_label,
         "detail": detail.unwrap_or_default(),
     });
@@ -1545,6 +1565,85 @@ pub fn git_stage_files(
 ) -> Result<(), String> {
     let root = require_project_root(&project_id)?;
     git_stage_paths(&root, &paths, unstage.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn git_revert_file(
+    project_id: String,
+    relative_path: String,
+) -> Result<String, String> {
+    let root = require_project_root(&project_id)?;
+    git_revert_file_safe(&root, &relative_path)
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct PerChatModelSelection {
+    pub provider: String,
+    pub model: String,
+    #[serde(default)]
+    pub api_method: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub alpha_swarm: bool,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+fn chat_models_file_path() -> PathBuf {
+    alpha_home().join("desktop-chat-models.json")
+}
+
+fn load_chat_models_map() -> std::collections::BTreeMap<String, PerChatModelSelection> {
+    let path = chat_models_file_path();
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return std::collections::BTreeMap::new();
+    };
+    serde_json::from_str(crate::mcp_config::strip_utf8_bom(&raw)).unwrap_or_default()
+}
+
+/// Return all persisted per-chat model selections keyed by conversation/session ID.
+#[tauri::command]
+pub fn get_chat_models() -> std::collections::BTreeMap<String, PerChatModelSelection> {
+    load_chat_models_map()
+}
+
+/// Persist model selection for a SINGLE conversation/session ID.
+/// Never touches global settings, TUI config, or any other conversation.
+#[tauri::command]
+pub fn set_chat_model(
+    chat_id: String,
+    selection: PerChatModelSelection,
+) -> Result<PerChatModelSelection, String> {
+    let key = chat_id.trim();
+    if key.is_empty() {
+        return Err("Chat ID cannot be empty.".to_string());
+    }
+    let mut map = load_chat_models_map();
+    let mut entry = selection;
+    if entry.updated_at.trim().is_empty() {
+        entry.updated_at = chrono::Utc::now().to_rfc3339();
+    }
+    map.insert(key.to_string(), entry.clone());
+    crate::mcp_config::write_json_atomic(&chat_models_file_path(), &map)?;
+    Ok(entry)
+}
+
+#[tauri::command]
+pub fn remove_chat_model(chat_id: String) -> Result<(), String> {
+    let key = chat_id.trim();
+    if key.is_empty() {
+        return Ok(());
+    }
+    let mut map = load_chat_models_map();
+    if map.remove(key).is_some() {
+        crate::mcp_config::write_json_atomic(&chat_models_file_path(), &map)?;
+    }
+    Ok(())
 }
 
 #[tauri::command]

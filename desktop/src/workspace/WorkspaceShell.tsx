@@ -5,7 +5,6 @@ import { AlphaVisionWorkspace } from "../components/vision/AlphaVisionWorkspace"
 import { useAppStore } from "../lib/app-store";
 import { useDaemonStore } from "../lib/daemon-store";
 import { useLayout } from "../lib/layout-store";
-import { ArchitecturalGridBackdrop } from "./ArchitecturalGridBackdrop";
 import { LeftWorkspaceRail } from "./LeftWorkspaceRail";
 import { MainWorkspace } from "./MainWorkspace";
 import { AgentsWorkspace } from "./modes/AgentsWorkspace";
@@ -13,7 +12,6 @@ import { ProjectWorkspace } from "./modes/ProjectWorkspace";
 import { WorkflowWorkspace } from "./modes/WorkflowWorkspace";
 import { RightContextPanel } from "./RightContextPanel";
 import { SessionHeader } from "./SessionHeader";
-import { PermissionApprovalBanner } from "./PermissionApprovalBanner";
 
 export function WorkspaceShell() {
   const { setCommandPaletteOpen, createNewChat, activeProjectId } = useAppStore();
@@ -32,7 +30,6 @@ export function WorkspaceShell() {
     toggleLeftCollapsed,
     toggleRightCollapsed,
     setRightCollapsed,
-    openRightTab,
     openSettings,
     closeSettings,
     settingsOpen,
@@ -53,12 +50,7 @@ export function WorkspaceShell() {
   const rightAsDrawer = viewportWidth < 1140;
   const leftAsDrawer = viewportWidth < 900;
 
-  // Contextually reveal the right inspector only when approval/input is required.
-  useEffect(() => {
-    if (daemon.pendingStdin) {
-      openRightTab("permissions");
-    }
-  }, [daemon.pendingStdin, openRightTab]);
+  // Optional right panel stays hidden by default until user opens a file, diff, or panel toggle.
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -178,8 +170,6 @@ export function WorkspaceShell() {
 
   return (
     <div className="swiss-canvas relative h-screen w-screen overflow-hidden">
-      <ArchitecturalGridBackdrop />
-
       <div
         className="relative z-10 grid h-full w-full min-w-0"
         style={{ gridTemplateColumns: gridColumns }}
@@ -201,7 +191,6 @@ export function WorkspaceShell() {
             compactNav={leftAsDrawer}
             onOpenMobileSidebar={() => setMobileSidebarOpen(true)}
           />
-          <PermissionApprovalBanner />
 
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
             {workspaceMode === "chat" && <MainWorkspace />}

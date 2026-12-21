@@ -1,110 +1,30 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "framer-motion";
 import {
   AlertTriangle,
   ArrowUpRight,
-  Bot,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleDashed,
   GitFork,
   Loader2,
   Minimize2,
   RotateCcw,
-  ShieldAlert,
-  Terminal,
   Undo2,
-  User,
-  Wrench,
 } from "lucide-react";
-import { CodeBlock } from "../components/chat/CodeBlock";
+import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { useAppStore } from "../lib/app-store";
+import { DRAFT_CHAT_KEY, useChatModels } from "../lib/chat-model-store";
 import { useDaemonStore } from "../lib/daemon-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout } from "../lib/layout-store";
 import { usePermissions } from "../lib/permissions-store";
-import type { DaemonToolCard } from "../lib/types";
+import type { DaemonToolCard, GitDiffSnapshot } from "../lib/types";
 import { cn } from "../lib/utils";
-import { ExecutionArcade } from "./arcade/ExecutionArcade";
 import { CompactSwarmInspector } from "./CompactSwarmInspector";
+import { ExecutionActivity } from "./ExecutionActivity";
+import { FileChangesSummary } from "./FileChangesSummary";
 import { PromptComposer } from "./PromptComposer";
-
-function renderMarkdownBlocks(content: string) {
-  const parts = content.split(/(```[\s\S]*?```)/g);
-  return parts.map((part, i) => {
-    if (part.startsWith("```") && part.endsWith("```")) {
-      const inner = part.slice(3, -3);
-      const newlineIdx = inner.indexOf("\n");
-      const lang = newlineIdx >= 0 ? inner.slice(0, newlineIdx).trim() : "";
-      const code = newlineIdx >= 0 ? inner.slice(newlineIdx + 1) : inner;
-      return <CodeBlock key={i} code={code} language={lang || "text"} />;
-    }
-    return (
-      <div key={i} className="whitespace-pre-wrap break-words text-[14px] leading-[1.65]">
-        {part}
-      </div>
-    );
-  });
-}
-
-function ToolCallInline({ tool }: { tool: DaemonToolCard }) {
-  const [open, setOpen] = useState(tool.status === "error");
-  return (
-    <div className="my-2 border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          {tool.status === "running" || tool.status === "starting" ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-          ) : tool.status === "error" ? (
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--error)]" />
-          ) : (
-            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-          )}
-          <Wrench className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" />
-          <span className="truncate font-mono text-[11.5px] font-semibold text-[var(--text-primary)]">
-            {tool.name}
-          </span>
-        </div>
-        {open ? (
-          <ChevronDown className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-        )}
-      </button>
-      {open && (
-        <div className="space-y-2 border-t border-[var(--border-subtle)] px-3 py-2.5 font-mono text-[11px]">
-          {tool.input && (
-            <div>
-              <div className="mb-1 type-eyebrow">Input</div>
-              <pre className="max-h-40 overflow-auto border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 text-[var(--text-primary)]">
-                {tool.input}
-              </pre>
-            </div>
-          )}
-          {(tool.output || tool.error) && (
-            <div>
-              <div className="mb-1 type-eyebrow">{tool.error ? "Error" : "Output"}</div>
-              <pre
-                className={cn(
-                  "max-h-48 overflow-auto border border-[var(--border-subtle)] p-2",
-                  tool.error
-                    ? "bg-[var(--bg-surface)] text-[var(--error)]"
-                    : "bg-[var(--bg-surface)] text-[var(--text-primary)]"
-                )}
-              >
-                {tool.error || tool.output}
-              </pre>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
 
 interface QuickActionDef {
   id: string;
@@ -112,7 +32,7 @@ interface QuickActionDef {
   title: string;
   subtitle: string;
   prompt: string;
-  openTab?: "diffs" | "permissions" | "tools";
+  openTab?: "diffs" | "code" | "timeline";
 }
 
 const SUGGESTIONS: QuickActionDef[] = [
@@ -137,9 +57,123 @@ const SUGGESTIONS: QuickActionDef[] = [
     title: "Explore tools",
     subtitle: "List active tools, skills, and slash commands.",
     prompt: "/help",
-    openTab: "tools",
+    openTab: "timeline",
   },
 ];
+
+function formatElapsed(startMs: number, nowMs: number): string {
+  const sec = Math.max(1, Math.round((nowMs - startMs) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m ${s}s`;
+}
+
+function formatMessageTime(ts?: string): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (!Number.isFinite(d.getTime())) return "";
+  return d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+}
+
+interface ParsedProviderError {
+  headline: string;
+  hint: string;
+  raw: string;
+}
+
+function parseProviderError(raw: string): ParsedProviderError {
+  const text = raw.trim();
+  const lower = text.toLowerCase();
+
+  if (lower.includes("model_not_supported") || lower.includes("model not supported")) {
+    const isCopilot = lower.includes("copilot");
+    return {
+      headline: isCopilot
+        ? "Model not supported by GitHub Copilot"
+        : "Selected model is not supported by this provider",
+      hint: isCopilot
+        ? "GitHub Copilot requires its own dot-separated catalog model IDs (e.g. claude-sonnet-4.6, gpt-5.4). Pick a compatible model in the prompt bar below."
+        : "Choose a model supported by the active provider in the prompt bar below and try again.",
+      raw: text,
+    };
+  }
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("invalid api key")) {
+    return {
+      headline: "Authentication required",
+      hint: "Sign in or update credentials for this provider in Settings → Models & CLI.",
+      raw: text,
+    };
+  }
+  if (lower.includes("429") || lower.includes("rate limit")) {
+    return {
+      headline: "Provider rate limit reached",
+      hint: "Wait a moment and retry, or switch this chat to another connected model.",
+      raw: text,
+    };
+  }
+  if (lower.includes("404") && lower.includes("model")) {
+    return {
+      headline: "Model not found on provider",
+      hint: "Refresh the model catalog or choose an available model in the prompt bar below.",
+      raw: text,
+    };
+  }
+
+  // Strip raw JSON envelope from headline when present
+  const jsonStart = text.indexOf("{");
+  const cleanPrefix = jsonStart > 0 ? text.slice(0, jsonStart).replace(/:\s*$/, "").trim() : text;
+  let innerMsg = "";
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(text.slice(jsonStart));
+      innerMsg =
+        parsed?.error?.message ||
+        (typeof parsed?.error === "string" ? parsed.error : "") ||
+        parsed?.message ||
+        "";
+    } catch {
+      innerMsg = "";
+    }
+  }
+  return {
+    headline: cleanPrefix.slice(0, 140) || "Request failed",
+    hint: innerMsg || "Inspect technical details below or switch to another model in the prompt bar.",
+    raw: text,
+  };
+}
+
+function ProviderErrorCard({ error }: { error: string }) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const parsed = useMemo(() => parseProviderError(error), [error]);
+
+  return (
+    <div className="border border-[var(--error)]/60 bg-[var(--bg-surface)] px-4 py-3 text-[12.5px]">
+      <div className="flex items-start gap-2.5">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--error)]" />
+        <div className="min-w-0 flex-1 space-y-1">
+          <div className="font-semibold text-[var(--text-primary)]">{parsed.headline}</div>
+          <div className="text-[12px] leading-[1.5] text-[var(--text-secondary)]">
+            {parsed.hint}
+          </div>
+          <button
+            type="button"
+            onClick={() => setDetailsOpen((v) => !v)}
+            className="inline-flex items-center gap-1 pt-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            {detailsOpen ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+            Technical details
+          </button>
+          {detailsOpen && (
+            <pre className="mt-1.5 max-h-36 overflow-auto border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2 font-mono text-[10.5px] text-[var(--text-primary)] whitespace-pre-wrap break-all">
+              {parsed.raw}
+            </pre>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function MainWorkspace() {
   const {
@@ -155,12 +189,19 @@ export function MainWorkspace() {
     pushToast,
     loadConversationMessages,
   } = useAppStore();
+  const chatModels = useChatModels();
   const daemon = useDaemonStore();
   const perms = usePermissions();
-  const { openRightTab } = useLayout();
+  const { openRightTab, openFileInEditor, openFileDiff } = useLayout();
   const reduced = useReducedMotion();
 
-  const [stdinReply, setStdinReply] = useState("");
+  const [gitSnap, setGitSnap] = useState<GitDiffSnapshot | null>(null);
+  const [compacting, setCompacting] = useState(false);
+  const [compactedNotice, setCompactedNotice] = useState(false);
+  const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
+  const [lastElapsedLabel, setLastElapsedLabel] = useState<string | undefined>(undefined);
+  const [nowTick, setNowTick] = useState(() => Date.now());
+  const [routeError, setRouteError] = useState<string | null>(null);
   const endRef = useRef<HTMLDivElement | null>(null);
 
   const activeProject = useMemo(
@@ -169,6 +210,12 @@ export function MainWorkspace() {
   );
 
   const usingDaemon = Boolean(daemon.activeDaemonSessionId);
+  const currentChatKey = usingDaemon
+    ? `daemon:${daemon.activeDaemonSessionId}`
+    : activeConversationId
+      ? `local:${activeConversationId}`
+      : DRAFT_CHAT_KEY;
+  const activeChatModel = chatModels.getChatModel(currentChatKey);
 
   const isRunning = usingDaemon
     ? Boolean(daemon.snapshot?.is_processing)
@@ -179,6 +226,38 @@ export function MainWorkspace() {
           )
       );
 
+  useEffect(() => {
+    if (isRunning && runStartedAt === null) {
+      setRunStartedAt(Date.now());
+    } else if (!isRunning && runStartedAt !== null) {
+      setLastElapsedLabel(formatElapsed(runStartedAt, Date.now()));
+      setRunStartedAt(null);
+    }
+  }, [isRunning, runStartedAt]);
+
+  useEffect(() => {
+    if (!isRunning) return;
+    const id = window.setInterval(() => setNowTick(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [isRunning]);
+
+  const refreshGitChanges = useCallback(async () => {
+    if (!isTauriRuntime() || !activeProjectId) {
+      setGitSnap(null);
+      return;
+    }
+    try {
+      const snap = await alphaIpc.getWorkspaceGitDiff(activeProjectId, null, false);
+      setGitSnap(snap);
+    } catch {
+      setGitSnap(null);
+    }
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    void refreshGitChanges();
+  }, [refreshGitChanges, isRunning]);
+
   const displayMessages = useMemo(() => {
     if (usingDaemon) return daemon.messages;
     return activeMessages.map((m) => ({
@@ -188,6 +267,8 @@ export function MainWorkspace() {
         | "assistant"
         | "system",
       content: m.content,
+      reasoning: undefined as string | undefined,
+      reasoningDone: true,
       timestamp: m.created_at,
       tools: undefined as DaemonToolCard[] | undefined,
     }));
@@ -197,7 +278,74 @@ export function MainWorkspace() {
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [displayMessages.length, activeExecution?.output_text, isRunning]);
 
+  const handleRevertFile = async (relativePath: string) => {
+    if (!activeProjectId || !isTauriRuntime()) return;
+    try {
+      const msg = await alphaIpc.gitRevertFile(activeProjectId, relativePath);
+      pushToast({ tone: "success", title: "File reverted", description: msg });
+      await refreshGitChanges();
+    } catch (err) {
+      pushToast({ tone: "error", title: "Revert failed", description: String(err) });
+    }
+  };
+
+  const handleCompact = async () => {
+    setCompacting(true);
+    setCompactedNotice(false);
+    try {
+      await daemon.compactActive();
+      setCompactedNotice(true);
+      window.setTimeout(() => setCompactedNotice(false), 6000);
+    } finally {
+      setCompacting(false);
+    }
+  };
+
+  /**
+   * Ensure the daemon session is strictly aligned with THIS chat's saved provider+model.
+   * Returns false (never silently switching to another provider/model!) if route sync fails.
+   */
+  const applyChatRouteBeforeSend = async (sessionKey: string): Promise<boolean> => {
+    const sel = chatModels.getChatModel(sessionKey) ?? activeChatModel;
+    if (!sel || sel.alpha_swarm || !sel.model) return true;
+
+    const currentModel = (daemon.snapshot?.model || "").trim().toLowerCase();
+    const currentProvider = (daemon.snapshot?.provider || "").trim().toLowerCase();
+    if (
+      currentModel === sel.model.trim().toLowerCase() &&
+      (!sel.provider || currentProvider.includes(sel.provider.trim().toLowerCase()))
+    ) {
+      return true;
+    }
+
+    const effectiveMethod =
+      sel.api_method && sel.api_method !== "current" && sel.api_method !== "orchestrator"
+        ? sel.api_method
+        : sel.provider;
+
+    const res =
+      effectiveMethod && sel.provider && sel.provider !== "daemon"
+        ? await daemon.setRoute({
+            model: sel.model,
+            providerLabel: sel.provider,
+            apiMethod: effectiveMethod,
+            detail: sel.detail,
+          })
+        : await daemon.setModel(sel.model);
+
+    if (!res.ok) {
+      setRouteError(
+        res.error ||
+          `Could not route this chat to ${sel.provider} / ${sel.model}. Pick a supported model in the prompt bar.`
+      );
+      return false;
+    }
+    setRouteError(null);
+    return true;
+  };
+
   const handleStartPrompt = async (trimmed: string, attachments?: string[]) => {
+    setRouteError(null);
     if (!isTauriRuntime()) {
       pushToast({
         tone: "info",
@@ -221,9 +369,8 @@ export function MainWorkspace() {
       }
     }
 
-    // When Alpha Swarm (Orchestrator) is selected in the Chat model selector,
-    // coordinate connected CLI agents under the inherited permission policy.
-    if (perms.alphaSwarmSelected) {
+    const wantsSwarm = Boolean(activeChatModel?.alpha_swarm ?? perms.alphaSwarmSelected);
+    if (wantsSwarm) {
       const sid = daemon.activeDaemonSessionId || activeConversationId || "default";
       try {
         await perms.startSwarmRun({
@@ -236,7 +383,7 @@ export function MainWorkspace() {
         pushToast({
           tone: "success",
           title: "Alpha Swarm started",
-          description: `Coordinating connected agents under '${perms.effectivePolicy.preset.replace(/_/g, " ")}' policy.`,
+          description: "Coordinating connected agents for this chat.",
         });
       } catch (err) {
         pushToast({
@@ -249,6 +396,8 @@ export function MainWorkspace() {
     }
 
     if (daemon.activeDaemonSessionId) {
+      const routeOk = await applyChatRouteBeforeSend(`daemon:${daemon.activeDaemonSessionId}`);
+      if (!routeOk) return;
       if (daemon.snapshot?.is_processing) {
         await daemon.softInterrupt(trimmed);
       } else {
@@ -260,14 +409,17 @@ export function MainWorkspace() {
       return;
     }
 
-    // Always try attaching to the shared `alpha serve` TUI engine first so
-    // ChatGPT CLI (`openai` OAuth) and Antigravity CLI (`agy` ACP) run
-    // identically in the normal Desktop GUI.
+    const draftModel = chatModels.getChatModel(DRAFT_CHAT_KEY);
     const attachedId = await daemon.attachSession({
       workingDir: activeProject?.path ?? null,
       autoStart: true,
     });
     if (attachedId) {
+      if (draftModel) {
+        await chatModels.bindDraftToChat(`daemon:${attachedId}`, draftModel);
+      }
+      const routeOk = await applyChatRouteBeforeSend(`daemon:${attachedId}`);
+      if (!routeOk) return;
       await daemon.sendDaemonMessage({
         content: trimmed,
         workingDir: activeProject?.path ?? null,
@@ -278,23 +430,33 @@ export function MainWorkspace() {
     try {
       let convId = activeConversationId;
       if (!convId) {
-        const created = await createNewChat({ projectId: activeProjectId });
+        const chosenProvider = draftModel?.provider || settings?.default_provider || null;
+        const chosenModel = draftModel?.model || settings?.default_model || null;
+        const created = await createNewChat({
+          projectId: activeProjectId,
+          providerId: chosenProvider,
+          modelId: chosenModel,
+        });
         if (!created) return;
         convId = created.id;
+        if (draftModel) {
+          await chatModels.bindDraftToChat(`local:${convId}`, draftModel);
+        }
       }
+      const perChat = chatModels.getChatModel(`local:${convId}`) ?? draftModel;
       const rec = await alphaIpc.startExecution({
         session_id: convId,
         prompt: trimmed,
         project_id: activeProjectId,
-        provider_id: settings?.default_provider || null,
-        model: settings?.default_model || null,
+        provider_id: perChat?.provider || settings?.default_provider || null,
+        model: perChat?.model || settings?.default_model || null,
         mode: "chat",
         attachments,
       });
       upsertExecution(rec);
       await loadConversationMessages(convId);
     } catch (err) {
-      pushToast({ tone: "error", title: "Execution failed", description: String(err) });
+      setRouteError(String(err));
     }
   };
 
@@ -310,6 +472,7 @@ export function MainWorkspace() {
   };
 
   const handleStop = async () => {
+    void alphaIpc.terminalStopAll().catch(() => {});
     if (usingDaemon) {
       await daemon.cancelGeneration();
       return;
@@ -324,141 +487,88 @@ export function MainWorkspace() {
     }
   };
 
-  return (
-    <main className="relative z-10 flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      {/* Live approval / stdin prompt banner */}
-      {daemon.pendingStdin && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--warning)] bg-[var(--bg-surface)] px-5 py-2.5">
-          <div className="flex min-w-0 items-center gap-2 text-[12.5px] text-[var(--text-primary)]">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-[var(--warning)]" />
-            <span className="truncate font-medium">
-              {daemon.pendingStdin.prompt || "Alpha Engine requests confirmation"}
-            </span>
-          </div>
-          <div className="flex items-center gap-2">
-            <input
-              value={stdinReply}
-              onChange={(e) => setStdinReply(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") {
-                  void daemon.submitStdin(stdinReply || "y");
-                  setStdinReply("");
-                }
-              }}
-              placeholder="Reply (y/n)…"
-              className="swiss-input h-7 w-40 px-2 text-[12px]"
-            />
-            <button
-              type="button"
-              onClick={() => {
-                void daemon.submitStdin(stdinReply || "y");
-                setStdinReply("");
-              }}
-              className="btn-primary btn-sm"
-            >
-              Send
-            </button>
-            <button
-              type="button"
-              onClick={() => openRightTab("permissions")}
-              className="btn-secondary btn-sm"
-            >
-              Inspect
-            </button>
-          </div>
-        </div>
-      )}
+  const changedCount = gitSnap?.files?.length ?? 0;
+  const visibleError = routeError || daemon.lastError;
 
-      {/* Central Editorial Stage or Conversation Thread */}
-      <div className="flex-1 overflow-y-auto overflow-x-hidden px-6 py-6 md:px-12">
+  return (
+    <main className="relative z-10 flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Focused Continuous Conversation Stream */}
+      <div className="flex-1 overflow-y-auto overflow-x-hidden px-5 py-6 md:px-10">
         {perms.swarmRuns.length > 0 && (
-          <div className="mx-auto mb-4 max-w-[820px] space-y-2.5">
+          <div className="mx-auto mb-5 max-w-[780px] space-y-2.5">
             {perms.swarmRuns.slice(0, 2).map((run) => (
               <CompactSwarmInspector
                 key={run.run_id}
                 run={run}
                 onCancel={(id) => void perms.cancelSwarmRun(id)}
-                onOpenAccess={() => openRightTab("permissions")}
+                onOpenAccess={() => openRightTab("timeline")}
               />
             ))}
           </div>
         )}
+
         {displayMessages.length === 0 && !isRunning && perms.swarmRuns.length === 0 ? (
           <motion.div
-            initial={reduced ? false : { opacity: 0, y: 10 }}
+            initial={reduced ? false : { opacity: 0, y: 8 }}
             animate={{ opacity: 1, y: 0 }}
-            transition={{ duration: 0.22, ease: [0.2, 0.8, 0.2, 1] }}
-            className="relative mx-auto flex min-h-full max-w-[960px] flex-col justify-center py-6"
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            className="mx-auto flex min-h-full max-w-[780px] flex-col justify-center py-8"
           >
-            {/* Subtle oversized architectural ALPHA watermark */}
-            <div
-              aria-hidden="true"
-              className="alpha-watermark pointer-events-none select-none mb-2"
-            >
-              ALPHA
-            </div>
+            <h1 className="type-display text-[clamp(30px,3.6vw,44px)] tracking-[-0.035em]">
+              What are we <span className="text-[var(--accent)]">building?</span>
+            </h1>
+            <p className="mt-2 max-w-[52ch] text-[14px] leading-[1.6] text-[var(--text-secondary)]">
+              Ask a question, edit files, run commands, or switch models per chat directly from the prompt bar below.
+            </p>
 
-            {/* Asymmetric TEAM TDA-inspired editorial composition */}
-            <div className="grid grid-cols-1 items-end gap-6 pb-10 md:grid-cols-12">
-              <div className="md:col-span-8">
-                <h1 className="type-editorial-display">
-                  What are we
-                  <br />
-                  <span className="text-[var(--accent)]">building?</span>
-                </h1>
-              </div>
-              <div className="md:col-span-4 md:pb-2">
-                <p className="max-w-[28ch] text-[14px] leading-[1.55] text-[var(--text-secondary)]">
-                  One workspace. Every Alpha capability.
-                </p>
-              </div>
-            </div>
-
-            {/* Maximum three contextual suggestions on clean architectural grid */}
-            <div className="grid grid-cols-1 border-t border-[var(--border-subtle)] sm:grid-cols-3">
-              {SUGGESTIONS.map((action, idx) => (
+            <div className="mt-8 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              {SUGGESTIONS.map((action) => (
                 <button
                   key={action.id}
                   type="button"
                   onClick={() => void handleQuickAction(action)}
-                  className={cn(
-                    "group flex flex-col justify-between gap-4 py-5 pr-5 text-left transition-colors hover:bg-[var(--bg-surface)]/80 cursor-pointer",
-                    idx > 0 && "border-t border-[var(--border-subtle)] sm:border-t-0 sm:border-l sm:pl-5"
-                  )}
+                  className="group flex flex-col justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-mono text-[11px] font-semibold text-[var(--text-secondary)]">
+                    <span className="font-mono text-[10.5px] font-semibold text-[var(--text-secondary)]">
                       {action.index}
                     </span>
-                    <ArrowUpRight className="h-4 w-4 text-[var(--text-secondary)] transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[var(--accent)]" />
+                    <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-secondary)] transition-transform duration-150 group-hover:-translate-y-0.5 group-hover:translate-x-0.5 group-hover:text-[var(--accent)]" />
                   </div>
                   <div>
-                    <div className="text-[14px] font-semibold tracking-[-0.015em] text-[var(--text-primary)] group-hover:text-[var(--accent)]">
+                    <div className="text-[13.5px] font-semibold text-[var(--text-primary)] group-hover:text-[var(--accent)]">
                       {action.title}
                     </div>
-                    <div className="mt-1 text-[12.5px] leading-snug text-[var(--text-secondary)]">
+                    <div className="mt-1 text-[12px] leading-snug text-[var(--text-secondary)]">
                       {action.subtitle}
                     </div>
                   </div>
                 </button>
               ))}
             </div>
+
+            {visibleError && (
+              <div className="mt-6">
+                <ProviderErrorCard error={visibleError} />
+              </div>
+            )}
           </motion.div>
         ) : (
-          <div className="mx-auto max-w-[820px] space-y-5 py-2">
+          <div className="mx-auto max-w-[780px] space-y-5 py-1">
             {usingDaemon && (
-              <div className="flex flex-wrap items-center justify-end gap-1.5 border-b border-[var(--border-subtle)] pb-2.5">
+              <div className="flex flex-wrap items-center justify-end gap-1 border-b border-[var(--border-subtle)] pb-2">
                 <button
                   type="button"
                   onClick={() => void daemon.forkActive()}
-                  className="btn-secondary btn-sm"
+                  className="btn-tertiary btn-sm text-[11.5px]"
                 >
                   <GitFork className="h-3 w-3" /> Fork
                 </button>
                 <button
                   type="button"
-                  onClick={() => void daemon.compactActive()}
-                  className="btn-secondary btn-sm"
+                  disabled={compacting}
+                  onClick={() => void handleCompact()}
+                  className="btn-tertiary btn-sm text-[11.5px]"
                 >
                   <Minimize2 className="h-3 w-3" /> Compact
                 </button>
@@ -466,7 +576,7 @@ export function MainWorkspace() {
                   <button
                     type="button"
                     onClick={() => void daemon.undoRewind()}
-                    className="btn-secondary btn-sm"
+                    className="btn-tertiary btn-sm text-[11.5px]"
                   >
                     <Undo2 className="h-3 w-3" /> Undo Rewind
                   </button>
@@ -474,98 +584,186 @@ export function MainWorkspace() {
               </div>
             )}
 
+            {(compacting || compactedNotice) && (
+              <div className="flex items-center gap-2 border-l-2 border-[var(--accent)] py-1 pl-3 font-mono text-[11.5px] text-[var(--text-secondary)]">
+                <CircleDashed
+                  className={cn(
+                    "h-3.5 w-3.5 shrink-0",
+                    compacting && "animate-spin text-[var(--accent)]"
+                  )}
+                />
+                <span>
+                  {compacting
+                    ? "Compacting conversation context…"
+                    : "Context compacted · Continuing task"}
+                </span>
+              </div>
+            )}
+
             {displayMessages.map((msg, idx) => {
               const isUser = msg.role === "user";
               const isSystem = msg.role === "system";
-              return (
-                <article
-                  key={msg.id}
-                  className={cn(
-                    "group border p-4",
-                    isUser
-                      ? "border-[var(--border-strong)] bg-[var(--bg-surface)]"
-                      : isSystem
-                        ? "border-dashed border-[var(--border-subtle)] bg-transparent font-mono text-[12px]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-                  )}
-                >
-                  <div className="mb-2.5 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
-                    <div className="flex items-center gap-2">
-                      {isUser ? (
-                        <User className="h-3.5 w-3.5 text-[var(--text-primary)]" />
-                      ) : isSystem ? (
-                        <Terminal className="h-3.5 w-3.5 text-[var(--text-secondary)]" />
-                      ) : (
-                        <Bot className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      )}
-                      <span className="type-eyebrow text-[var(--text-primary)]">
-                        {isUser ? "You" : isSystem ? "System" : "Alpha"}
-                      </span>
+              const isLast = idx === displayMessages.length - 1;
+              const timeLabel = formatMessageTime(msg.timestamp);
+
+              if (isUser) {
+                return (
+                  <motion.div
+                    key={msg.id}
+                    initial={reduced ? false : { opacity: 0, y: 5 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
+                    className="group flex flex-col items-end"
+                  >
+                    <div className="max-w-[78%] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text-primary)] whitespace-pre-wrap break-words">
+                      {msg.content}
                     </div>
-                    {usingDaemon && isUser && (
-                      <button
-                        type="button"
-                        onClick={() => void daemon.rewindTo(idx)}
-                        title="Rewind session to this prompt"
-                        className="btn-tertiary btn-sm opacity-0 transition-opacity group-hover:opacity-100"
-                      >
-                        <RotateCcw className="h-3 w-3" /> Rewind
-                      </button>
-                    )}
+                    <div className="mt-1 flex items-center gap-2.5 opacity-0 transition-opacity group-hover:opacity-100">
+                      {timeLabel && (
+                        <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                          {timeLabel}
+                        </span>
+                      )}
+                      {usingDaemon && (
+                        <button
+                          type="button"
+                          onClick={() => void daemon.rewindTo(idx)}
+                          title="Rewind session to this message"
+                          className="inline-flex items-center gap-1 font-mono text-[10.5px] text-[var(--text-secondary)] hover:text-[var(--accent)] cursor-pointer"
+                        >
+                          <RotateCcw className="h-3 w-3" /> Rewind
+                        </button>
+                      )}
+                    </div>
+                  </motion.div>
+                );
+              }
+
+              if (isSystem) {
+                // Render provider/API errors cleanly without dumping raw JSON walls
+                if (/api error|http \d{3}|model_not_supported/i.test(msg.content)) {
+                  return <ProviderErrorCard key={msg.id} error={msg.content} />;
+                }
+                return (
+                  <div
+                    key={msg.id}
+                    className="border-l-2 border-[var(--border-subtle)] pl-3 font-mono text-[11.5px] text-[var(--text-secondary)]"
+                  >
+                    {msg.content}
                   </div>
+                );
+              }
+
+              const hasActivity = Boolean(
+                (msg.tools && msg.tools.length > 0) || (msg.reasoning && msg.reasoning.trim())
+              );
+
+              return (
+                <motion.div
+                  key={msg.id}
+                  initial={reduced ? false : { opacity: 0, y: 5 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.16, ease: [0.22, 1, 0.36, 1] }}
+                  className="max-w-full"
+                >
+                  {hasActivity && (
+                    <ExecutionActivity
+                      reasoning={msg.reasoning}
+                      reasoningDone={msg.reasoningDone}
+                      tools={msg.tools}
+                      isRunning={isRunning && isLast}
+                      elapsedLabel={
+                        isRunning && isLast && runStartedAt
+                          ? formatElapsed(runStartedAt, nowTick)
+                          : isLast
+                            ? lastElapsedLabel
+                            : undefined
+                      }
+                      changedFilesCount={isLast ? changedCount : 0}
+                      onOpenFile={openFileInEditor}
+                      defaultExpanded={isRunning && isLast}
+                    />
+                  )}
 
                   {msg.content && (
-                    <div className="space-y-2 text-[var(--text-primary)]">
-                      {renderMarkdownBlocks(msg.content)}
+                    <div className="text-[var(--text-primary)]">
+                      <MarkdownContent content={msg.content} onOpenFile={openFileInEditor} />
                     </div>
                   )}
-
-                  {msg.tools && msg.tools.length > 0 && (
-                    <div className="mt-3">
-                      {msg.tools.map((t) => (
-                        <ToolCallInline key={t.id} tool={t} />
-                      ))}
-                    </div>
-                  )}
-                </article>
+                </motion.div>
               );
             })}
 
             {!usingDaemon && activeExecution && activeExecution.output_text && isRunning && (
-              <article className="border border-[var(--accent)] bg-[var(--bg-surface)] p-4">
-                <div className="mb-2 flex items-center gap-2 border-b border-[var(--border-subtle)] pb-2">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
-                  <span className="type-eyebrow text-[var(--accent)]">Streaming</span>
-                </div>
+              <div className="max-w-full">
+                <ExecutionActivity
+                  isRunning
+                  elapsedLabel={runStartedAt ? formatElapsed(runStartedAt, nowTick) : undefined}
+                  onOpenFile={openFileInEditor}
+                />
                 <div className="text-[var(--text-primary)]">
-                  {renderMarkdownBlocks(activeExecution.output_text)}
+                  <MarkdownContent
+                    content={activeExecution.output_text}
+                    onOpenFile={openFileInEditor}
+                  />
                 </div>
-              </article>
-            )}
-
-            {isRunning && (
-              <div className="flex items-center gap-2 font-mono text-[11.5px] text-[var(--accent)]">
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                <span>Executing turn…</span>
               </div>
             )}
 
-            {daemon.lastError && (
-              <div className="flex items-start gap-2 border border-[var(--error)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] text-[var(--error)]">
-                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>{daemon.lastError}</span>
-              </div>
+            {isRunning &&
+              !(
+                displayMessages.length > 0 &&
+                displayMessages[displayMessages.length - 1]?.role === "assistant" &&
+                (displayMessages[displayMessages.length - 1]?.tools?.length ||
+                  displayMessages[displayMessages.length - 1]?.reasoning)
+              ) && (
+                <div className="flex items-center gap-2 py-1 text-[12.5px] text-[var(--text-secondary)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
+                  <span>
+                    Working
+                    {runStartedAt ? ` · ${formatElapsed(runStartedAt, nowTick)}` : "…"}
+                  </span>
+                </div>
+              )}
+
+            {!isRunning &&
+              usingDaemon &&
+              displayMessages.length > 0 &&
+              displayMessages[displayMessages.length - 1]?.role === "user" &&
+              !visibleError && (
+                <div className="flex items-center justify-between gap-3 border-l-2 border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
+                  <span>
+                    No response rendered yet for this turn. The provider may still be finishing or did not emit visible output.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void daemon.refreshHistory()}
+                    className="btn-tertiary btn-sm shrink-0 text-[11.5px] text-[var(--accent)]"
+                  >
+                    Refresh
+                  </button>
+                </div>
+              )}
+
+            {changedCount > 0 && (
+              <FileChangesSummary
+                snapshot={gitSnap}
+                onOpenDiff={openFileDiff}
+                onOpenFile={openFileInEditor}
+                onRevertFile={handleRevertFile}
+              />
             )}
+
+            {visibleError && <ProviderErrorCard error={visibleError} />}
 
             <div ref={endRef} />
           </div>
         )}
       </div>
 
-      {/* Bottom Dock: Contextual Mini-Game Arcade (during generation) + Rectangular Prompt Composer */}
-      <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-3.5 md:px-12">
-        <div className="mx-auto max-w-[960px]">
-          <ExecutionArcade isRunning={isRunning} />
+      {/* Anchored Harness Composer */}
+      <div className="shrink-0 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-3 md:px-10">
+        <div className="mx-auto max-w-[780px]">
           <PromptComposer
             isRunning={isRunning}
             onStartPrompt={handleStartPrompt}

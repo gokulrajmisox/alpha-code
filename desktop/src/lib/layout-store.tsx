@@ -8,10 +8,11 @@ export type WorkspaceMode =
   | "project";
 
 export type RightPanelTab =
+  | "code"
+  | "diffs"
   | "timeline"
   | "agents"
   | "workflow"
-  | "diffs"
   | "permissions"
   | "tools"
   | "logs";
@@ -35,6 +36,12 @@ interface LayoutContextValue extends LayoutState {
   settingsTab: DesktopSettingsTab;
   visionDrawerOpen: boolean;
   arcadeManualOpen: boolean;
+  activePreviewFile: string | null;
+  activeDiffFile: string | null;
+  openFileInEditor: (relativePath: string) => void;
+  openFileDiff: (relativePath: string) => void;
+  setActivePreviewFile: (relativePath: string | null) => void;
+  setActiveDiffFile: (relativePath: string | null) => void;
   setLeftWidth: (w: number) => void;
   setRightWidth: (w: number) => void;
   setLeftCollapsed: (v: boolean) => void;
@@ -65,28 +72,29 @@ const VALID_MODES: WorkspaceMode[] = [
 ];
 
 const VALID_RIGHT_TABS: RightPanelTab[] = [
+  "code",
+  "diffs",
   "timeline",
   "agents",
   "workflow",
-  "diffs",
   "permissions",
   "tools",
   "logs",
 ];
 
 const DEFAULT_LAYOUT: LayoutState = {
-  leftWidth: 264,
-  rightWidth: 360,
+  leftWidth: 304,
+  rightWidth: 400,
   leftCollapsed: false,
   rightCollapsed: true,
   swappedSides: false,
   workspaceMode: "chat",
-  rightTab: "timeline",
-  arcadeEnabled: true,
+  rightTab: "code",
+  arcadeEnabled: false,
   arcadeGame: "runner",
 };
 
-const STORAGE_KEY = "alpha-desktop-layout-v4";
+const STORAGE_KEY = "alpha-desktop-layout-v5";
 
 function clamp(n: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, Math.round(n)));
@@ -130,6 +138,22 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<DesktopSettingsTab>("appearance");
   const [arcadeManualOpen, setArcadeManualOpen] = useState(false);
+  const [activePreviewFile, setActivePreviewFile] = useState<string | null>(null);
+  const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
+
+  const openFileInEditor = useCallback((relativePath: string) => {
+    const clean = relativePath.trim().replace(/^[/\\]+/, "").replace(/\\/g, "/");
+    if (!clean) return;
+    setActivePreviewFile(clean);
+    setLayout((prev) => ({ ...prev, rightTab: "code", rightCollapsed: false }));
+  }, []);
+
+  const openFileDiff = useCallback((relativePath: string) => {
+    const clean = relativePath.trim().replace(/^[/\\]+/, "").replace(/\\/g, "/");
+    if (!clean) return;
+    setActiveDiffFile(clean);
+    setLayout((prev) => ({ ...prev, rightTab: "diffs", rightCollapsed: false }));
+  }, []);
 
   useEffect(() => {
     try {
@@ -218,6 +242,12 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       settingsTab,
       visionDrawerOpen,
       arcadeManualOpen,
+      activePreviewFile,
+      activeDiffFile,
+      openFileInEditor,
+      openFileDiff,
+      setActivePreviewFile,
+      setActiveDiffFile,
       setLeftWidth,
       setRightWidth,
       setLeftCollapsed,
@@ -244,6 +274,10 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       settingsTab,
       visionDrawerOpen,
       arcadeManualOpen,
+      activePreviewFile,
+      activeDiffFile,
+      openFileInEditor,
+      openFileDiff,
       setLeftWidth,
       setRightWidth,
       setLeftCollapsed,

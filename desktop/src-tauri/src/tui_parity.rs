@@ -743,6 +743,32 @@ pub fn git_stage_paths(root: &Path, paths: &[String], unstage: bool) -> Result<(
     Ok(())
 }
 
+/// Safely revert a single file inside the workspace root:
+/// - Tracked modified/staged/deleted file: unstage and restore from HEAD.
+/// - Untracked file: remove it safely inside the workspace root.
+pub fn git_revert_file_safe(root: &Path, relative_path: &str) -> Result<String, String> {
+    let target = resolve_safe_workspace_target(root, relative_path)?;
+    let status = run_git(root, &["status", "--porcelain", "--", relative_path])
+        .unwrap_or_default();
+    let trimmed = status.trim_end();
+    if trimmed.is_empty() {
+        return Ok(format!("No uncommitted changes for '{relative_path}'."));
+    }
+    if trimmed.starts_with("??") {
+        if target.is_file() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Failed removing untracked file '{relative_path}': {e}"))?;
+        } else if target.is_dir() {
+            return Err("Refusing to recursively remove an untracked directory.".to_string());
+        }
+        return Ok(format!("Removed untracked file '{relative_path}'."));
+    }
+    // Unstage first if needed, then restore working tree version from HEAD.
+    let _ = run_git(root, &["restore", "--staged", "--", relative_path]);
+    run_git(root, &["checkout", "--", relative_path])?;
+    Ok(format!("Reverted '{relative_path}'."))
+}
+
 pub fn git_commit_safe(root: &Path, message: &str) -> Result<String, String> {
     let trimmed = message.trim();
     if trimmed.is_empty() {

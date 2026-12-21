@@ -305,7 +305,11 @@ fn update_snapshot_from_event(snap: &mut DaemonSessionSnapshot, ev: &DaemonSessi
             if let Some(cm) = p.get("compaction_mode").and_then(Value::as_str) {
                 snap.compaction_mode = Some(cm.to_string());
             }
-            if let Some(busy) = p.get("is_processing").and_then(Value::as_bool) {
+            if let Some(busy) = p
+                .get("is_processing")
+                .or_else(|| p.get("pending_turn"))
+                .and_then(Value::as_bool)
+            {
                 snap.is_processing = busy;
             }
             if let Some(title) = p.get("title").and_then(Value::as_str) {

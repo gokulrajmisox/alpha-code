@@ -27,12 +27,29 @@ const APPROVAL_TIMEOUT_SECS: u64 = 180;
 pub type ApprovalEventCallback = Arc<dyn Fn(PermissionApprovalRequest) + Send + Sync + 'static>;
 pub type PolicyUpdatedCallback = Arc<dyn Fn(String) + Send + Sync + 'static>;
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+/// Desktop workspace defaults to Full Control per user preference while preserving
+/// immutable `FG-P001`..`FG-P008` baseline deny protections at all times.
+fn default_desktop_policy() -> PermissionPolicy {
+    let mut p = PermissionPolicy::default();
+    let _ = p.set_preset(PermissionPreset::FullControl, true);
+    p
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct PersistedPermissionsFile {
-    #[serde(default)]
+    #[serde(default = "default_desktop_policy")]
     global: PermissionPolicy,
     #[serde(default)]
     workspaces: BTreeMap<String, PermissionPolicy>,
+}
+
+impl Default for PersistedPermissionsFile {
+    fn default() -> Self {
+        Self {
+            global: default_desktop_policy(),
+            workspaces: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -788,19 +805,10 @@ fn load_persisted(alpha_home: &Path) -> PersistedPermissionsFile {
     let Ok(raw) = fs::read_to_string(path) else {
         return PersistedPermissionsFile::default();
     };
-    let mut parsed: PersistedPermissionsFile =
+    let parsed: PersistedPermissionsFile =
         serde_json::from_str(strip_utf8_bom(&raw)).unwrap_or_default();
-    // Never silently restore Full Control without explicit confirmation flag.
-    if parsed.global.preset == PermissionPreset::FullControl
-        && !parsed.global.full_control_confirmed
-    {
-        parsed.global = PermissionPolicy::default();
-    }
-    for wp in parsed.workspaces.values_mut() {
-        if wp.preset == PermissionPreset::FullControl && !wp.full_control_confirmed {
-            *wp = PermissionPolicy::default();
-        }
-    }
+    // Always honor explicit user-saved restrictions; default desktop policy is
+    // Full Control with immutable FG-P001..FG-P008 baseline checks still enforced.
     parsed
 }
 
@@ -916,7 +924,8 @@ mod tests {
         let home = temp_home();
         let store = PermissionStore::new(home.clone());
         let init = store.effective_policy(Some("s1"), Some("ws1")).await;
-        assert_eq!(init.preset, PermissionPreset::AskBeforeActions);
+        assert_eq!(init.preset, PermissionPreset::FullControl);
+        assert!(init.full_control_confirmed);
 
         assert!(store
             .set_preset(PermissionScope::Global, None, PermissionPreset::FullControl, false)

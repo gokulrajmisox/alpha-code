@@ -922,7 +922,7 @@ fn set_window_affinity(_win: &tauri::WebviewWindow, _excluded: bool) -> bool {
     false
 }
 
-fn try_exclude_window_from_capture(win: &tauri::WebviewWindow) -> bool {
+pub(crate) fn try_exclude_window_from_capture(win: &tauri::WebviewWindow) -> bool {
     set_window_affinity(win, true)
 }
 

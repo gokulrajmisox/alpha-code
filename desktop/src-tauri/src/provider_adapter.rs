@@ -1430,55 +1430,194 @@ impl ProviderAdapter for GeminiAdapter {
             let mut tool_calls = Vec::new();
             let mut usage = TokenUsageDelta::default();
             let mut raw_finish: Option<String> = None;
-            let mut line_buf = String::new();
+            let mut raw_buf: Vec<u8> = Vec::new();
+            let mut first_chunk_ms: Option<u64> = None;
+            let mut block_reason: Option<String> = None;
+            let mut inline_error: Option<String> = None;
 
-            while let Some(chunk) = next_chunk_cancellable(&mut resp, deadline, cancel).await? {
-                line_buf.push_str(&String::from_utf8_lossy(&chunk));
-                while let Some(nl) = line_buf.find('\n') {
-                    let line = line_buf[..nl].trim_end_matches('\r').to_string();
-                    line_buf.drain(..=nl);
-                    let Some(data) = line.trim().strip_prefix("data:") else { continue };
-                    let Ok(val) = serde_json::from_str::<Value>(data.trim()) else { continue };
-                    if let Some(u) = val.get("usageMetadata") {
-                        usage.input_tokens = u.get("promptTokenCount").and_then(Value::as_u64).unwrap_or(usage.input_tokens);
-                        usage.output_tokens = u.get("candidatesTokenCount").and_then(Value::as_u64).unwrap_or(usage.output_tokens);
+            log_event(
+                "INFO",
+                &format!(
+                    "provider_stream phase=start provider={} model={} protocol=gemini_native",
+                    self.provider_id, model
+                ),
+            );
+
+            let mut handle_json = |val: &Value, on_delta: &DeltaSink| {
+                if let Some(err_obj) = val.get("error") {
+                    let msg = err_obj
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .or_else(|| err_obj.as_str())
+                        .unwrap_or("Unknown Gemini API error");
+                    inline_error = Some(redact_secrets(msg));
+                    return;
+                }
+                if let Some(fb) = val.get("promptFeedback") {
+                    if let Some(br) = fb.get("blockReason").and_then(Value::as_str) {
+                        block_reason = Some(br.to_string());
                     }
-                    if let Some(cand) = val.get("candidates").and_then(Value::as_array).and_then(|a| a.first()) {
-                        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
-                            raw_finish = Some(fr.to_string());
-                        }
-                        if let Some(parts) = cand.get("content").and_then(|c| c.get("parts")).and_then(Value::as_array) {
-                            for part in parts {
-                                if let Some(t) = part.get("text").and_then(Value::as_str) {
+                }
+                if let Some(u) = val.get("usageMetadata") {
+                    usage.input_tokens = u
+                        .get("promptTokenCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(usage.input_tokens);
+                    usage.output_tokens = u
+                        .get("candidatesTokenCount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(usage.output_tokens);
+                }
+                if let Some(cand) = val
+                    .get("candidates")
+                    .and_then(Value::as_array)
+                    .and_then(|a| a.first())
+                {
+                    if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+                        raw_finish = Some(fr.to_string());
+                    }
+                    if let Some(parts) = cand
+                        .get("content")
+                        .and_then(|c| c.get("parts"))
+                        .and_then(Value::as_array)
+                    {
+                        for part in parts {
+                            // Gemini 2.5+/3.x+ thinking parts carry `"thought": true` — skip them
+                            // so internal reasoning does not pollute or replace visible replies.
+                            if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                                continue;
+                            }
+                            if let Some(t) = part.get("text").and_then(Value::as_str) {
+                                if !t.is_empty() {
                                     text.push_str(t);
                                     on_delta(t.to_string());
                                 }
-                                if let Some(fc) = part.get("functionCall") {
-                                    let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
-                                    let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
-                                    if !name.is_empty() {
-                                        tool_calls.push(ToolCallRequest {
-                                            id: format!("gem_call_{}", tool_calls.len()),
-                                            name,
-                                            arguments: args,
-                                        });
-                                    }
+                            }
+                            if let Some(fc) = part.get("functionCall") {
+                                let name = fc
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
+                                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                                if !name.is_empty() {
+                                    tool_calls.push(ToolCallRequest {
+                                        id: format!("gem_call_{}", tool_calls.len()),
+                                        name,
+                                        arguments: args,
+                                    });
                                 }
                             }
                         }
                     }
                 }
+            };
+
+            let mut process_line = |line: &str| {
+                let trimmed = line.trim();
+                let Some(data) = trimmed.strip_prefix("data:") else {
+                    return;
+                };
+                let payload = data.trim();
+                if payload.is_empty() || payload == "[DONE]" {
+                    return;
+                }
+                if let Ok(val) = serde_json::from_str::<Value>(payload) {
+                    if first_chunk_ms.is_none() {
+                        first_chunk_ms = Some(started.elapsed().as_millis() as u64);
+                        log_event(
+                            "INFO",
+                            &format!(
+                                "provider_stream phase=first_chunk provider={} model={} first_chunk_ms={}",
+                                self.provider_id,
+                                model,
+                                first_chunk_ms.unwrap_or(0)
+                            ),
+                        );
+                    }
+                    handle_json(&val, &on_delta);
+                }
+            };
+
+            while let Some(chunk) = next_chunk_cancellable(&mut resp, deadline, cancel).await? {
+                if chunk.is_empty() {
+                    continue;
+                }
+                raw_buf.extend_from_slice(&chunk);
+                while let Some(nl) = raw_buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = raw_buf.drain(..=nl).collect();
+                    let line = String::from_utf8_lossy(&line_bytes);
+                    process_line(line.trim_end_matches(&['\r', '\n'][..]));
+                }
             }
 
-            if raw_finish.is_none() {
-                return Err(HarnessError::StreamDropped {
-                    message: "Gemini SSE stream closed before finishReason.".to_string(),
+            // Flush any final SSE line or non-streaming JSON response left without a trailing '\n'.
+            if !raw_buf.is_empty() {
+                let tail = String::from_utf8_lossy(&raw_buf);
+                let trimmed = tail.trim();
+                if trimmed.starts_with("data:") {
+                    process_line(trimmed);
+                } else if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+                        if let Some(arr) = val.as_array() {
+                            for item in arr {
+                                handle_json(item, &on_delta);
+                            }
+                        } else {
+                            handle_json(&val, &on_delta);
+                        }
+                    }
+                }
+            }
+
+            if let Some(err_msg) = inline_error {
+                log_event(
+                    "WARN",
+                    &format!(
+                        "provider_stream phase=error provider={} model={} reason={}",
+                        self.provider_id, model, err_msg
+                    ),
+                );
+                return Err(HarnessError::Provider {
+                    message: format!("Gemini API error (HTTP {}): {err_msg}", status.as_u16()),
                 });
             }
+
+            if raw_finish.is_none() && text.is_empty() && tool_calls.is_empty() {
+                if let Some(br) = block_reason {
+                    return Err(HarnessError::InvalidRequest {
+                        message: format!("Gemini blocked the prompt (reason: {br})."),
+                    });
+                }
+                log_event(
+                    "WARN",
+                    &format!(
+                        "provider_stream phase=dropped provider={} model={} response_len=0",
+                        self.provider_id, model
+                    ),
+                );
+                return Err(HarnessError::StreamDropped {
+                    message: "Gemini SSE stream closed before returning content or finishReason.".to_string(),
+                });
+            }
+
+            log_event(
+                "INFO",
+                &format!(
+                    "provider_stream phase=complete provider={} model={} duration_ms={} first_chunk_ms={} response_len={} finish_reason={}",
+                    self.provider_id,
+                    model,
+                    started.elapsed().as_millis(),
+                    first_chunk_ms.unwrap_or(0),
+                    text.len(),
+                    raw_finish.as_deref().unwrap_or("implicit_stop")
+                ),
+            );
+
             let finish_reason = if !tool_calls.is_empty() {
                 FinishReason::ToolCalls
             } else {
-                FinishReason::normalize(raw_finish.as_deref())
+                FinishReason::normalize(raw_finish.as_deref().or(Some("STOP")))
             };
             Ok(ModelResponse {
                 text,
@@ -1715,5 +1854,157 @@ mod tests {
         );
         assert!(!err_auth.message().contains("sk-secret-should-hide-123456"));
         assert!(err_auth.message().contains("Authentication failed"));
+    }
+
+    #[tokio::test]
+    async fn gemini_adapter_handles_thoughts_trailing_eof_and_utf8_chunks() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let body = concat!(
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"thought\":true,\"text\":\"internal reasoning\"},{\"text\":\"\"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Hello 🌍 \"}]}}]}\n\n",
+                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Python!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":7}}"
+            );
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            sock.write_all(hdr.as_bytes()).await.unwrap();
+            // Split right inside the 4-byte UTF-8 emoji sequence to verify byte-safe buffering.
+            let bytes = body.as_bytes();
+            let split = body.find('🌍').unwrap() + 2;
+            sock.write_all(&bytes[..split]).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sock.write_all(&bytes[split..]).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let caps = AdapterCapabilities {
+            streaming: true,
+            tool_calling: true,
+            vision: true,
+            structured_output: true,
+            context_window: 1_000_000,
+            output_limit: 8192,
+        };
+        let adapter = GeminiAdapter {
+            client: reqwest::Client::new(),
+            provider_id: "gemini".to_string(),
+            provider_name: "Google Gemini".to_string(),
+            base_url: format!("http://{addr}/v1beta"),
+            default_model: "gemini-2.5-flash".to_string(),
+            api_key: "test-key-not-logged".to_string(),
+            capabilities: caps,
+        };
+        let deltas = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let deltas_c = Arc::clone(&deltas);
+        let cancel = InterruptSignal::new();
+        let req = ModelRequest {
+            model: "models/gemini-2.5-flash".to_string(),
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: "Hi".to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+            }],
+            system_prompt: None,
+            tools: Vec::new(),
+            temperature: None,
+            max_output_tokens: None,
+            stream: true,
+            timeout: Duration::from_secs(5),
+        };
+        let resp = adapter
+            .execute_turn(
+                &req,
+                &cancel,
+                Arc::new(move |d| {
+                    deltas_c.lock().unwrap().push(d);
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.text, "Hello 🌍 Python!");
+        assert!(!resp.text.contains("internal reasoning"));
+        assert_eq!(resp.usage.input_tokens, 5);
+        assert_eq!(resp.usage.output_tokens, 7);
+        assert_eq!(resp.finish_reason, FinishReason::Stop);
+        assert_eq!(deltas.lock().unwrap().join(""), "Hello 🌍 Python!");
+    }
+
+    #[tokio::test]
+    async fn gemini_adapter_reports_inline_error_and_prompt_block() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (payload, expected) in [
+            (
+                "data: {\"error\":{\"message\":\"quota exceeded\"}}\n\n",
+                "quota exceeded",
+            ),
+            (
+                "data: {\"promptFeedback\":{\"blockReason\":\"SAFETY\"}}\n\n",
+                "SAFETY",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = payload.to_string();
+            tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                sock.write_all(hdr.as_bytes()).await.unwrap();
+                sock.write_all(body.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            });
+            let adapter = GeminiAdapter {
+                client: reqwest::Client::new(),
+                provider_id: "gemini".to_string(),
+                provider_name: "Google Gemini".to_string(),
+                base_url: format!("http://{addr}/v1beta"),
+                default_model: "gemini-2.5-flash".to_string(),
+                api_key: "test-key".to_string(),
+                capabilities: AdapterCapabilities {
+                    streaming: true,
+                    tool_calling: true,
+                    vision: true,
+                    structured_output: true,
+                    context_window: 1_000_000,
+                    output_limit: 8192,
+                },
+            };
+            let cancel = InterruptSignal::new();
+            let req = ModelRequest {
+                model: "gemini-2.5-flash".to_string(),
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: "Hi".to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    tool_name: None,
+                }],
+                system_prompt: None,
+                tools: Vec::new(),
+                temperature: None,
+                max_output_tokens: None,
+                stream: true,
+                timeout: Duration::from_secs(5),
+            };
+            let err = adapter
+                .execute_turn(&req, &cancel, Arc::new(|_| {}))
+                .await
+                .unwrap_err();
+            assert!(err.message().contains(expected), "got: {}", err.message());
+        }
     }
 }

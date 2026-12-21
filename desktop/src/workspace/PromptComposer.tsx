@@ -17,6 +17,7 @@ import { useAppStore } from "../lib/app-store";
 import { useDaemonStore } from "../lib/daemon-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout } from "../lib/layout-store";
+import { PerChatModelPicker } from "./PerChatModelPicker";
 
 interface PromptComposerProps {
   isRunning: boolean;
@@ -31,8 +32,7 @@ interface AttachedChip {
 }
 
 export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptComposerProps) {
-  const { composerPrefill, setComposerPrefill, settings, activeConversation, pushToast } =
-    useAppStore();
+  const { composerPrefill, setComposerPrefill, pushToast } = useAppStore();
   const daemon = useDaemonStore();
   const { arcadeManualOpen, setArcadeManualOpen, openSettings } = useLayout();
 
@@ -42,6 +42,14 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolsWrapRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-expand textarea naturally as the user types multi-line prompts (up to 200px).
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(200, Math.max(48, el.scrollHeight))}px`;
+  }, [text]);
 
   useEffect(() => {
     if (composerPrefill) {
@@ -85,11 +93,6 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
       .filter((item) => item.cmd.toLowerCase().includes(needle))
       .slice(0, 7);
   }, [text, daemon.slashCommands, daemon.skills]);
-
-  const activeModelName =
-    (daemon.activeDaemonSessionId ? daemon.snapshot?.model : activeConversation?.model_id) ||
-    settings?.default_model ||
-    null;
 
   const submit = async () => {
     const trimmed = text.trim();
@@ -315,14 +318,8 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
               )}
             </div>
 
-            {activeModelName && (
-              <>
-                <span aria-hidden="true" className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
-                <span className="truncate font-mono text-[11px] text-[var(--text-secondary)]">
-                  {activeModelName}
-                </span>
-              </>
-            )}
+            <span aria-hidden="true" className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
+            <PerChatModelPicker placement="up" anchorToParent />
           </div>
 
           {/* Right: Single Primary Action (Start / Stop) */}

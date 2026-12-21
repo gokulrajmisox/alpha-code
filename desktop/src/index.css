@@ -86,6 +86,12 @@
     overflow: hidden;
   }
 
+  html[data-standalone-window="true"],
+  html[data-standalone-window="true"] body,
+  html[data-standalone-window="true"] #root {
+    background: transparent !important;
+  }
+
   button, input, textarea, select {
     font-family: inherit;
   }

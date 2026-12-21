@@ -1943,4 +1943,96 @@ export const alphaIpc = {
     requireTauri();
     return invoke("swarm_cancel_run", { runId });
   },
+  // --- Git revert & Per-chat model persistence ---
+  async gitRevertFile(projectId: string, relativePath: string): Promise<string> {
+    requireTauri();
+    return invoke("git_revert_file", { projectId, relativePath });
+  },
+  async getChatModels(): Promise<Record<string, import("./types").PerChatModelSelection>> {
+    if (!isTauriRuntime()) return {};
+    return invoke("get_chat_models");
+  },
+  async setChatModel(
+    chatId: string,
+    selection: import("./types").PerChatModelSelection
+  ): Promise<import("./types").PerChatModelSelection> {
+    requireTauri();
+    return invoke("set_chat_model", { chatId, selection });
+  },
+  async removeChatModel(chatId: string): Promise<void> {
+    requireTauri();
+    return invoke("remove_chat_model", { chatId });
+  },
+  // --- System-wide desktop, filesystem, and terminal autonomy tools ---
+  async desktopListTools(): Promise<Record<string, unknown>[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("desktop_list_tools");
+  },
+  async desktopListDrives(): Promise<{ name: string; path: string; is_dir: boolean; kind: string }[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("desktop_list_drives");
+  },
+  async desktopListDynamicApps(): Promise<{ name: string; path: string; source: string }[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("desktop_list_dynamic_apps");
+  },
+  async desktopToolCall(
+    name: string,
+    argumentsObj: Record<string, unknown>,
+    cwd?: string | null
+  ): Promise<{
+    tool_name: string;
+    output: string;
+    stdout: string;
+    stderr: string;
+    is_error: boolean;
+    duration_ms: number;
+  }> {
+    requireTauri();
+    return invoke("desktop_tool_call", {
+      name,
+      arguments: argumentsObj,
+      cwd: cwd ?? null,
+    });
+  },
+  async terminalListSessions(): Promise<
+    {
+      session_id: string;
+      shell: string;
+      cwd: string;
+      pid: number | null;
+      running: boolean;
+      exit_code: number | null;
+      started_at: string;
+      buffered_lines: number;
+    }[]
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("terminal_list_sessions");
+  },
+  async terminalStopAll(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("terminal_stop_all");
+  },
+  // --- Floating Desktop Companion (Kip) ---
+  async companionToggle(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("companion_toggle");
+  },
+  async companionShow(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("companion_show");
+  },
+  async companionHide(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("companion_hide");
+  },
+  async companionSetExpanded(expanded: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return expanded;
+    return invoke("companion_set_expanded", { expanded });
+  },
+  async companionSetPosition(x: number, y: number): Promise<{ x: number; y: number }> {
+    requireTauri();
+    return invoke("companion_set_position", { x, y });
+  },
 };

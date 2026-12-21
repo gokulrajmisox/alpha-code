@@ -127,7 +127,28 @@ pub fn builtin_tool_specs(mode: &str, allowed_tools: &[String]) -> Vec<ToolSpec>
 }
 
 pub fn is_tool_permitted(name: &str, mode: &str, allowed_tools: &[String]) -> bool {
-    let write_or_exec = matches!(name, "write_file" | "delete_file" | "run_command" | "edit_file");
+    let write_or_exec = matches!(
+        name,
+        "write_file"
+            | "delete_file"
+            | "run_command"
+            | "edit_file"
+            | "desktop_click"
+            | "desktop_type"
+            | "desktop_keypress"
+            | "desktop_scroll"
+            | "desktop_switch_window"
+            | "desktop_open_application"
+            | "filesystem_write"
+            | "filesystem_mkdir"
+            | "filesystem_move"
+            | "filesystem_copy"
+            | "filesystem_delete"
+            | "terminal_execute"
+            | "terminal_start_session"
+            | "terminal_send_input"
+            | "terminal_stop_process"
+    );
     if mode.eq_ignore_ascii_case("review") && write_or_exec {
         return false;
     }

@@ -2,9 +2,11 @@
 
 mod agent_profiles;
 mod alpha_swarm;
+mod companion_overlay;
 mod computer_use_agent;
 mod daemon_client;
 mod daemon_session;
+mod desktop_tools;
 mod execution_harness;
 mod execution_tools;
 mod execution_types;
@@ -89,6 +91,7 @@ struct AppState {
     computer_use: Mutex<Option<Arc<computer_use_agent::ComputerUseManager>>>,
     permissions: Arc<permissions::PermissionStore>,
     swarm_orchestrator: Arc<alpha_swarm::AlphaSwarmOrchestrator>,
+    terminal_sessions: Arc<desktop_tools::TerminalSessionRegistry>,
 }
 
 impl Default for AppState {
@@ -112,6 +115,7 @@ impl Default for AppState {
             computer_use: Mutex::new(None),
             permissions: perms,
             swarm_orchestrator: swarm,
+            terminal_sessions: Arc::new(desktop_tools::TerminalSessionRegistry::default()),
         }
     }
 }
@@ -823,6 +827,7 @@ fn sidecar_alive(state: &tauri::State<'_, AppState>) -> bool {
 }
 
 fn cleanup_children(state: &AppState) {
+    state.terminal_sessions.stop_all();
     if let Ok(mut guard) = state.vision_sidecar.lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
@@ -1510,7 +1515,11 @@ fn get_or_init_execution_manager(
         }
     }
     let memory = memory_commands::open_memory_engine(state)?;
-    let mgr = ExecutionManager::new_shared(memory);
+    let unified_tools = Arc::new(desktop_tools::UnifiedToolExecutor {
+        vision_runtime: Arc::clone(&state.vision.runtime),
+        terminals: Arc::clone(&state.terminal_sessions),
+    });
+    let mgr = Arc::new(ExecutionManager::with_memory_and_tools(memory, unified_tools));
     let perms_for_mgr = Arc::clone(&state.permissions);
     let mgr_for_perms = Arc::clone(&mgr);
     tauri::async_runtime::spawn(async move {
@@ -6060,6 +6069,85 @@ async fn voice_process_transcript(
     Ok(outcome)
 }
 
+#[tauri::command]
+fn desktop_list_tools() -> Vec<provider_adapter::ToolSpec> {
+    desktop_tools::desktop_tool_specs()
+}
+
+#[tauri::command]
+fn desktop_list_drives() -> Vec<Value> {
+    desktop_tools::list_available_drives()
+}
+
+#[tauri::command]
+fn desktop_list_dynamic_apps() -> Vec<desktop_tools::DynamicAppEntry> {
+    desktop_tools::discover_dynamic_apps()
+}
+
+#[tauri::command]
+fn terminal_list_sessions(
+    state: tauri::State<'_, AppState>,
+) -> Vec<desktop_tools::TerminalSessionInfo> {
+    state.terminal_sessions.list_sessions()
+}
+
+#[tauri::command]
+fn terminal_stop_all(state: tauri::State<'_, AppState>) {
+    state.terminal_sessions.stop_all();
+}
+
+#[tauri::command]
+async fn desktop_tool_call(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    name: String,
+    arguments: Value,
+    cwd: Option<String>,
+) -> Result<execution_tools::ToolExecutionOutput, String> {
+    if !desktop_tools::is_desktop_tool_name(&name) {
+        return Err(format!("Unknown desktop tool '{name}'."));
+    }
+    companion_overlay::emit_companion_cursor_hint(&app, &name, &arguments);
+    let cwd_path = cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    Ok(desktop_tools::dispatch_desktop_tool(
+        &name,
+        &arguments,
+        cwd_path.as_deref(),
+        &state.vision.runtime,
+        &state.terminal_sessions,
+    )
+    .await)
+}
+
+#[tauri::command]
+fn companion_toggle(app: tauri::AppHandle) -> Result<bool, String> {
+    companion_overlay::toggle_companion_window(&app, &alpha_home())
+}
+
+#[tauri::command]
+fn companion_show(app: tauri::AppHandle) -> Result<bool, String> {
+    companion_overlay::show_companion_window(&app, &alpha_home())
+}
+
+#[tauri::command]
+fn companion_hide(app: tauri::AppHandle) -> Result<bool, String> {
+    companion_overlay::hide_companion_window(&app)
+}
+
+#[tauri::command]
+fn companion_set_expanded(app: tauri::AppHandle, expanded: bool) -> Result<bool, String> {
+    companion_overlay::set_companion_expanded_window(&app, &alpha_home(), expanded)
+}
+
+#[tauri::command]
+fn companion_set_position(x: i32, y: i32) -> Result<companion_overlay::CompanionPosition, String> {
+    companion_overlay::save_companion_pos(&alpha_home(), x, y)
+}
+
 pub fn run() {
     logger::init_logging(&alpha_home());
 
@@ -6367,6 +6455,10 @@ pub fn run() {
             parity_commands::create_workspace_dir,
             parity_commands::get_workspace_git_diff,
             parity_commands::git_stage_files,
+            parity_commands::git_revert_file,
+            parity_commands::get_chat_models,
+            parity_commands::set_chat_model,
+            parity_commands::remove_chat_model,
             parity_commands::git_commit_changes,
             parity_commands::git_list_project_branches,
             parity_commands::git_checkout_project_branch,
@@ -6385,6 +6477,17 @@ pub fn run() {
             alpha_swarm::swarm_start_run,
             alpha_swarm::swarm_get_active_runs,
             alpha_swarm::swarm_cancel_run,
+            desktop_list_tools,
+            desktop_list_drives,
+            desktop_list_dynamic_apps,
+            terminal_list_sessions,
+            terminal_stop_all,
+            desktop_tool_call,
+            companion_toggle,
+            companion_show,
+            companion_hide,
+            companion_set_expanded,
+            companion_set_position,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ALPHA CODE Desktop");
