@@ -152,6 +152,22 @@ export function ProjectFileTree({
     }
   }, [projectId, refreshAll]);
 
+  // Listen for "Search in Files" requests triggered from chat file rows or menus.
+  useEffect(() => {
+    const onSearchReq = (e: Event) => {
+      const q = (e as CustomEvent<string>).detail;
+      if (typeof q === "string" && q.trim()) {
+        setSearch(q.trim());
+      }
+    };
+    window.addEventListener("alpha-search-in-files", onSearchReq);
+    window.addEventListener("alpha-search-in-files-mount", onSearchReq);
+    return () => {
+      window.removeEventListener("alpha-search-in-files", onSearchReq);
+      window.removeEventListener("alpha-search-in-files-mount", onSearchReq);
+    };
+  }, []);
+
   useEffect(() => {
     const q = search.trim();
     if (!q || !projectId || !isTauriRuntime()) {

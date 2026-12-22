@@ -313,9 +313,7 @@ pub fn capture_region_bgra(rect: DesktopRect) -> io::Result<CapturedBgra> {
     }
     let bmp = OwnedBitmap(bmp_raw);
 
-    // SAFETY: `mem.0` and `bmp.0` are valid GDI handles; we restore `old` before dropping `bmp`.
     let old = unsafe { SelectObject(mem.0, bmp.0 as _) };
-    // SAFETY: Source and destination DCs and coordinates are valid.
     let blt_ok = unsafe {
         BitBlt(
             mem.0,
@@ -329,9 +327,10 @@ pub fn capture_region_bgra(rect: DesktopRect) -> io::Result<CapturedBgra> {
             SRCCOPY,
         )
     };
-    // SAFETY: Restore previous GDI object before reading DIB bits / dropping.
-    unsafe {
-        SelectObject(mem.0, old);
+    if !old.is_null() {
+        unsafe {
+            SelectObject(mem.0, old);
+        }
     }
     if blt_ok == 0 {
         return Err(io::Error::last_os_error());
@@ -436,10 +435,32 @@ pub fn spawn_global_hotkey_listener(
     const TOGGLE_HOTKEY_ID: i32 = 0x414C_5048; // "ALPH"
     const PTT_HOTKEY_ID: i32 = 0x414C_5054; // "ALPT"
 
+    struct HotkeyGuard {
+        toggle_ok: bool,
+        ptt_ok: bool,
+        toggle_id: i32,
+        ptt_id: i32,
+    }
+
+    impl Drop for HotkeyGuard {
+        fn drop(&mut self) {
+            if self.toggle_ok {
+                unsafe {
+                    UnregisterHotKey(null_mut(), self.toggle_id);
+                }
+            }
+            if self.ptt_ok {
+                unsafe {
+                    UnregisterHotKey(null_mut(), self.ptt_id);
+                }
+            }
+            let _ = release_all_held_inputs();
+        }
+    }
+
     std::thread::Builder::new()
         .name("alpha-vision-hotkey".to_string())
         .spawn(move || {
-            // SAFETY: null HWND registers hotkeys on this thread's message queue.
             let toggle_ok = unsafe {
                 RegisterHotKey(
                     null_mut(),
@@ -448,7 +469,6 @@ pub fn spawn_global_hotkey_listener(
                     VK_SPACE as u32,
                 )
             } != 0;
-            // SAFETY: distinct hotkey ID on the same thread queue.
             let ptt_ok = unsafe {
                 RegisterHotKey(
                     null_mut(),
@@ -457,18 +477,27 @@ pub fn spawn_global_hotkey_listener(
                     VK_SPACE as u32,
                 )
             } != 0;
+            let _guard = HotkeyGuard {
+                toggle_ok,
+                ptt_ok,
+                toggle_id: TOGGLE_HOTKEY_ID,
+                ptt_id: PTT_HOTKEY_ID,
+            };
 
             let mut prev_esc_down = false;
-            let mut last_esc_fire = Instant::now() - Duration::from_secs(10);
+            let mut last_esc_press: Option<Instant> = None;
             let mut msg: MSG = unsafe { zeroed() };
 
             while !stop.load(Ordering::Relaxed) {
-                // SAFETY: `msg` is a valid out pointer; `PM_REMOVE` drains queued messages.
                 while unsafe { PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                     if msg.message == WM_HOTKEY {
                         match msg.wParam as i32 {
-                            TOGGLE_HOTKEY_ID => on_toggle_bar(),
-                            PTT_HOTKEY_ID => on_ptt(),
+                            TOGGLE_HOTKEY_ID => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_toggle_bar));
+                            }
+                            PTT_HOTKEY_ID => {
+                                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_ptt));
+                            }
                             _ => {}
                         }
                     }
@@ -476,29 +505,26 @@ pub fn spawn_global_hotkey_listener(
 
                 if esc_active.load(Ordering::Relaxed) {
                     let down = is_escape_key_down();
-                    if down && !prev_esc_down && last_esc_fire.elapsed() >= Duration::from_millis(250) {
-                        last_esc_fire = Instant::now();
-                        on_emergency_esc();
+                    if down && !prev_esc_down {
+                        let now = Instant::now();
+                        let is_double = last_esc_press
+                            .map(|prev| now.duration_since(prev) <= Duration::from_millis(700))
+                            .unwrap_or(false);
+                        if is_double {
+                            last_esc_press = None;
+                            let _ = release_all_held_inputs();
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&on_emergency_esc));
+                        } else {
+                            last_esc_press = Some(now);
+                        }
                     }
                     prev_esc_down = down;
                 } else {
                     prev_esc_down = false;
+                    last_esc_press = None;
                 }
 
                 std::thread::sleep(Duration::from_millis(35));
-            }
-
-            if toggle_ok {
-                // SAFETY: called on the same thread that called `RegisterHotKey`.
-                unsafe {
-                    UnregisterHotKey(null_mut(), TOGGLE_HOTKEY_ID);
-                }
-            }
-            if ptt_ok {
-                // SAFETY: called on the same thread that called `RegisterHotKey`.
-                unsafe {
-                    UnregisterHotKey(null_mut(), PTT_HOTKEY_ID);
-                }
             }
         })
 }

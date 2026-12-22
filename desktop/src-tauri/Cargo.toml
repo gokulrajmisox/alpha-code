@@ -30,6 +30,7 @@ sha2 = "0.10"
 hex = "0.4"
 cpal = "0.15"
 alpha-agent-runtime = { path = "../../crates/alpha-agent-runtime" }
+alpha-cli-runtime = { path = "../../crates/alpha-cli-runtime" }
 alpha-memory = { path = "../../crates/alpha-memory" }
 alpha-product = { path = "../../crates/alpha-product" }
 alpha-swarm-core = { path = "../../crates/alpha-swarm-core" }

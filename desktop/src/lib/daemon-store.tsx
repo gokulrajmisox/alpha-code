@@ -11,6 +11,7 @@ import type {
   DaemonToolCard,
   DiscoveredSkill,
   InspectorTab,
+  ResponseLifecycleState,
   SharedSessionSummary,
   SlashCommandDef,
   SlashCommandOutcome,
@@ -34,6 +35,7 @@ interface DaemonStoreValue {
   pendingStdin: { request_id: string; prompt?: string } | null;
   queuedFollowUps: Record<string, unknown>[];
   canUndoRewind: boolean;
+  responseState: ResponseLifecycleState;
   inspectorOpen: boolean;
   setInspectorOpen: (open: boolean) => void;
   inspectorTab: InspectorTab;
@@ -68,7 +70,7 @@ interface DaemonStoreValue {
   }) => Promise<{ ok: boolean; model?: string; provider?: string; error?: string }>;
   refreshCliStatus: () => Promise<CliIntegrationsSnapshot | null>;
   connectProviderCli: (
-    providerId: "openai" | "antigravity" | "claude" | "copilot",
+    providerId: "openai" | "antigravity" | "claude" | "copilot" | "kilo" | "kimi" | "kiro",
     workingDir?: string | null
   ) => Promise<{ ok: boolean; message: string }>;
   setEffort: (effort: string) => Promise<void>;
@@ -97,6 +99,15 @@ interface DaemonStoreValue {
 
 const DaemonStoreContext = createContext<DaemonStoreValue | null>(null);
 
+function lastTurnHasAssistantText(items: DaemonChatItem[]): boolean {
+  for (let i = items.length - 1; i >= 0; i -= 1) {
+    const it = items[i];
+    if (it.role === "user") return false;
+    if (it.role === "assistant" && it.content.trim().length > 0) return true;
+  }
+  return false;
+}
+
 function normalizeHistoryMessages(history: Record<string, unknown>): DaemonChatItem[] {
   const raw = Array.isArray(history?.messages) ? history.messages : [];
   const items: DaemonChatItem[] = [];
@@ -110,13 +121,21 @@ function normalizeHistoryMessages(history: Record<string, unknown>): DaemonChatI
     const tools: DaemonToolCard[] = [];
     if (typeof rec.content === "string") {
       content = rec.content;
+    } else if (rec.content && typeof rec.content === "object" && !Array.isArray(rec.content)) {
+      const cObj = rec.content as Record<string, unknown>;
+      if (typeof cObj.text === "string") content = cObj.text;
+      else if (typeof cObj.output_text === "string") content = cObj.output_text;
     } else if (Array.isArray(rec.content)) {
       const parts: string[] = [];
       for (const block of rec.content) {
+        if (typeof block === "string") {
+          parts.push(block);
+          continue;
+        }
         if (!block || typeof block !== "object") continue;
         const b = block as Record<string, unknown>;
         const bt = String(b.type ?? "");
-        if (bt === "text" && typeof b.text === "string") parts.push(b.text);
+        if ((bt === "text" || bt === "output_text" || !bt) && typeof b.text === "string") parts.push(b.text);
         else if (bt === "tool_use" || bt === "tool_call") {
           tools.push({
             id: String(b.id ?? `hist-tool-${idx}-${tools.length}`),
@@ -138,11 +157,16 @@ function normalizeHistoryMessages(history: Record<string, unknown>): DaemonChatI
       }
       content = parts.join("\n");
     }
+    if (!content) {
+      if (typeof rec.text === "string") content = rec.text;
+      else if (typeof rec.output === "string") content = rec.output;
+    }
     if (!content && tools.length === 0) return;
     items.push({
       id: String(rec.id ?? `hist-${idx}`),
       role,
       content,
+      turnId: typeof rec.turn_id === "number" ? rec.turn_id : null,
       tools: tools.length > 0 ? tools : undefined,
       reasoning: typeof rec.reasoning === "string" ? rec.reasoning : undefined,
       reasoningDone: true,
@@ -172,6 +196,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
   const autoBootAttemptedRef = useRef(false);
   const [queuedFollowUps, setQueuedFollowUps] = useState<Record<string, unknown>[]>([]);
   const [canUndoRewind, setCanUndoRewind] = useState(false);
+  const [responseState, setResponseState] = useState<ResponseLifecycleState>("idle");
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("todos");
   const [lastError, setLastError] = useState<string | null>(null);
@@ -179,11 +204,25 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
   const activeSidRef = useRef<string | null>(null);
   const refreshHistoryRef = useRef<() => Promise<void>>(async () => {});
   const messagesRef = useRef<DaemonChatItem[]>([]);
+  // Per-session background buffer so switching conversations during Antigravity / daemon
+  // execution NEVER drops streamed assistant deltas, tool activity, errors, or completion.
+  const bgBufferRef = useRef<Record<string, DaemonChatItem[]>>({});
+  const bgStateRef = useRef<Record<string, ResponseLifecycleState>>({});
+  const finalizeTimersRef = useRef<number[]>([]);
+  useEffect(() => {
+    return () => {
+      for (const id of finalizeTimersRef.current) window.clearTimeout(id);
+      finalizeTimersRef.current = [];
+    };
+  }, []);
   useEffect(() => {
     activeSidRef.current = activeDaemonSessionId;
   }, [activeDaemonSessionId]);
   useEffect(() => {
     messagesRef.current = messages;
+    if (activeSidRef.current) {
+      bgBufferRef.current[activeSidRef.current] = messages;
+    }
   }, [messages]);
 
   const setActiveDaemonSessionIdSync = useCallback((id: string | null) => {
@@ -308,8 +347,101 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
     let unlisten: (() => void) | null = null;
     void listen<DaemonSessionEvent>("alpha://daemon-session-event", (event) => {
       const ev = event.payload;
-      if (!ev || ev.session_id !== activeSidRef.current) return;
+      if (!ev) return;
       const p = ev.payload ?? {};
+
+      // Buffer background conversation events instead of dropping them on conversation switch.
+      if (ev.session_id !== activeSidRef.current) {
+        const buf = bgBufferRef.current[ev.session_id] ?? [];
+        if (ev.event_type === "turn_started") {
+          bgStateRef.current[ev.session_id] = "starting";
+        } else if (ev.event_type === "text_delta" || ev.event_type === "text_replace") {
+          const delta = String(p.text ?? "");
+          if (delta) {
+            bgStateRef.current[ev.session_id] = "streaming";
+            const last = buf[buf.length - 1];
+            const sameTurn =
+              last &&
+              last.role === "assistant" &&
+              last.source === "daemon" &&
+              (ev.turn_id == null || last.turnId == null || last.turnId === ev.turn_id);
+            if (sameTurn) {
+              const merged =
+                ev.event_type === "text_replace"
+                  ? delta
+                  : last.content === delta
+                    ? last.content
+                    : last.content + delta;
+              bgBufferRef.current[ev.session_id] = [
+                ...buf.slice(0, -1),
+                { ...last, turnId: ev.turn_id ?? last.turnId, content: merged },
+              ];
+            } else {
+              bgBufferRef.current[ev.session_id] = [
+                ...buf,
+                {
+                  id: `stream-${ev.session_id}-${ev.turn_id ?? Date.now()}`,
+                  role: "assistant",
+                  turnId: ev.turn_id ?? null,
+                  content: delta,
+                  source: "daemon",
+                  timestamp: new Date().toISOString(),
+                },
+              ];
+            }
+          }
+        } else if (ev.event_type === "tool_start" || ev.event_type === "tool_exec" || ev.event_type === "tool_done") {
+          bgStateRef.current[ev.session_id] = "executing_tools";
+          const toolId = String(p.id ?? p.call_id ?? "");
+          const toolName = String(p.name ?? "tool");
+          const copy = [...buf];
+          let idx = copy.length - 1;
+          if (
+            idx < 0 ||
+            copy[idx].role !== "assistant" ||
+            copy[idx].source !== "daemon" ||
+            (ev.turn_id != null && copy[idx].turnId != null && copy[idx].turnId !== ev.turn_id)
+          ) {
+            copy.push({
+              id: `stream-${ev.session_id}-${ev.turn_id ?? Date.now()}`,
+              role: "assistant",
+              turnId: ev.turn_id ?? null,
+              content: "",
+              tools: [],
+              source: "daemon",
+              timestamp: new Date().toISOString(),
+            });
+            idx = copy.length - 1;
+          }
+          const msg = { ...copy[idx], tools: [...(copy[idx].tools ?? [])] };
+          let t = msg.tools.find((c: DaemonToolCard) => (toolId ? c.id === toolId : true));
+          if (!t) {
+            t = { id: toolId || `tool-${msg.tools.length}`, name: toolName, input: "", output: "", status: "starting" };
+            msg.tools.push(t);
+          }
+          if (ev.event_type === "tool_exec") t.status = "running";
+          else if (ev.event_type === "tool_done") {
+            t.output = String(p.output ?? "");
+            t.error = typeof p.error === "string" ? p.error : null;
+            t.status = t.error ? "error" : "done";
+          }
+          copy[idx] = msg;
+          bgBufferRef.current[ev.session_id] = copy;
+        } else if (ev.event_type === "error") {
+          bgStateRef.current[ev.session_id] = "failed";
+          const msg = String(p.message ?? "Daemon error");
+          bgBufferRef.current[ev.session_id] = [
+            ...buf,
+            { id: `err-${Date.now()}`, role: "system", title: "Provider error", content: msg, ok: false, timestamp: new Date().toISOString() },
+          ];
+        } else if (ev.event_type === "interrupted") {
+          bgStateRef.current[ev.session_id] = "cancelled";
+        } else if (ev.event_type === "done" || ev.event_type === "turn_stopped") {
+          bgStateRef.current[ev.session_id] = "completed";
+          void refreshSharedSessions();
+        }
+        return;
+      }
 
       setSnapshot((prev) => {
         const base: DaemonSessionSnapshot = prev ?? {
@@ -403,6 +535,14 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
           next.swarm_plan = p;
         } else if (ev.event_type === "error" && typeof p.message === "string") {
           next.last_error = p.message;
+        } else if (ev.event_type === "status_detail") {
+          const detail =
+            typeof p.detail === "string"
+              ? p.detail
+              : typeof p.message === "string"
+                ? p.message
+                : null;
+          if (detail && detail.trim()) next.last_status_detail = detail.trim();
         } else if (ev.event_type === "connection_closed") {
           next.connected = false;
           next.is_processing = false;
@@ -441,26 +581,48 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
             },
           ]);
         }
+      } else if (ev.event_type === "turn_started") {
+        for (const id of finalizeTimersRef.current) window.clearTimeout(id);
+        finalizeTimersRef.current = [];
+        setResponseState("starting");
+        bgStateRef.current[ev.session_id] = "starting";
       } else if (ev.event_type === "text_delta" || ev.event_type === "text_replace") {
         const delta = String(p.text ?? "");
         if (!delta && ev.event_type === "text_delta") {
           // Ignore empty streaming chunks without terminating or overwriting the message.
           return;
         }
+        if (delta.trim()) {
+          setResponseState("streaming");
+          bgStateRef.current[ev.session_id] = "streaming";
+        }
         setMessages((prev) => {
           const last = prev[prev.length - 1];
-          if (last && last.role === "assistant" && last.source === "daemon") {
+          const sameTurn =
+            last &&
+            last.role === "assistant" &&
+            last.source === "daemon" &&
+            (ev.turn_id == null || last.turnId == null || last.turnId === ev.turn_id);
+          if (sameTurn) {
+            const nextContent =
+              ev.event_type === "text_replace"
+                ? delta
+                : last.content === delta && delta.length > 16
+                  ? last.content
+                  : last.content + delta;
             const updated = {
               ...last,
-              content: ev.event_type === "text_replace" ? delta : last.content + delta,
+              turnId: ev.turn_id ?? last.turnId,
+              content: nextContent,
             };
             return [...prev.slice(0, -1), updated];
           }
           return [
             ...prev,
             {
-              id: `stream-${ev.turn_id ?? Date.now()}`,
+              id: `stream-${ev.session_id}-${ev.turn_id ?? Date.now()}`,
               role: "assistant",
+              turnId: ev.turn_id ?? null,
               content: delta,
               source: "daemon",
               timestamp: new Date().toISOString(),
@@ -496,15 +658,23 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
           return prev;
         });
       } else if (ev.event_type === "tool_start" || ev.event_type === "tool_exec" || ev.event_type === "tool_input" || ev.event_type === "tool_done") {
+        setResponseState("executing_tools");
+        bgStateRef.current[ev.session_id] = "executing_tools";
         const toolId = String(p.id ?? p.call_id ?? "");
         const toolName = String(p.name ?? "tool");
         setMessages((prev) => {
           const copy = [...prev];
           let idx = copy.length - 1;
-          if (idx < 0 || copy[idx].role !== "assistant" || copy[idx].source !== "daemon") {
+          if (
+            idx < 0 ||
+            copy[idx].role !== "assistant" ||
+            copy[idx].source !== "daemon" ||
+            (ev.turn_id != null && copy[idx].turnId != null && copy[idx].turnId !== ev.turn_id)
+          ) {
             copy.push({
-              id: `stream-${ev.turn_id ?? Date.now()}`,
+              id: `stream-${ev.session_id}-${ev.turn_id ?? Date.now()}`,
               role: "assistant",
+              turnId: ev.turn_id ?? null,
               content: "",
               tools: [],
               source: "daemon",
@@ -550,20 +720,59 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
           });
         }
       } else if (ev.event_type === "error") {
+        setResponseState("failed");
+        bgStateRef.current[ev.session_id] = "failed";
         const msg = String(p.message ?? "Daemon error");
         setLastError(msg);
         setMessages((prev) => [
           ...prev,
           { id: `err-${Date.now()}`, role: "system", title: "Provider error", content: msg, ok: false, timestamp: new Date().toISOString() },
         ]);
+      } else if (ev.event_type === "interrupted") {
+        setResponseState("cancelled");
+        bgStateRef.current[ev.session_id] = "cancelled";
       } else if (ev.event_type === "turn_stopped" || ev.event_type === "done" || ev.event_type === "session_renamed") {
         void refreshSharedSessions();
         if (ev.event_type === "done" || ev.event_type === "turn_stopped") {
-          const curMsgs = messagesRef.current;
-          const last = curMsgs[curMsgs.length - 1];
-          const hasVisibleAssistant = Boolean(last && last.role === "assistant" && last.content.trim().length > 0);
-          if (!hasVisibleAssistant) {
-            void refreshHistoryRef.current();
+          for (const id of finalizeTimersRef.current) window.clearTimeout(id);
+          finalizeTimersRef.current = [];
+          if (lastTurnHasAssistantText(messagesRef.current)) {
+            setResponseState("completed");
+            bgStateRef.current[ev.session_id] = "completed";
+          } else {
+            // Bounded finalizing retries so slightly delayed daemon history flushes land automatically
+            // without wiping already-buffered text.
+            setResponseState("finalizing");
+            const sidSync = ev.session_id;
+            const delays = [250, 750, 1600];
+            delays.forEach((delay, idx) => {
+              const t = window.setTimeout(() => {
+                if (activeSidRef.current !== sidSync) return;
+                if (lastTurnHasAssistantText(messagesRef.current)) {
+                  setResponseState("completed");
+                  bgStateRef.current[sidSync] = "completed";
+                  return;
+                }
+                void alphaIpc
+                  .daemonGetHistory(sidSync)
+                  .then((h) => {
+                    if (activeSidRef.current !== sidSync) return;
+                    const norm = normalizeHistoryMessages(h);
+                    if (lastTurnHasAssistantText(norm)) {
+                      setMessages(norm);
+                      setResponseState("completed");
+                      bgStateRef.current[sidSync] = "completed";
+                    } else if (idx === delays.length - 1) {
+                      setResponseState("completed");
+                      bgStateRef.current[sidSync] = "completed";
+                    }
+                  })
+                  .catch(() => {
+                    if (idx === delays.length - 1) setResponseState("completed");
+                  });
+              }, delay);
+              finalizeTimersRef.current.push(t);
+            });
           }
         }
       }
@@ -609,7 +818,18 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
             (typeof cat.provider_name === "string" ? cat.provider_name : null),
         };
         setSnapshot(seededSnapshot);
-        setMessages(normalizeHistoryMessages(res.history));
+        const histMsgs = normalizeHistoryMessages(res.history);
+        const bufferedMsgs = bgBufferRef.current[res.session_id] ?? [];
+        const histLastOk = lastTurnHasAssistantText(histMsgs);
+        const bufLastOk = lastTurnHasAssistantText(bufferedMsgs);
+        // Check the LAST turn (not `.some()` across older history) so a newly streamed reply
+        // buffered while switching tabs is never wiped out by a lagging history snapshot.
+        setMessages(!histLastOk && bufLastOk ? bufferedMsgs : histMsgs);
+        setResponseState(
+          seededSnapshot.is_processing
+            ? bgStateRef.current[res.session_id] ?? "starting"
+            : bgStateRef.current[res.session_id] ?? (histLastOk || bufLastOk ? "completed" : "idle")
+        );
         setModelCatalog(res.model_catalog);
         setTools(res.tools ?? []);
         setPendingStdin(null);
@@ -647,6 +867,8 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
         if (!sid) return false;
       }
       // Optimistically render user prompt locally (peer_user_message is only emitted to *other* clients).
+      setResponseState("queued");
+      if (sid) bgStateRef.current[sid] = "queued";
       setMessages((prev) => [
         ...prev,
         {
@@ -848,7 +1070,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
 
   const connectProviderCli = useCallback(
     async (
-      providerId: "openai" | "antigravity" | "claude" | "copilot",
+      providerId: "openai" | "antigravity" | "claude" | "copilot" | "kilo" | "kimi" | "kiro",
       workingDir?: string | null
     ): Promise<{ ok: boolean; message: string }> => {
       if (!isTauriRuntime()) {
@@ -890,6 +1112,15 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
           if (providerId === "copilot") {
             return method.includes("copilot") || prov.includes("copilot");
           }
+          if (providerId === "kilo") {
+            return method.includes("kilo") || prov.includes("kilo");
+          }
+          if (providerId === "kimi") {
+            return method.includes("kimi") || prov.includes("kimi");
+          }
+          if (providerId === "kiro") {
+            return method.includes("kiro") || prov.includes("kiro");
+          }
           return (
             method.includes("openai-oauth") ||
             prov === "openai" ||
@@ -928,7 +1159,13 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
                   ? "claude-oauth"
                   : providerId === "copilot"
                     ? "copilot"
-                    : "openai-oauth")
+                    : providerId === "kilo"
+                      ? "kilo-acp"
+                      : providerId === "kimi"
+                        ? "kimi-acp"
+                        : providerId === "kiro"
+                          ? "kiro-cli"
+                          : "openai-oauth")
           );
           const detail = typeof chosen.detail === "string" ? chosen.detail : "";
           const resp = (await alphaIpc.daemonSetRoute({
@@ -1127,6 +1364,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
       pendingStdin,
       queuedFollowUps,
       canUndoRewind,
+      responseState,
       inspectorOpen,
       setInspectorOpen,
       inspectorTab,
@@ -1173,7 +1411,7 @@ export function DaemonStoreProvider({ children }: { children: React.ReactNode })
     [
       daemonReady, attaching, sharedSessions, activeDaemonSessionId, snapshot, messages,
       modelCatalog, tools, disabledTools, slashCommands, skills, alphaConfig, accountUsage,
-      cliStatus, pendingStdin, queuedFollowUps, canUndoRewind, inspectorOpen, inspectorTab, openInspectorTab,
+      cliStatus, pendingStdin, queuedFollowUps, canUndoRewind, responseState, inspectorOpen, inspectorTab, openInspectorTab,
       lastError, refreshSharedSessions, attachSession, detachActiveSession, sendDaemonMessage,
       softInterrupt, cancelSoftInterrupts, cancelGeneration, backgroundRunningTool, submitStdin,
       runSlash, setModel, setRoute, refreshCliStatus, connectProviderCli, setEffort, setServiceTier, setContextCap, setCompactionMode,

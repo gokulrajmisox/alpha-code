@@ -1131,7 +1131,22 @@ fn post_payload(payload: serde_json::Value, timeout: Duration) -> bool {
             false
         }
         Err(err) => {
-            logging::warn(&format!("telemetry payload send failed: {err}"));
+            use std::sync::atomic::AtomicU64;
+            static LAST_WARN_EPOCH_SECS: AtomicU64 = AtomicU64::new(0);
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let prev = LAST_WARN_EPOCH_SECS.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(prev) >= 300
+                && LAST_WARN_EPOCH_SECS
+                    .compare_exchange(prev, now_secs, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                logging::warn(&format!(
+                    "telemetry payload send failed (throttled to 1/5m): {err}"
+                ));
+            }
             false
         }
     }

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { X } from "lucide-react";
 import { AlphaVisionWorkspace } from "../components/vision/AlphaVisionWorkspace";
@@ -8,6 +9,7 @@ import { useLayout } from "../lib/layout-store";
 import { LeftWorkspaceRail } from "./LeftWorkspaceRail";
 import { MainWorkspace } from "./MainWorkspace";
 import { AgentsWorkspace } from "./modes/AgentsWorkspace";
+import { GitHubWorkspace } from "./modes/GitHubWorkspace";
 import { ProjectWorkspace } from "./modes/ProjectWorkspace";
 import { WorkflowWorkspace } from "./modes/WorkflowWorkspace";
 import { RightContextPanel } from "./RightContextPanel";
@@ -43,9 +45,21 @@ export function WorkspaceShell() {
 
   useEffect(() => {
     const onResize = () => setViewportWidth(window.innerWidth);
+    const onOpenVision = () => setWorkspaceMode("vision");
     window.addEventListener("resize", onResize);
-    return () => window.removeEventListener("resize", onResize);
-  }, []);
+    window.addEventListener("alpha-open-vision", onOpenVision);
+    let unlisten: (() => void) | null = null;
+    void listen("alpha://open-vision", onOpenVision)
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("alpha-open-vision", onOpenVision);
+      unlisten?.();
+    };
+  }, [setWorkspaceMode]);
 
   const rightAsDrawer = viewportWidth < 1140;
   const leftAsDrawer = viewportWidth < 900;
@@ -196,6 +210,7 @@ export function WorkspaceShell() {
             {workspaceMode === "chat" && <MainWorkspace />}
             {workspaceMode === "swarm" && <AgentsWorkspace multiAgent />}
             {workspaceMode === "workflow" && <WorkflowWorkspace />}
+            {workspaceMode === "github" && <GitHubWorkspace />}
             {workspaceMode === "project" && <ProjectWorkspace />}
             {workspaceMode === "vision" && (
               <div className="swiss-surface flex min-h-0 flex-1 flex-col overflow-hidden">

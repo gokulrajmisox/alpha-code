@@ -83,6 +83,8 @@ pub struct DaemonSessionSnapshot {
     pub swarm_members: Option<Value>,
     pub swarm_plan: Option<Value>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub last_status_detail: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -346,6 +348,18 @@ fn update_snapshot_from_event(snap: &mut DaemonSessionSnapshot, ev: &DaemonSessi
         "error" => {
             if let Some(msg) = p.get("message").and_then(Value::as_str) {
                 snap.last_error = Some(msg.to_string());
+            }
+        }
+        "status_detail" => {
+            if let Some(detail) = p
+                .get("detail")
+                .or_else(|| p.get("message"))
+                .and_then(Value::as_str)
+            {
+                let trimmed = detail.trim();
+                if !trimmed.is_empty() {
+                    snap.last_status_detail = Some(trimmed.to_string());
+                }
             }
         }
         "session_renamed" => {

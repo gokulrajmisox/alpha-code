@@ -1800,6 +1800,7 @@ export interface DaemonSessionSnapshot {
   swarm_members: Record<string, unknown> | null;
   swarm_plan: Record<string, unknown> | null;
   last_error: string | null;
+  last_status_detail?: string | null;
 }
 
 export interface AttachSessionResult {
@@ -1819,10 +1820,22 @@ export interface DaemonToolCard {
   status: "starting" | "running" | "done" | "error";
 }
 
+export type ResponseLifecycleState =
+  | "idle"
+  | "queued"
+  | "starting"
+  | "streaming"
+  | "executing_tools"
+  | "finalizing"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
 export interface DaemonChatItem {
   id: string;
   role: "user" | "assistant" | "command" | "shell" | "system";
   content: string;
+  turnId?: number | null;
   reasoning?: string;
   reasoningDone?: boolean;
   tools?: DaemonToolCard[];
@@ -1942,8 +1955,12 @@ export interface CliProviderIntegrationStatus {
   cli_label: string;
   installed: boolean;
   executable_path: string | null;
+  version?: string | null;
+  protocol?: string | null;
   authenticated: boolean;
+  auth_state?: "authenticated" | "unauthenticated" | "unknown" | string | null;
   auth_detail: string;
+  auth_hint?: string | null;
   connected: boolean;
   active_for_session: boolean;
   active_session_id: string | null;
@@ -1951,6 +1968,10 @@ export interface CliProviderIntegrationStatus {
   is_processing: boolean;
   last_error: string | null;
   raw_status_line: string | null;
+  supports_reasoning?: boolean;
+  supports_tools?: boolean;
+  supports_streaming?: boolean;
+  supports_resume?: boolean;
 }
 
 export interface CliIntegrationsSnapshot {
@@ -2093,4 +2114,176 @@ export interface PerChatModelSelection {
   context_window: number | null;
   capabilities: string[];
   updated_at: string;
+}
+
+export interface CliRuntimeDiscovery {
+  id: string;
+  display_name: string;
+  tier: "P0" | "P1" | "P2";
+  protocol: "acp" | "stream_json" | "oauth_daemon" | "cli_args";
+  installed: boolean;
+  executable_path: string | null;
+  version?: string | null;
+  auth_state?: "authenticated" | "unauthenticated" | "unknown";
+  auth_detail?: string;
+  env_override: string | null;
+  daemon_provider_key: string | null;
+  auth_hint: string;
+  install_hint: string;
+  supports_session_resume: boolean;
+  supports_streaming: boolean;
+  supports_tool_events: boolean;
+  supports_model_discovery: boolean;
+  supports_reasoning?: boolean;
+  supports_tool_execution?: boolean;
+  execution_integrated: boolean;
+  status_label: string;
+}
+
+export interface VisionCaptureStats {
+  running: boolean;
+  backend: string;
+  fallback_active: boolean;
+  current_fps: number;
+  monitor_index: number;
+  monitor_count: number;
+  recreate_count: number;
+  timeout_count: number;
+  access_lost_count: number;
+  session_unavailable_count: number;
+  last_dirty_rect_count: number;
+  last_move_rect_count: number;
+  last_coverage_ratio: number;
+  last_error: string | null;
+  resource_profile: "low_resource" | "balanced" | "high_performance" | string;
+  buffer_reuses: number;
+  frames_skipped_unchanged: number;
+  disk_writes_bytes: number;
+}
+
+export interface VisionProviderOption {
+  id: string;
+  display_name: string;
+  kind: "cli" | "local" | "api";
+  tier: string;
+  protocol: string;
+  installed: boolean;
+  available: boolean;
+  requires_api_key: boolean;
+  executable_path: string | null;
+  status_label: string;
+  auth_hint: string;
+  install_hint: string;
+  supports_model_discovery: boolean;
+  supports_streaming: boolean;
+  default_model: string | null;
+}
+
+export interface DiscoveredCliModel {
+  id: string;
+  name: string;
+  is_default: boolean;
+}
+
+export interface ConversationWorkspaceMeta {
+  conversation_id: string;
+  seq: number;
+  title: string;
+  folder_name: string;
+  folder_path: string;
+  linked_workspace_path: string | null;
+  provider_id: string | null;
+  model_id: string | null;
+  active_task_state: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
+export interface ConversationMemory {
+  architecture: string;
+  decisions: string[];
+  relevant_files: string[];
+  progress: string[];
+  instructions: string[];
+  constraints: string[];
+  tasks: string[];
+  summary: string;
+  updated_at_ms: number;
+}
+
+export interface ConversationFileChange {
+  path: string;
+  status: "added" | "modified" | "deleted" | "renamed" | string;
+  timestamp_ms: number;
+  summary?: string | null;
+  snapshot_before?: string | null;
+  from_path?: string | null;
+}
+
+export interface WorkspaceFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size: number;
+}
+
+export interface GitStatusFile {
+  path: string;
+  index_status: string;
+  worktree_status: string;
+  kind: "modified" | "added" | "deleted" | "renamed" | "untracked" | string;
+  staged: boolean;
+  orig_path?: string | null;
+}
+
+export interface GitRepoStatus {
+  is_git_repo: boolean;
+  branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  remote_origin: string | null;
+  files: GitStatusFile[];
+}
+
+export interface GitBranchInfo {
+  name: string;
+  is_current: boolean;
+  upstream: string | null;
+  is_remote: boolean;
+}
+
+export interface GitCommitItem {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+}
+
+export interface GitHubAuthStatusEx {
+  installed: boolean;
+  authenticated: boolean;
+  host: string;
+  account: string | null;
+  display_name?: string | null;
+  avatar_url?: string | null;
+  auth_method?: string | null;
+  expired?: boolean;
+  scopes: string[];
+  message: string | null;
+}
+
+export interface VoiceCaptionEvent {
+  speaker: "user" | "agent" | string;
+  text: string;
+  is_final: boolean;
+  timestamp_ms: number;
+}
+
+export interface CliModelDiscoveryReply {
+  runtime_id: string;
+  ok: boolean;
+  models: DiscoveredCliModel[];
+  default_model: string | null;
+  error: string | null;
 }

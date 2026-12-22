@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import {
   FileText,
   Gamepad2,
   Image as ImageIcon,
+  Mic,
+  MicOff,
   Paperclip,
   Play,
   Plus,
@@ -13,10 +16,12 @@ import {
   X,
   Zap,
 } from "lucide-react";
+import { FileActionMenu } from "../components/chat/FileActionMenu";
 import { useAppStore } from "../lib/app-store";
 import { useDaemonStore } from "../lib/daemon-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout } from "../lib/layout-store";
+import type { VoiceCaptionEvent, VoiceEventPayload } from "../lib/types";
 import { PerChatModelPicker } from "./PerChatModelPicker";
 
 interface PromptComposerProps {
@@ -32,7 +37,7 @@ interface AttachedChip {
 }
 
 export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptComposerProps) {
-  const { composerPrefill, setComposerPrefill, pushToast } = useAppStore();
+  const { composerPrefill, setComposerPrefill, pushToast, activeProjectId } = useAppStore();
   const daemon = useDaemonStore();
   const { arcadeManualOpen, setArcadeManualOpen, openSettings } = useLayout();
 
@@ -40,8 +45,85 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
   const [attachments, setAttachments] = useState<AttachedChip[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [micActive, setMicActive] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [micError, setMicError] = useState<string | null>(null);
+  const [partialCaption, setPartialCaption] = useState<string | null>(null);
+  const [attMenu, setAttMenu] = useState<{ path: string; point: { x: number; y: number } } | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const toolsWrapRef = useRef<HTMLDivElement | null>(null);
+  const micActiveRef = useRef(micActive);
+  micActiveRef.current = micActive;
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let active = true;
+    const unlisteners: (() => void)[] = [];
+
+    void listen<VoiceEventPayload & { live_mic?: boolean; stt_notice?: string }>(
+      "alpha://voice-event",
+      (ev) => {
+        if (!active || !ev.payload) return;
+        if (typeof ev.payload.level === "number") setMicLevel(ev.payload.level);
+        if (ev.payload.state === "idle" && ev.payload.live_mic === false) {
+          setMicActive(false);
+          setMicLevel(0);
+          setPartialCaption(null);
+        } else if (ev.payload.state === "error" && ev.payload.error) {
+          setMicActive(false);
+          setMicLevel(0);
+          setPartialCaption(null);
+          setMicError(ev.payload.error);
+        } else if (ev.payload.stt_notice && micActiveRef.current) {
+          setPartialCaption(ev.payload.stt_notice);
+        }
+      }
+    ).then((fn) => unlisteners.push(fn));
+
+    void listen<VoiceCaptionEvent>("voice://caption", (ev) => {
+      if (!active || !ev.payload || ev.payload.speaker !== "user" || !micActiveRef.current) return;
+      const chunk = ev.payload.text.trim();
+      if (!chunk) return;
+      if (ev.payload.is_final) {
+        setPartialCaption(null);
+        setText((prev) => (prev.trim() ? `${prev.trim()} ${chunk}` : chunk));
+      } else {
+        setPartialCaption(chunk);
+      }
+    }).then((fn) => unlisteners.push(fn));
+
+    return () => {
+      active = false;
+      for (const fn of unlisteners) fn();
+      if (micActiveRef.current) {
+        void alphaIpc.stopMic().catch(() => {});
+      }
+    };
+  }, []);
+
+  const handleToggleMic = async () => {
+    if (!isTauriRuntime()) {
+      pushToast({ tone: "info", title: "Live microphone requires the desktop app." });
+      return;
+    }
+    if (micActive) {
+      setMicActive(false);
+      setMicLevel(0);
+      setPartialCaption(null);
+      await alphaIpc.stopMic().catch(() => {});
+      return;
+    }
+    setMicError(null);
+    try {
+      await alphaIpc.startMic();
+      setMicActive(true);
+    } catch (err) {
+      const msg = String(err);
+      setMicActive(false);
+      setMicError(msg);
+      pushToast({ tone: "error", title: "Microphone unavailable", description: msg });
+    }
+  };
 
   // Auto-expand textarea naturally as the user types multi-line prompts (up to 200px).
   useEffect(() => {
@@ -98,6 +180,12 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
     const trimmed = text.trim();
     if ((!trimmed && attachments.length === 0) || submitting) return;
     setSubmitting(true);
+    if (micActive) {
+      setMicActive(false);
+      setMicLevel(0);
+      setPartialCaption(null);
+      void alphaIpc.stopMic().catch(() => {});
+    }
     const attachedPaths = attachments.map((a) => a.path);
     const payload =
       attachedPaths.length > 0 && trimmed
@@ -186,20 +274,37 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
       )}
 
       {/* Clean Rectangular Architectural Composer */}
-      <div className="swiss-input bg-[var(--bg-surface)]">
+      <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[0_2px_10px_rgba(17,17,17,0.05)] transition-colors hover:border-[var(--border-strong)] focus-within:border-[var(--accent)]">
         {attachments.length > 0 && (
-          <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-3.5 py-2">
+          <div className="flex flex-wrap gap-1.5 border-b border-[var(--border-subtle)] px-4 py-2.5">
             {attachments.map((att) => (
               <span
                 key={att.path}
-                className="inline-flex items-center gap-1.5 border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2 py-0.5 text-[11px] text-[var(--text-primary)]"
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  setAttMenu({ path: att.path, point: { x: e.clientX, y: e.clientY } });
+                }}
+                title={`${att.path} (right-click for file actions)`}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-0.5 text-[11px] text-[var(--text-primary)]"
               >
                 {att.isImage ? (
                   <ImageIcon className="h-3 w-3 text-[var(--accent)]" />
                 ) : (
                   <FileText className="h-3 w-3 text-[var(--accent)]" />
                 )}
-                <span className="max-w-[150px] truncate font-mono">{att.name}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isTauriRuntime()) {
+                      void alphaIpc.openFileInOs(activeProjectId, att.path).catch((err) =>
+                        pushToast({ tone: "error", title: "Could not open file", description: String(err) })
+                      );
+                    }
+                  }}
+                  className="max-w-[150px] truncate font-mono hover:text-[var(--accent)] cursor-pointer"
+                >
+                  {att.name}
+                </button>
                 <button
                   type="button"
                   aria-label={`Remove ${att.name}`}
@@ -211,10 +316,27 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
                 </button>
               </span>
             ))}
+            <FileActionMenu
+              open={Boolean(attMenu)}
+              anchorPoint={attMenu?.point ?? null}
+              filePath={attMenu?.path ?? ""}
+              projectId={activeProjectId}
+              onClose={() => setAttMenu(null)}
+              onNotify={(tone, title, description) => pushToast({ tone, title, description })}
+            />
           </div>
         )}
 
-        <div className="px-3.5 pt-3 pb-1.5">
+        {(micActive || partialCaption) && (
+          <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 px-4 py-1.5 text-[11.5px] text-[var(--accent)]">
+            <span className="h-2 w-2 shrink-0 animate-pulse rounded-full bg-[var(--accent)]" />
+            <span className="truncate font-medium">
+              {partialCaption || "Listening for speech…"}
+            </span>
+          </div>
+        )}
+
+        <div className="px-4 pt-3.5 pb-2">
           <textarea
             ref={textareaRef}
             rows={2}
@@ -235,7 +357,7 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
           />
         </div>
 
-        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-2.5 py-2">
+        <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2.5">
           {/* Left: Attach + Compact '+' Tools Menu + Model Metadata */}
           <div className="flex min-w-0 items-center gap-1">
             <button
@@ -322,8 +444,44 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
             <PerChatModelPicker placement="up" anchorToParent />
           </div>
 
-          {/* Right: Single Primary Action (Start / Stop) */}
+          {/* Right: Live Mic Toggle + Single Primary Action (Start / Stop) */}
           <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void handleToggleMic()}
+              title={
+                micError
+                  ? `Microphone error: ${micError}`
+                  : micActive
+                    ? "Stop microphone"
+                    : "Start live microphone"
+              }
+              aria-label={micActive ? "Stop microphone" : "Start microphone"}
+              aria-pressed={micActive}
+              className={`inline-flex h-8 items-center justify-center gap-1.5 rounded-full border px-2.5 transition-all cursor-pointer ${
+                micError
+                  ? "border-[var(--error)]/40 bg-[var(--error)]/10 text-[var(--error)]"
+                  : micActive
+                    ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)] ring-2 ring-[var(--accent)]/25"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {micError ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+              {micActive && !micError && (
+                <span className="flex h-3 items-center gap-[1.5px]" aria-hidden="true">
+                  {[0.7, 1, 0.6].map((w, i) => (
+                    <span
+                      key={i}
+                      className="w-[2px] rounded-full bg-[var(--accent)] transition-[height] duration-75"
+                      style={{
+                        height: `${Math.round(4 + Math.max(0.15, Math.min(1, micLevel)) * 9 * w)}px`,
+                      }}
+                    />
+                  ))}
+                </span>
+              )}
+            </button>
+
             {isRunning && daemon.activeDaemonSessionId && (
               <button
                 type="button"
@@ -349,7 +507,7 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
                 <button
                   type="button"
                   onClick={() => void onStop()}
-                  className="btn-primary btn-danger"
+                  className="btn-primary btn-danger rounded-full px-4 transition-transform active:scale-95"
                 >
                   <Square className="h-3 w-3 fill-current" />
                   Stop
@@ -360,7 +518,7 @@ export function PromptComposer({ isRunning, onStartPrompt, onStop }: PromptCompo
                 type="button"
                 disabled={(!text.trim() && attachments.length === 0) || submitting}
                 onClick={() => void submit()}
-                className="btn-primary"
+                className="btn-primary rounded-full px-4 transition-transform active:scale-95"
               >
                 <Play className="h-3 w-3 fill-current" />
                 <span>Start</span>

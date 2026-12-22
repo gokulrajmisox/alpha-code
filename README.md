@@ -35,12 +35,36 @@ No Rust or Node.js installation is required to run **ALPHA CODE Desktop** on Win
 - **Connect AI providers (optional):** Configure API keys in **Settings → Models & CLI**, run local models via **Ollama** (`http://localhost:11434`), or sign in with supported CLI integrations (`ChatGPT CLI`, `Antigravity CLI`, `Claude CLI`, `GitHub Copilot`).
 - **Safety defaults:** Desktop launches in **`Ask Before Actions`** least-privilege mode with immutable baseline protections (`FG-P001`–`FG-P008`). `Full Control` requires explicit user confirmation.
 
-### What's New in Desktop `v0.2.0-desktop`
+### What's New in Desktop `v0.3.0-desktop`
 
-- **Swiss Editorial UI:** Flat architectural workspace with 5 views (`Chat`, `Alpha Swarm`, `Workflow`, `Alpha Vision`, `Project`).
-- **Granular Agent Access Control:** 4 presets (`Plan Only`, `Ask Before Actions`, `Allow Selected Access`, `Full Control`), 10 individually controlled capabilities, interactive approval banners, instant revocation, and an auditable secret-redacted decision log.
-- **Alpha Swarm (Orchestrator):** Selectable directly inside the Chat model selector to coordinate connected CLI agents with task DAG scheduling, file lease conflict detection, and strict monotonic permission inheritance.
-- **CLI Route Switching:** Live detection and switching for ChatGPT CLI, Antigravity CLI, Claude CLI, and GitHub Copilot.
+- **Isolated Per-Chat Workspaces & Memory:** Every new conversation automatically provisions its own isolated workspace under `~/.alpha/Alpha Projects/Chat NNN - <Title>/` (`conversation.json`, `memory.json`, `files/`, `artifacts/`, `history/`), with a clickable Explorer breadcrumb and explicit **Link project** / **Unlink** opt-in for shared Git repositories.
+- **Live Step Execution & Clean Chat UX:** Collapsible Antigravity 2.0 / Claude Code-style step cards with running/success/error icons, expandable details, and in-flight cancel (`×`), plus compact collapsible code reference cards with **Open in Editor** and **Copy**.
+- **Dedicated 5-Tab Right-Side Editor:** `Files`, `Code` (line numbers, syntax toggle, in-file search, `Ctrl+S`), `Diff` (`This Chat` vs `Repo Git`), `Preview` (sandboxed HTML/SVG/`localhost`), and `Terminal`, plus `Memory`, `Task`, `Swarm`, `Workflow`, and `Logs`.
+- **Native GitHub OAuth & Git Workspace:** Dedicated **GitHub & Git** sidebar view (`Overview`, `Repositories`, `Changes`, `Commits`, `Pull Requests`, `Issues`) with zero-PAT browser OAuth (`gh auth login --web`), optional Windows Credential Manager Device Flow, safe argument-based Git operations, branch management, and PR/Issue workflows.
+- **Universal Native CLI Provider Runtime:** Auto-discovery and native streaming adapters for **Kilo Code** (`kilo acp`), **Kimi Code** (`kimi acp`), **Kiro CLI**, **Antigravity CLI**, **GitHub Copilot**, **OpenCode**, and **ChatGPT/Codex CLI** inside one unified per-chat model picker.
+- **Alpha Vision 2.0 + Live Mic & Captions:** Native Windows DXGI Desktop Duplication (2–5 FPS adaptive, zero disk writes, GDI/DWM fallback), click-through translucent blue-glass perimeter overlay with `WDA_EXCLUDEFROMCAPTURE`, dynamic hit-tested floating control pill (`Mic`, `CC`, `Mute`, `Stop`), spring-animated AI cursor, RAII Double-Escape emergency stop, and local-first `cpal` + `VadDetector` + zero-retention `whisper-cli` live captions (`voice://caption`).
+
+### Build from Source (Open-Source Contributors)
+
+```powershell
+# 1. Clone the repository
+git clone https://github.com/gokulrajmisox/alpha-code.git
+cd alpha-code
+
+# 2. Build the Rust CLI & shared daemon (`alpha.exe`)
+cargo build --release --bin alpha
+
+# 3. Build the Desktop frontend (React 19 + TypeScript + Vite)
+cd desktop
+npm install
+npm run typecheck
+npm run build
+
+# 4. Build the Tauri 2 Desktop release executable
+cd ..
+cargo build --release --manifest-path desktop/src-tauri/Cargo.toml --features tauri/custom-protocol
+# Output: desktop/src-tauri/target/release/alpha-code-desktop.exe
+```
 
 ---
 

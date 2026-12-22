@@ -1,11 +1,10 @@
 import { useMemo, useState } from "react";
 import {
-  AlertTriangle,
   Check,
   ChevronDown,
   ChevronRight,
-  CircleDashed,
   Loader2,
+  X,
 } from "lucide-react";
 import type { DaemonToolCard } from "../lib/types";
 import { cn } from "../lib/utils";
@@ -43,7 +42,6 @@ function classifyTool(tool: DaemonToolCard): { kind: ActivityStepKind; label: st
     const raw = JSON.parse(tool.input || "{}");
     if (raw && typeof raw === "object") parsed = raw as Record<string, unknown>;
   } catch {
-    // plain text input
   }
   const pathVal =
     typeof parsed.path === "string"
@@ -60,12 +58,12 @@ function classifyTool(tool: DaemonToolCard): { kind: ActivityStepKind; label: st
   if (n.startsWith("desktop_")) {
     if (n === "desktop_screenshot") return { kind: "reading_files", label: "Captured desktop screenshot" };
     if (n === "desktop_open_application") return { kind: "running_command", label: `Opened ${typeof parsed.target === "string" ? parsed.target : "application"}` };
-    if (n === "desktop_find_window") return { kind: "searching_files", label: typeof parsed.query === "string" ? `Found window matching "${parsed.query}"` : "Listed open windows" };
+    if (n === "desktop_find_window") return { kind: "searching_files", label: typeof parsed.query === "string" ? `Found window "${parsed.query}"` : "Listed open windows" };
     if (n === "desktop_switch_window") return { kind: "running_command", label: `Switched window (${typeof parsed.title_contains === "string" ? parsed.title_contains : parsed.action || "focus"})` };
-    if (n === "desktop_click") return { kind: "running_command", label: `Clicked desktop (${parsed.x ?? "?"}, ${parsed.y ?? "?"})` };
-    if (n === "desktop_type") return { kind: "editing_files", label: "Typed text into active window" };
+    if (n === "desktop_click") return { kind: "running_command", label: `Clicked (${parsed.x ?? "?"}, ${parsed.y ?? "?"})` };
+    if (n === "desktop_type") return { kind: "editing_files", label: "Typed into active window" };
     if (n === "desktop_keypress") return { kind: "running_command", label: `Pressed ${Array.isArray(parsed.keys) ? parsed.keys.join("+") : "keys"}` };
-    if (n === "desktop_scroll") return { kind: "running_command", label: `Scrolled desktop (${parsed.dx ?? 0}, ${parsed.dy ?? 0})` };
+    if (n === "desktop_scroll") return { kind: "running_command", label: `Scrolled (${parsed.dx ?? 0}, ${parsed.dy ?? 0})` };
     return { kind: "running_command", label: tool.name };
   }
   if (n.startsWith("filesystem_")) {
@@ -73,7 +71,7 @@ function classifyTool(tool: DaemonToolCard): { kind: ActivityStepKind; label: st
     if (n === "filesystem_list") return { kind: "searching_files", label: p ? `Listed ${p}` : "Listed drives" };
     if (n === "filesystem_search") return { kind: "searching_files", label: `Searched "${typeof parsed.query === "string" ? parsed.query : ""}"` };
     if (n === "filesystem_read") return { kind: "reading_files", label: p ? `Read ${p}` : "Read file", filePath: pathVal };
-    if (n === "filesystem_write") return { kind: "writing_files", label: p ? `Wrote ${p}` : "Wrote file", filePath: pathVal };
+    if (n === "filesystem_write") return { kind: "writing_files", label: p ? `Created ${p}` : "Created file", filePath: pathVal };
     if (n === "filesystem_move") return { kind: "editing_files", label: p ? `Moved ${p}` : "Moved path" };
     if (n === "filesystem_copy") return { kind: "writing_files", label: p ? `Copied ${p}` : "Copied path" };
     if (n === "filesystem_mkdir") return { kind: "writing_files", label: p ? `Created folder ${p}` : "Created folder" };
@@ -82,22 +80,22 @@ function classifyTool(tool: DaemonToolCard): { kind: ActivityStepKind; label: st
   }
   if (n.startsWith("terminal_")) {
     if (n === "terminal_start_session") return { kind: "running_command", label: `Started ${typeof parsed.shell === "string" ? parsed.shell : "powershell"} session` };
-    if (n === "terminal_send_input") return { kind: "running_command", label: `Sent input: ${typeof parsed.input === "string" ? parsed.input.slice(0, 44) : "command"}` };
-    if (n === "terminal_read_output") return { kind: "reading_files", label: "Read terminal output" };
-    if (n === "terminal_stop_process") return { kind: "running_command", label: "Stopped terminal process" };
-    if (n === "terminal_execute") return { kind: "running_command", label: cmdVal ? `Ran: ${cmdVal.trim().slice(0, 52)}` : "Ran terminal command" };
+    if (n === "terminal_send_input") return { kind: "running_command", label: `Ran: ${typeof parsed.input === "string" ? parsed.input.slice(0, 44) : "command"}` };
+    if (n === "terminal_read_output") return { kind: "reading_files", label: "Read command output" };
+    if (n === "terminal_stop_process") return { kind: "running_command", label: "Stopped process" };
+    if (n === "terminal_execute") return { kind: "running_command", label: cmdVal ? `Ran: ${cmdVal.trim().slice(0, 52)}` : "Ran command" };
   }
   if (n.includes("compact")) {
-    return { kind: "compacting_context", label: tool.status === "running" || tool.status === "starting" ? "Compacting conversation context…" : "Context compacted · Continuing task" };
+    return { kind: "compacting_context", label: tool.status === "running" || tool.status === "starting" ? "Compacting context…" : "Compacted context" };
   }
   if (n.includes("read") || n.includes("view") || n.includes("cat")) {
     return { kind: "reading_files", label: shortPath ? `Read ${shortPath}` : `Read via ${tool.name}`, filePath: pathVal };
   }
   if (n.includes("search") || n.includes("grep") || n.includes("glob") || n.includes("find") || n.includes("list")) {
-    return { kind: "searching_files", label: typeof parsed.query === "string" ? `Searched "${parsed.query}"` : `Searched workspace (${tool.name})` };
+    return { kind: "searching_files", label: typeof parsed.query === "string" ? `Searched "${parsed.query}"` : `Searched files (${tool.name})` };
   }
   if (n.includes("write") || n.includes("create")) {
-    return { kind: "writing_files", label: shortPath ? `Wrote ${shortPath}` : `Wrote file (${tool.name})`, filePath: pathVal };
+    return { kind: "writing_files", label: shortPath ? `Created ${shortPath}` : `Created file (${tool.name})`, filePath: pathVal };
   }
   if (n.includes("edit") || n.includes("patch") || n.includes("replace") || n.includes("modify")) {
     return { kind: "editing_files", label: shortPath ? `Edited ${shortPath}` : `Edited file (${tool.name})`, filePath: pathVal };
@@ -118,12 +116,41 @@ function classifyTool(tool: DaemonToolCard): { kind: ActivityStepKind; label: st
     if (cmdLower.trimStart().startsWith("git ")) {
       return { kind: "git_operation", label: cmdVal.trim().slice(0, 56) };
     }
-    return { kind: "running_command", label: cmdVal ? `Ran: ${cmdVal.trim().slice(0, 52)}` : `Ran ${tool.name}` };
+    return { kind: "running_command", label: cmdVal ? `Ran: ${cmdVal.trim().slice(0, 52)}` : "Ran command" };
   }
   if (n.includes("plan") || n.includes("todo")) {
     return { kind: "planning", label: "Updated plan" };
   }
   return { kind: "running_command", label: tool.name };
+}
+
+function isErrorStatus(status: string): boolean {
+  const s = status.toLowerCase();
+  return s === "error" || s === "failed" || s === "cancelled" || s === "canceled" || s === "rejected";
+}
+
+function StepStatusIcon({ status }: { status: ActivityStep["status"] }) {
+  if (status === "running") {
+    return <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" aria-label="Running" />;
+  }
+  if (status === "error") {
+    return (
+      <span
+        aria-label="Failed"
+        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--error)]/12 text-[var(--error)]"
+      >
+        <X className="h-2.5 w-2.5" strokeWidth={2.5} />
+      </span>
+    );
+  }
+  return (
+    <span
+      aria-label="Completed"
+      className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full bg-[var(--success)]/12 text-[var(--success)]"
+    >
+      <Check className="h-2.5 w-2.5" strokeWidth={2.5} />
+    </span>
+  );
 }
 
 interface ExecutionActivityProps {
@@ -135,6 +162,7 @@ interface ExecutionActivityProps {
   changedFilesCount?: number;
   compacting?: boolean;
   onOpenFile?: (relativePath: string) => void;
+  onCancel?: () => void;
   defaultExpanded?: boolean;
 }
 
@@ -147,6 +175,7 @@ export function ExecutionActivity({
   changedFilesCount = 0,
   compacting = false,
   onOpenFile,
+  onCancel,
   defaultExpanded,
 }: ExecutionActivityProps) {
   const [expanded, setExpanded] = useState(defaultExpanded ?? isRunning);
@@ -158,7 +187,7 @@ export function ExecutionActivity({
       out.push({
         id: "compact-live",
         kind: "compacting_context",
-        label: "Compacting conversation context…",
+        label: "Compacting context…",
         status: "running",
       });
     }
@@ -166,8 +195,8 @@ export function ExecutionActivity({
       out.push({
         id: "reasoning",
         kind: "thinking",
-        label: reasoningDone ? "Thought through the request" : "Thinking…",
-        detail: reasoning.trim().slice(0, 600),
+        label: reasoningDone ? "Thought through the request" : "Thinking",
+        detail: undefined,
         status: reasoningDone ? "done" : "running",
       });
     }
@@ -176,14 +205,15 @@ export function ExecutionActivity({
       const st: ActivityStep["status"] =
         t.status === "running" || t.status === "starting"
           ? "running"
-          : t.status === "error"
+          : isErrorStatus(t.status)
             ? "error"
             : "done";
+      const detail = t.error || t.output || t.input || undefined;
       out.push({
         id: t.id,
         kind: info.kind,
         label: info.label,
-        detail: t.error || t.output || t.input || undefined,
+        detail: detail ? detail.slice(0, 2000) : undefined,
         status: st,
         filePath: info.filePath,
       });
@@ -193,86 +223,102 @@ export function ExecutionActivity({
 
   if (steps.length === 0 && !isRunning) return null;
 
-  const hasError = steps.some((s) => s.status === "error");
+  const completedCount = steps.filter((s) => s.status === "done").length;
+  const failedCount = steps.filter((s) => s.status === "error").length;
   const activeStep = steps.find((s) => s.status === "running");
 
   const headerText = isRunning
     ? activeStep?.label || "Working on your request…"
-    : hasError
-      ? `Finished with errors · ${steps.length} step${steps.length === 1 ? "" : "s"}`
+    : failedCount > 0
+      ? `${completedCount} completed · ${failedCount} failed`
       : [
-          elapsedLabel ? `Completed in ${elapsedLabel}` : `Completed · ${steps.length} step${steps.length === 1 ? "" : "s"}`,
+          `${steps.length} step${steps.length === 1 ? "" : "s"} completed`,
+          elapsedLabel ? `in ${elapsedLabel}` : null,
           changedFilesCount > 0 ? `${changedFilesCount} file${changedFilesCount === 1 ? "" : "s"} changed` : null,
         ]
           .filter(Boolean)
           .join(" · ");
 
   return (
-    <div className="my-2 border-l-2 border-[var(--border-strong)] pl-3">
-      <button
-        type="button"
-        onClick={() => setExpanded((v) => !v)}
-        className="flex w-full items-center gap-2 py-1 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
-      >
-        {expanded ? (
-          <ChevronDown className="h-3.5 w-3.5 shrink-0" />
-        ) : (
-          <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+    <div className="my-2.5 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[0_1px_2px_rgba(17,17,17,0.04)]">
+      <div className="flex items-center justify-between gap-2 px-3.5 py-2">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-[12px] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] cursor-pointer"
+        >
+          {expanded ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <StepStatusIcon status={isRunning ? "running" : failedCount > 0 ? "error" : "done"} />
+          <span className={cn("truncate font-medium", isRunning && "text-[var(--text-primary)]")}>
+            {headerText}
+          </span>
+        </button>
+
+        {isRunning && onCancel && (
+          <button
+            type="button"
+            onClick={onCancel}
+            title="Stop running step"
+            aria-label="Stop running step"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] transition-colors hover:border-[var(--error)] hover:bg-[var(--error)]/10 hover:text-[var(--error)] cursor-pointer"
+          >
+            <X className="h-3 w-3" strokeWidth={2.2} />
+          </button>
         )}
-        {isRunning ? (
-          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-        ) : hasError ? (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[var(--error)]" />
-        ) : (
-          <Check className="h-3.5 w-3.5 shrink-0 text-[var(--success)]" />
-        )}
-        <span className={cn("truncate font-medium", isRunning && "text-[var(--text-primary)]")}>
-          {headerText}
-        </span>
-      </button>
+      </div>
 
       {expanded && steps.length > 0 && (
-        <div className="mt-1 space-y-1 pb-1 pl-5">
+        <div className="space-y-1.5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)]/55 p-2">
           {steps.map((s) => {
             const detailOpen = openToolId === s.id;
             return (
-              <div key={s.id} className="text-[12px]">
-                <div className="flex items-center gap-2 py-0.5">
-                  {s.kind === "compacting_context" ? (
-                    <CircleDashed className={cn("h-3 w-3 shrink-0", s.status === "running" && "animate-spin text-[var(--accent)]")} />
-                  ) : s.status === "running" ? (
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent)]" />
-                  ) : s.status === "error" ? (
-                    <AlertTriangle className="h-3 w-3 shrink-0 text-[var(--error)]" />
-                  ) : (
-                    <Check className="h-3 w-3 shrink-0 text-[var(--success)]" />
-                  )}
+              <div
+                key={s.id}
+                className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+              >
+                <div className="flex items-center justify-between gap-2 px-3 py-2 text-[12px]">
+                  <div className="flex min-w-0 flex-1 items-center gap-2">
+                    <StepStatusIcon status={s.status} />
+                    {s.filePath && onOpenFile ? (
+                      <button
+                        type="button"
+                        onClick={() => onOpenFile(s.filePath!)}
+                        className="truncate text-left font-medium text-[var(--text-primary)] transition-colors hover:text-[var(--accent)] hover:underline cursor-pointer"
+                      >
+                        {s.label}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => s.detail && setOpenToolId(detailOpen ? null : s.id)}
+                        className={cn(
+                          "truncate text-left font-medium",
+                          s.status === "error" ? "text-[var(--error)]" : "text-[var(--text-primary)]",
+                          s.detail && "hover:text-[var(--accent)] cursor-pointer"
+                        )}
+                      >
+                        {s.label}
+                      </button>
+                    )}
+                  </div>
 
-                  {s.filePath && onOpenFile ? (
+                  {s.detail && (
                     <button
                       type="button"
-                      onClick={() => onOpenFile(s.filePath!)}
-                      className="truncate text-left text-[var(--text-primary)] hover:text-[var(--accent)] hover:underline cursor-pointer"
+                      onClick={() => setOpenToolId(detailOpen ? null : s.id)}
+                      className="shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
-                      {s.label}
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => s.detail && setOpenToolId(detailOpen ? null : s.id)}
-                      className={cn(
-                        "truncate text-left",
-                        s.status === "error" ? "text-[var(--error)]" : "text-[var(--text-secondary)]",
-                        s.detail && "hover:text-[var(--text-primary)] cursor-pointer"
-                      )}
-                    >
-                      {s.label}
+                      {detailOpen ? "Hide" : "Details"}
                     </button>
                   )}
                 </div>
 
                 {detailOpen && s.detail && (
-                  <pre className="mt-1 max-h-40 overflow-auto border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 font-mono text-[10.5px] leading-[1.5] text-[var(--text-primary)] whitespace-pre-wrap">
+                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap break-words border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[10.5px] leading-[1.55] text-[var(--text-primary)]">
                     {s.detail}
                   </pre>
                 )}

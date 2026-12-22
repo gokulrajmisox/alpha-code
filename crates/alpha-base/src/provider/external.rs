@@ -39,6 +39,11 @@ pub const OPENAI_RUNTIME: &str = "openai";
 /// Registry key for the Grok Build (Grok CLI subscription) HTTP runtime.
 pub const GROK_BUILD_RUNTIME: &str = "grok-build";
 
+/// Registry keys for shared native CLI/ACP runtimes (`alpha-provider-cli-runtime`).
+pub const KILO_RUNTIME: &str = "kilo";
+pub const KIMI_RUNTIME: &str = "kimi";
+pub const KIRO_RUNTIME: &str = "kiro";
+
 /// Construction spec for the OpenRouter / OpenAI-compatible runtime family.
 /// Unlike the other providers, one concrete runtime type serves several
 /// distinct identities (the real OpenRouter aggregator, a pinned OpenRouter

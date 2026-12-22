@@ -818,3 +818,6 @@ pub mod power {
 
 #[path = "windows_desktop.rs"]
 pub mod desktop;
+
+#[path = "dxgi_capture.rs"]
+pub mod dxgi_capture;

@@ -1,71 +1,121 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { open as openNativeDialog } from "@tauri-apps/plugin-dialog";
 import { listen } from "@tauri-apps/api/event";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
-  Check,
-  ChevronDown,
-  ChevronUp,
-  Cpu,
-  ExternalLink,
-  Pause,
-  Play,
+  Activity,
+  History,
+  Plus,
   RefreshCw,
-  Shield,
-  Square,
+  X,
 } from "lucide-react";
-import { useAppStore } from "../../lib/app-store";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
+import { useLayout } from "../../lib/layout-store";
 import type {
-  ComputerUseEvent,
-  DiscoveredApp,
+  ConversationMessageRecord,
   GatedCaptureReply,
   JarvisSnapshot,
   OllamaRuntimeStatus,
-  UnifiedObservation,
-  VisionWindowSnapshot,
-  VoiceStatus,
+  VisionCaptureStats,
+  VoiceEventPayload,
 } from "../../lib/types";
 import { cn } from "../../lib/utils";
-import { JarvisCircle, jarvisStateLabel } from "./JarvisCircle";
-import { JarvisPanel } from "./JarvisPanel";
+import { KipCharacter, type CompanionMood } from "../companion/KipCharacter";
+import { LiveCaptionStream } from "./LiveCaptionStream";
+import { UnifiedPromptBar, type PromptAttachment } from "./UnifiedPromptBar";
+
+interface Vision2Event {
+  session_id: string;
+  task_id: string;
+  timestamp_ms: number;
+  event_type: string;
+  payload?: {
+    state?: string;
+    text?: string;
+    delta?: string;
+    error?: string | null;
+    tool?: string;
+  };
+}
+
+function jarvisToMood(state: string): CompanionMood {
+  const s = state.toUpperCase();
+  if (s === "LISTENING" || s === "TRANSCRIBING") return "listening";
+  if (s === "THINKING" || s === "UNDERSTANDING" || s === "PLANNING" || s === "OBSERVING")
+    return "thinking";
+  if (s === "SPEAKING") return "speaking";
+  if (s === "EXECUTING" || s === "VERIFYING") return "executing";
+  if (s === "COMPLETED") return "completed";
+  if (s === "ERROR" || s === "FAILED") return "error";
+  return "idle";
+}
 
 /**
- * Calm centered ALPHA VISION companion view (`#/vision`).
- * One circular ALPHA assistant, one compact interaction surface (containing the single
- * independent Vision model trigger), live backend-driven autonomous task controls,
- * and strictly collapsed Local Models / Diagnostics drawer.
+ * Alpha Vision 2.0 — Minimal Full-Screen Desktop Intelligence (`VisionShell`).
+ *
+ * Keeps only:
+ * 1. Small floating animated Kip pet + synchronized live captions.
+ * 2. One unified prompt bar with inline CLI/API ProviderSelector.
+ * 3. Minimal session indicator (status dot, overlay toggle, New session, History).
+ * 4. Expandable activity/history panel and expandable ResourceMonitor (closed by default).
  */
 export function AlphaVisionWorkspace() {
-  const { settings, toggleCommandBar } = useAppStore();
+  const { openSettings } = useLayout();
+  const reduced = useReducedMotion();
+
   const [snap, setSnap] = useState<JarvisSnapshot | null>(null);
-  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
-  const [ollamaStatus, setOllamaStatus] = useState<OllamaRuntimeStatus | null>(null);
-  const [apps, setApps] = useState<DiscoveredApp[]>([]);
-  const [cuEvent, setCuEvent] = useState<ComputerUseEvent | null>(null);
-  const [goalDraft, setGoalDraft] = useState("");
-  const [dryRun, setDryRun] = useState(true);
-  const [cuError, setCuError] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ConversationMessageRecord[]>([]);
+  const [draft, setDraft] = useState("");
+  const [attachments, setAttachments] = useState<PromptAttachment[]>([]);
+  const [caption, setCaption] = useState("");
+  const [streamingText, setStreamingText] = useState("");
+  const [mood, setMood] = useState<CompanionMood>("idle");
   const [micLevel, setMicLevel] = useState(0);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [listening, setListening] = useState(false);
+  const [micDenied, setMicDenied] = useState(false);
+  const [overlayActive, setOverlayActive] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [diagOpen, setDiagOpen] = useState(false);
-  const [capture, setCapture] = useState<GatedCaptureReply | null>(null);
-  const [obs, setObs] = useState<UnifiedObservation | null>(null);
-  const [windows, setWindows] = useState<VisionWindowSnapshot[]>([]);
+  const [captureStats, setCaptureStats] = useState<VisionCaptureStats | null>(null);
+  const [resourceProfile, setResourceProfile] = useState<
+    "low_resource" | "balanced" | "high_performance"
+  >("balanced");
+  const [ollamaStatus, setOllamaStatus] = useState<OllamaRuntimeStatus | null>(null);
+  const [previewCap, setPreviewCap] = useState<GatedCaptureReply | null>(null);
+  const [errorText, setErrorText] = useState<string | null>(null);
   const [diagBusy, setDiagBusy] = useState(false);
-  const [modelBusy, setModelBusy] = useState<string | null>(null);
+
+  const moodRef = useRef<CompanionMood>(mood);
+  moodRef.current = mood;
+
+  const loadMessages = useCallback(async (sid?: string | null) => {
+    if (!isTauriRuntime()) return;
+    const rows = await alphaIpc.vision2GetMessages(sid ?? null).catch(() => []);
+    setMessages(rows);
+  }, []);
 
   const refresh = useCallback(async () => {
     if (!isTauriRuntime()) return;
-    const [j, v, o, appList] = await Promise.all([
+    const [j, stats, prof, o] = await Promise.all([
       alphaIpc.jarvisGetState().catch(() => null),
-      alphaIpc.voiceGetStatus().catch(() => null),
+      alphaIpc.vision2GetCaptureStats().catch(() => null),
+      alphaIpc.vision2GetResourceProfile().catch(() => "balanced"),
       alphaIpc.ollamaGetStatus().catch(() => null),
-      alphaIpc.visionDiscoverApps().catch(() => []),
     ]);
-    if (j) setSnap(j);
-    if (v) setVoiceStatus(v);
+    if (j) {
+      setSnap(j);
+      setMood(jarvisToMood(j.state));
+      void loadMessages(j.conversation_id);
+    }
+    if (stats) {
+      setCaptureStats(stats);
+      setOverlayActive(stats.running);
+    }
+    if (prof === "low_resource" || prof === "balanced" || prof === "high_performance") {
+      setResourceProfile(prof);
+    }
     if (o) setOllamaStatus(o);
-    setApps(appList);
-  }, []);
+  }, [loadMessages]);
 
   useEffect(() => {
     void refresh();
@@ -75,391 +125,555 @@ export function AlphaVisionWorkspace() {
     if (!isTauriRuntime()) return;
     let active = true;
     const unlisteners: (() => void)[] = [];
+
     void listen<JarvisSnapshot>("alpha://jarvis-event", (ev) => {
-      if (active && ev.payload) setSnap(ev.payload);
+      if (!active || !ev.payload) return;
+      setSnap(ev.payload);
+      setMood(jarvisToMood(ev.payload.state));
+      if (ev.payload.assistant_subtitle) {
+        setCaption(ev.payload.assistant_subtitle);
+      }
+      if (ev.payload.last_error) {
+        setErrorText(ev.payload.last_error);
+      }
+      if (ev.payload.state === "COMPLETED" || ev.payload.state === "IDLE") {
+        void loadMessages(ev.payload.conversation_id);
+      }
     }).then((fn) => unlisteners.push(fn));
-    void listen<{ level?: number }>("alpha://voice-event", (ev) => {
-      if (active && typeof ev.payload?.level === "number") setMicLevel(ev.payload.level);
+
+    void listen<Vision2Event>("alpha://vision2-event", (ev) => {
+      if (!active || !ev.payload) return;
+      const p = ev.payload.payload;
+      if (ev.payload.event_type === "vision.response.delta" && p?.delta) {
+        setStreamingText((prev) => prev + p.delta!);
+        setCaption((prev) => (prev + p.delta!).slice(-240));
+      } else if (ev.payload.event_type === "vision.action.started" && p?.tool) {
+        setMood("executing");
+        setCaption(`Working on ${p.tool.replace(/_/g, " ")}`);
+      } else if (ev.payload.event_type === "vision.response.completed") {
+        setStreamingText("");
+        setMood("completed");
+        if (p?.text) setCaption(p.text);
+        setErrorText(null);
+        void loadMessages(ev.payload.session_id);
+      } else if (ev.payload.event_type === "vision.error" && p?.error) {
+        setStreamingText("");
+        setMood("error");
+        setErrorText(p.error);
+        setCaption(p.error);
+      }
     }).then((fn) => unlisteners.push(fn));
-    void listen<ComputerUseEvent>("alpha://computer-use-event", (ev) => {
-      if (active && ev.payload) setCuEvent(ev.payload);
+
+    void listen<VoiceEventPayload>("alpha://voice-event", (ev) => {
+      if (!active || !ev.payload) return;
+      if (typeof ev.payload.level === "number") setMicLevel(ev.payload.level);
+      if (ev.payload.speech_ended && moodRef.current === "listening") {
+        void stopVoiceAndSend();
+      }
     }).then((fn) => unlisteners.push(fn));
+
     return () => {
       active = false;
       for (const fn of unlisteners) fn();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loadMessages]);
+
+  // Clean shutdown of continuous capture, active CLI subprocesses & overlay when leaving Alpha Vision view.
+  useEffect(() => {
+    return () => {
+      if (isTauriRuntime()) {
+        void alphaIpc.vision2StopAll().catch(() => {});
+      }
+    };
   }, []);
 
-  const handlePopOut = async () => {
-    if (isTauriRuntime()) {
-      await alphaIpc.showCommandBar().catch(() => toggleCommandBar());
+  const handleToggleOverlay = async () => {
+    if (!isTauriRuntime()) {
+      setOverlayActive((v) => !v);
+      return;
+    }
+    if (overlayActive) {
+      await alphaIpc.vision2StopAll().catch(() => {});
+      setOverlayActive(false);
+      setCaption("Overlay paused.");
     } else {
-      toggleCommandBar();
+      await alphaIpc.vision2StartPerception().catch(() => {});
+      setOverlayActive(true);
+      setCaption("Watching your desktop.");
+    }
+    const st = await alphaIpc.vision2GetCaptureStats().catch(() => null);
+    if (st) setCaptureStats(st);
+  };
+
+  const handleSelectProvider = async (providerId: string | null, modelId: string | null) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const next = await alphaIpc.jarvisSetVisionModel(providerId, modelId);
+      setSnap(next);
+      setErrorText(null);
+      if (providerId && modelId) {
+        setCaption(`Ready with ${providerId.replace(/^cli:/, "")}.`);
+      }
+    } catch (err) {
+      setErrorText(String(err));
+      setCaption(String(err));
     }
   };
 
-  const handleCaptureDiag = async () => {
+  const handleSubmit = async (overrideText?: string, modality: "text" | "voice" = "text") => {
+    const prompt = (overrideText ?? draft).trim();
+    if (!prompt && attachments.length === 0) return;
+    setErrorText(null);
+    setStreamingText("");
+    setMood("thinking");
+    setCaption(prompt.length > 60 ? "Thinking…" : `Working on "${prompt}"`);
+    const attachedPaths = attachments.map((a) => a.path);
+    setDraft("");
+    setAttachments([]);
+
+    if (!isTauriRuntime()) {
+      setMood("error");
+      setCaption("Launch the desktop app to execute Vision tasks.");
+      return;
+    }
+
+    try {
+      if (!overlayActive) {
+        await alphaIpc.vision2SetHudVisible(true).catch(() => {});
+        setOverlayActive(true);
+      }
+      const res = await alphaIpc.jarvisSubmitInput({
+        text: prompt || "Analyze the attached file.",
+        input_modality: modality,
+        conversation_id: snap?.conversation_id ?? null,
+        provider_id: snap?.vision_provider_id ?? null,
+        model_id: snap?.vision_model_id ?? null,
+        attachments: attachedPaths,
+      });
+      setSnap(res.snapshot);
+      if (!res.ok) {
+        setMood("error");
+        setErrorText(res.speech_error || "Request failed");
+        setCaption(res.speech_error || "Something went wrong.");
+      } else if (res.handled_locally && res.assistant_text) {
+        setMood("completed");
+        setCaption(res.assistant_text);
+        void loadMessages(res.conversation_id);
+      }
+    } catch (err) {
+      setMood("error");
+      setErrorText(String(err));
+      setCaption(String(err));
+    }
+  };
+
+  const stopVoiceAndSend = async () => {
+    setListening(false);
+    setMicLevel(0);
+    setMood("thinking");
+    setCaption("Transcribing…");
+    try {
+      const res = await alphaIpc.voiceStopRecording();
+      const text = (res.transcript || "").trim();
+      if (!text) {
+        setMood("idle");
+        setCaption("Didn't catch that.");
+        return;
+      }
+      await handleSubmit(text, "voice");
+    } catch {
+      setMood("error");
+      setCaption("Could not transcribe voice.");
+    }
+  };
+
+  const handleToggleMic = async () => {
+    if (listening) {
+      await stopVoiceAndSend();
+      return;
+    }
+    if (!isTauriRuntime()) {
+      setCaption("Microphone requires the desktop app.");
+      return;
+    }
+    setMicDenied(false);
+    try {
+      await alphaIpc.voiceStartRecording();
+      setListening(true);
+      setMood("listening");
+      setCaption("Listening…");
+    } catch (err) {
+      const msg = String(err);
+      if (/permission|denied|no microphone/i.test(msg)) setMicDenied(true);
+      setMood("error");
+      setCaption("Microphone unavailable.");
+    }
+  };
+
+  const handleStop = async () => {
+    setListening(false);
+    setMicLevel(0);
+    setStreamingText("");
+    if (isTauriRuntime()) {
+      await alphaIpc.voiceCancelRecording().catch(() => {});
+      await alphaIpc.vision2StopAll().catch(() => {});
+      await alphaIpc.jarvisInterrupt("Stopped by user").catch(() => {});
+    }
+    setOverlayActive(false);
+    setMood("idle");
+    setCaption("Stopped.");
+  };
+
+  const handleAttachFile = async () => {
+    if (!isTauriRuntime()) return;
+    const picked = await openNativeDialog({ multiple: true }).catch(() => null);
+    const list = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
+    if (list.length === 0) return;
+    setAttachments((prev) => {
+      const seen = new Set(prev.map((x) => x.path));
+      const next = [...prev];
+      for (const p of list) {
+        if (!seen.has(p)) {
+          next.push({ path: p, name: p.split(/[/\\]/).pop() || p });
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleAttachScreenshot = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const cap = await alphaIpc.captureScreenshotAttachment();
+      setAttachments((prev) => [...prev, { path: cap.path, name: cap.name }]);
+      setCaption("Screenshot attached.");
+    } catch (err) {
+      setErrorText(String(err));
+    }
+  };
+
+  const handleNewSession = async () => {
+    if (!isTauriRuntime()) return;
+    const next = await alphaIpc.jarvisNewConversation().catch(() => null);
+    if (next) {
+      setSnap(next);
+      setMessages([]);
+      setCaption("");
+      setErrorText(null);
+      setMood("idle");
+    }
+  };
+
+  const handleInspectScreen = async () => {
     if (!isTauriRuntime() || diagBusy) return;
     setDiagBusy(true);
     try {
-      const [cap, wins, unified] = await Promise.all([
+      const [cap, st] = await Promise.all([
         alphaIpc.visionCaptureGated("primary", true),
-        alphaIpc.visionListWindows(),
-        alphaIpc.visionGetUnifiedObservation("primary", false).catch(() => null),
+        alphaIpc.vision2GetCaptureStats().catch(() => null),
       ]);
-      setCapture(cap);
-      setWindows(wins);
-      setObs(unified);
+      setPreviewCap(cap);
+      if (st) setCaptureStats(st);
     } finally {
       setDiagBusy(false);
     }
   };
 
-  const handleModelSave = async (patch: Partial<NonNullable<OllamaRuntimeStatus["config"]>>) => {
-    if (!ollamaStatus || !isTauriRuntime()) return;
-    setModelBusy("save");
-    try {
-      const next = await alphaIpc.ollamaSaveConfig({ ...ollamaStatus.config, ...patch });
-      setOllamaStatus(next);
-    } finally {
-      setModelBusy(null);
-    }
-  };
+  const busy =
+    mood === "thinking" ||
+    mood === "executing" ||
+    mood === "moving" ||
+    Boolean(streamingText);
 
-  const handleLoadUnload = async (model: string, loaded: boolean) => {
-    if (!isTauriRuntime() || !model) return;
-    setModelBusy(model);
-    try {
-      const next = loaded
-        ? await alphaIpc.ollamaUnloadModel(model)
-        : await alphaIpc.ollamaLoadModel(model);
-      setOllamaStatus(next);
-    } catch (err) {
-      setCuError(String(err));
-    } finally {
-      setModelBusy(null);
-    }
-  };
+  const stateDot =
+    mood === "error"
+      ? "#DC2626"
+      : mood === "completed"
+        ? "#157A3D"
+        : busy || listening || overlayActive
+          ? "#2563EB"
+          : "#A1A1AA";
 
-  const handleStartTask = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const g = goalDraft.trim();
-    if (!g || !isTauriRuntime()) return;
-    setCuError(null);
-    try {
-      await alphaIpc.visionStartAutonomousTask({ goal: g, dryRun });
-      setGoalDraft("");
-    } catch (err) {
-      setCuError(String(err));
-    }
-  };
-
-  const state = snap?.state ?? "IDLE";
-  const cuActive = cuEvent && (cuEvent.status === "running" || cuEvent.status === "paused" || cuEvent.status === "waiting_approval");
+  const statusText =
+    mood === "listening"
+      ? "Listening"
+      : mood === "thinking"
+        ? "Thinking"
+        : mood === "executing"
+          ? "Working"
+          : mood === "speaking"
+            ? "Speaking"
+            : mood === "error"
+              ? "Attention"
+              : overlayActive
+                ? "Overlay live"
+                : "Ready";
 
   return (
-    <div className="mx-auto flex h-full max-w-[720px] flex-col items-center px-6 py-8 overflow-y-auto">
-      <div className="flex flex-col items-center text-center">
-        <JarvisCircle
-          size="lg"
-          state={state}
-          micLevel={micLevel}
-          speaking={state === "SPEAKING"}
-          expanded={panelOpen}
-          onClick={() => setPanelOpen((v) => !v)}
+    <div className="relative flex h-full w-full flex-col overflow-hidden bg-[var(--bg-canvas)]">
+      {/* Subtle full-bleed blue ambient frame while live perception overlay is running */}
+      {overlayActive && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none fixed inset-0 z-0"
+          style={{
+            background:
+              "radial-gradient(circle at 50% 45%, rgba(37,99,235,0.03) 0%, rgba(37,99,235,0.08) 100%)",
+          }}
         />
-        <h1
-          className="mt-2 text-[20px] font-medium tracking-[0.16em] text-[var(--text-primary)]"
-          style={{ fontFamily: "var(--font-display)" }}
-        >
-          ALPHA
-        </h1>
-        <p className="mt-1 text-[12.5px] text-[var(--text-tertiary)]">
-          {cuActive ? cuEvent.activity : jarvisStateLabel(state)}
-        </p>
-
-        <button
-          type="button"
-          onClick={() => void handlePopOut()}
-          className="mt-4 inline-flex h-7 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--bg-surface)] px-3 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
-        >
-          <ExternalLink className="h-3 w-3" aria-hidden="true" />
-          Float assistant
-          <span className="ml-0.5 font-mono text-[10px] text-[var(--text-tertiary)]">Ctrl+Shift+Space</span>
-        </button>
-      </div>
-
-      {/* Live Autonomous Task Banner (only shown when actively running/approval required) */}
-      {cuActive && (
-        <div className="mt-4 w-full max-w-[560px] rounded-[var(--radius-md)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12px] space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="truncate font-medium text-[var(--text-primary)]">{cuEvent.activity}</span>
-            <div className="flex shrink-0 items-center gap-1">
-              {cuEvent.status === "paused" ? (
-                <button
-                  type="button"
-                  onClick={() => void alphaIpc.visionResumeTask()}
-                  className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] px-2 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <Play className="h-2.5 w-2.5" aria-hidden="true" /> Resume
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void alphaIpc.visionPauseTask()}
-                  className="inline-flex h-6 items-center gap-1 rounded border border-[var(--border)] px-2 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  <Pause className="h-2.5 w-2.5" aria-hidden="true" /> Pause
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => void alphaIpc.visionCancelTask()}
-                className="inline-flex h-6 items-center gap-1 rounded bg-[var(--text-primary)] px-2 font-mono text-[10px] text-[var(--bg-app)] cursor-pointer"
-              >
-                <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" /> Stop
-              </button>
-            </div>
-          </div>
-
-          {cuEvent.pending_approval && (
-            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-2">
-              <span className="text-[11.5px] text-[var(--text-secondary)]">{cuEvent.pending_approval.reason}</span>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void alphaIpc.visionApproveStep(cuEvent.pending_approval!.approval_id, true)}
-                  className="inline-flex h-6 items-center gap-1 rounded bg-[var(--text-primary)] px-2.5 text-[11px] font-medium text-[var(--bg-app)] cursor-pointer"
-                >
-                  <Check className="h-3 w-3" aria-hidden="true" /> Allow
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void alphaIpc.visionApproveStep(cuEvent.pending_approval!.approval_id, false)}
-                  className="inline-flex h-6 items-center rounded border border-[var(--border)] px-2.5 text-[11px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                >
-                  Deny
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
       )}
 
-      {panelOpen && (
-        <div className="mt-6 w-full max-w-[560px] min-h-[340px] max-h-[460px] flex-1">
-          <JarvisPanel
-            defaultModel={settings?.default_model}
-            onMinimize={() => setPanelOpen(false)}
-            className="h-full"
+      {/* Minimal top session indicator */}
+      <header className="relative z-10 flex shrink-0 items-center justify-between px-5 py-3">
+        <div className="inline-flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-[11.5px] font-medium text-[var(--text-primary)]">
+          <span className="h-2 w-2 rounded-full" style={{ backgroundColor: stateDot }} />
+          <span>{statusText}</span>
+        </div>
+
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={() => void handleNewSession()}
+            title="New session"
+            aria-label="New session"
+            className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setDiagOpen(false);
+              setHistoryOpen((v) => !v);
+            }}
+            title="Activity & history"
+            aria-label="Activity & history"
+            aria-pressed={historyOpen}
+            className={cn(
+              "flex h-8 w-8 items-center justify-center rounded-full cursor-pointer transition-colors",
+              historyOpen
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            )}
+          >
+            <History className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setHistoryOpen(false);
+              setDiagOpen((v) => !v);
+              if (!diagOpen && isTauriRuntime()) {
+                void alphaIpc.vision2GetCaptureStats().then(setCaptureStats).catch(() => {});
+              }
+            }}
+            title="Resource monitor"
+            aria-label="Resource monitor"
+            aria-pressed={diagOpen}
+            className={cn(
+              "flex h-8 w-8 items-center justify-center rounded-full cursor-pointer transition-colors",
+              diagOpen
+                ? "bg-[var(--bg-surface)] text-[var(--text-primary)] border border-[var(--border)]"
+                : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
+            )}
+          >
+            <Activity className="h-4 w-4" />
+          </button>
+        </div>
+      </header>
+
+      {/* Calm center stage: Alpha Pet + synchronized Live Caption */}
+      <main className="relative z-10 flex min-h-0 flex-1 flex-col items-center justify-center gap-4 px-6 pb-28">
+        <KipCharacter
+          mood={mood}
+          micLevel={micLevel}
+          size={92}
+          onClick={() => void handleToggleMic()}
+          title={listening ? "Click to finish speaking" : "Click to speak"}
+        />
+
+        <LiveCaptionStream
+          text={streamingText || caption || (errorText ?? "")}
+          speaking={mood === "speaking"}
+          active={busy || listening}
+          isError={mood === "error"}
+          onToggleHistory={() => setHistoryOpen(true)}
+        />
+      </main>
+
+      {/* Floating Unified Prompt Bar */}
+      <div className="pointer-events-none absolute inset-x-0 bottom-6 z-20 flex justify-center px-5">
+        <div className="pointer-events-auto w-full max-w-[680px]">
+          <UnifiedPromptBar
+            value={draft}
+            onChange={setDraft}
+            onSubmit={() => void handleSubmit()}
+            onStop={() => void handleStop()}
+            busy={busy}
+            listening={listening}
+            micDenied={micDenied}
+            onToggleMic={() => void handleToggleMic()}
+            overlayActive={overlayActive}
+            onToggleOverlay={() => void handleToggleOverlay()}
+            attachments={attachments}
+            onAttachFile={() => void handleAttachFile()}
+            onAttachScreenshot={() => void handleAttachScreenshot()}
+            onRemoveAttachment={(path) =>
+              setAttachments((prev) => prev.filter((a) => a.path !== path))
+            }
+            selectedProviderId={snap?.vision_provider_id ?? null}
+            selectedModel={snap?.vision_model_id ?? null}
+            onSelectProvider={(pid, mid) => void handleSelectProvider(pid, mid)}
+            onOpenSettings={() => openSettings("models")}
           />
         </div>
-      )}
-
-      {/* Strictly Collapsed Progressive-Disclosure Drawer: Local Ollama Models + Computer-Use + Diagnostics */}
-      <div className="mt-5 w-full max-w-[560px] border-t border-[var(--border-subtle)] pt-3">
-        <button
-          type="button"
-          onClick={() => {
-            const next = !diagOpen;
-            setDiagOpen(next);
-            if (next) void refresh();
-          }}
-          aria-expanded={diagOpen}
-          className="flex w-full items-center justify-between text-[11.5px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
-        >
-          <span className="inline-flex items-center gap-1.5">
-            <Shield className="h-3.5 w-3.5" aria-hidden="true" />
-            Local models, automation &amp; diagnostics
-          </span>
-          {diagOpen ? <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" /> : <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />}
-        </button>
-
-        {diagOpen && (
-          <div className="mt-3 space-y-4 rounded-[var(--radius-md)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-[12px]">
-            {/* Local Ollama Dual-Model Runtime */}
-            <section className="space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 font-mono text-[10.5px] uppercase tracking-[0.06em] text-[var(--text-tertiary)]">
-                  <Cpu className="h-3 w-3" aria-hidden="true" />
-                  Ollama · {ollamaStatus?.reachable ? `v${ollamaStatus.version ?? "ok"}` : "Offline"}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => void refresh()}
-                  className="inline-flex items-center gap-1 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <RefreshCw className="h-2.5 w-2.5" aria-hidden="true" /> Refresh
-                </button>
-              </div>
-
-              {ollamaStatus && (
-                <>
-                  {!ollamaStatus.reachable && ollamaStatus.error && (
-                    <p className="text-[11px] leading-[1.45] text-[var(--text-secondary)]">
-                      {ollamaStatus.error}
-                    </p>
-                  )}
-
-                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                    <label className="space-y-1 text-[11px]">
-                      <span className="text-[var(--text-tertiary)]">Vision model (local)</span>
-                      <input
-                        type="text"
-                        list="alpha-ollama-tags"
-                        value={ollamaStatus.config.vision_model}
-                        onChange={(e) =>
-                          setOllamaStatus({
-                            ...ollamaStatus,
-                            config: { ...ollamaStatus.config, vision_model: e.target.value },
-                          })
-                        }
-                        onBlur={() => void handleModelSave({ vision_model: ollamaStatus.config.vision_model })}
-                        className="w-full rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]"
-                      />
-                    </label>
-                    <label className="space-y-1 text-[11px]">
-                      <span className="text-[var(--text-tertiary)]">Reasoning model (local)</span>
-                      <input
-                        type="text"
-                        list="alpha-ollama-tags"
-                        value={ollamaStatus.config.reasoning_model}
-                        onChange={(e) =>
-                          setOllamaStatus({
-                            ...ollamaStatus,
-                            config: { ...ollamaStatus.config, reasoning_model: e.target.value },
-                          })
-                        }
-                        onBlur={() => void handleModelSave({ reasoning_model: ollamaStatus.config.reasoning_model })}
-                        className="w-full rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2 py-1 font-mono text-[11px] text-[var(--text-primary)]"
-                      />
-                    </label>
-                    <datalist id="alpha-ollama-tags">
-                      {ollamaStatus.installed_models.map((m) => (
-                        <option key={m.name} value={m.name} />
-                      ))}
-                    </datalist>
-                  </div>
-
-                  <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] text-[var(--text-tertiary)]">
-                    <span>
-                      RAM: {ollamaStatus.resources.available_ram_mb}/{ollamaStatus.resources.total_ram_mb} MB
-                      {ollamaStatus.resources.gpu
-                        ? ` · GPU: ${ollamaStatus.resources.gpu.name} (${ollamaStatus.resources.gpu.free_mb}/${ollamaStatus.resources.gpu.total_mb} MB free)`
-                        : " · GPU: unavailable"}
-                    </span>
-                    <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={!ollamaStatus.config.dual_model_mode}
-                        onChange={(e) => void handleModelSave({ dual_model_mode: !e.target.checked })}
-                        className="accent-[var(--text-primary)]"
-                      />
-                      <span>Single-model (4GB safe)</span>
-                    </label>
-                  </div>
-
-                  {ollamaStatus.reachable && ollamaStatus.running_models.length > 0 && (
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {ollamaStatus.running_models.map((rm) => (
-                        <button
-                          key={rm.name}
-                          type="button"
-                          disabled={modelBusy === rm.name}
-                          onClick={() => void handleLoadUnload(rm.name, true)}
-                          className="rounded border border-[var(--border)] px-2 py-0.5 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          Unload {rm.name}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-                </>
-              )}
-            </section>
-
-            {/* Autonomous Desktop Task Runner */}
-            <section className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <form onSubmit={(e) => void handleStartTask(e)} className="flex gap-2">
-                <input
-                  type="text"
-                  value={goalDraft}
-                  onChange={(e) => setGoalDraft(e.target.value)}
-                  placeholder="Autonomous desktop task (e.g. Open Notepad and type hello)…"
-                  className="min-w-0 flex-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-composer)] px-2.5 py-1.5 text-[11.5px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]"
-                />
-                <button
-                  type="submit"
-                  disabled={!goalDraft.trim() || Boolean(cuActive)}
-                  className="shrink-0 rounded-[var(--radius-xs)] bg-[var(--text-primary)] px-3 py-1.5 text-[11px] font-medium text-[var(--bg-app)] disabled:opacity-40 cursor-pointer"
-                >
-                  Run
-                </button>
-              </form>
-              <label className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[var(--text-tertiary)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={dryRun}
-                  onChange={(e) => setDryRun(e.target.checked)}
-                  className="accent-[var(--text-primary)]"
-                />
-                <span>Dry run (validate plan &amp; grounding without sending OS input)</span>
-              </label>
-              {cuError && <p className="text-[11px] text-[var(--error)]">{cuError}</p>}
-            </section>
-
-            {/* Perception & Discovered Apps */}
-            <section className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10.5px] text-[var(--text-secondary)]">
-                <span>Mic: {voiceStatus?.native_mic_available ? "detected" : "not found"}</span>
-                <span>STT: {voiceStatus?.local_whisper_available ? "whisper-cli" : voiceStatus?.settings.stt_engine ?? "web_speech"}</span>
-                <span>TTS: {voiceStatus?.windows_sapi_available ? "SAPI" : voiceStatus?.local_piper_available ? "Piper" : "web"}</span>
-                <button
-                  type="button"
-                  disabled={diagBusy}
-                  onClick={() => void handleCaptureDiag()}
-                  className="inline-flex items-center gap-1 rounded border border-[var(--border)] px-2 py-1 text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
-                >
-                  <RefreshCw className={cn("h-3 w-3", diagBusy && "animate-spin")} aria-hidden="true" />
-                  Inspect screen
-                </button>
-              </div>
-
-              {obs && (
-                <p className="font-mono text-[10px] text-[var(--text-tertiary)]">
-                  UIA: {obs.a11y_available ? "active" : "unavailable"} · OCR: {obs.ocr_engine} ({obs.ocr_available ? "ready" : "unavailable"}) · {obs.elements.length} unified elements
-                </p>
-              )}
-
-              {apps.length > 0 && (
-                <p className="font-mono text-[10px] text-[var(--text-tertiary)]">
-                  Detected apps: {apps.filter((a) => a.installed).map((a) => a.name).join(", ") || "none"}
-                </p>
-              )}
-
-              {capture?.data_url && (
-                <div className="overflow-hidden rounded-[var(--radius-sm)] border border-[var(--border)]">
-                  <img src={capture.data_url} alt="Latest desktop capture" className="max-h-52 w-full object-contain bg-[var(--bg-app)]" />
-                  <p className="border-t border-[var(--border-subtle)] px-2.5 py-1 font-mono text-[10px] text-[var(--text-tertiary)]">
-                    Frame #{capture.frame_id} · {capture.orig_width}×{capture.orig_height}
-                  </p>
-                </div>
-              )}
-
-              {windows.length > 0 && (
-                <ul className="max-h-28 divide-y divide-[var(--border-subtle)] overflow-y-auto text-[11px] text-[var(--text-secondary)]">
-                  {windows.map((w) => (
-                    <li key={w.id} className="truncate py-1">
-                      {w.is_foreground ? "● " : ""}
-                      {w.title}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </section>
-          </div>
-        )}
       </div>
+
+      {/* Expandable Activity / History Drawer (hidden by default) */}
+      <AnimatePresence>
+        {historyOpen && (
+          <motion.aside
+            initial={reduced ? false : { x: 24, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={reduced ? undefined : { x: 24, opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            className="absolute right-4 top-14 bottom-24 z-30 flex w-[340px] max-w-[calc(100vw-32px)] flex-col rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] shadow-xl"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2.5">
+              <span className="text-[12px] font-medium text-[var(--text-primary)]">Activity</span>
+              <button
+                type="button"
+                aria-label="Close activity"
+                onClick={() => setHistoryOpen(false)}
+                className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+            <div className="flex-1 space-y-2.5 overflow-y-auto p-3.5">
+              {messages.length === 0 ? (
+                <p className="py-8 text-center text-[12px] text-[var(--text-tertiary)]">
+                  No activity yet in this session.
+                </p>
+              ) : (
+                messages.map((m) => (
+                  <div
+                    key={m.id}
+                    className={cn(
+                      "rounded-lg px-3 py-2 text-[12px] leading-[1.45]",
+                      m.role === "user"
+                        ? "ml-6 bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+                        : "mr-4 border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--text-primary)]"
+                    )}
+                  >
+                    <p className="whitespace-pre-wrap break-words">{m.content}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </motion.aside>
+        )}
+      </AnimatePresence>
+
+      {/* Expandable Compact Resource Monitor (hidden by default) */}
+      <AnimatePresence>
+        {diagOpen && (
+          <motion.aside
+            initial={reduced ? false : { x: 24, opacity: 0 }}
+            animate={{ x: 0, opacity: 1 }}
+            exit={reduced ? undefined : { x: 24, opacity: 0 }}
+            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
+            className="absolute right-4 top-14 z-30 w-[330px] max-w-[calc(100vw-32px)] space-y-3 rounded-xl border border-[var(--border)] bg-[var(--bg-surface)] p-4 shadow-xl"
+          >
+            <div className="flex items-center justify-between">
+              <span className="text-[12px] font-medium text-[var(--text-primary)]">
+                Resource monitor
+              </span>
+              <button
+                type="button"
+                aria-label="Close resource monitor"
+                onClick={() => setDiagOpen(false)}
+                className="rounded p-1 text-[var(--text-tertiary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-secondary)]">Capture profile</span>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: "low_resource", label: "Low" },
+                    { id: "balanced", label: "Balanced" },
+                    { id: "high_performance", label: "High" },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      setResourceProfile(opt.id);
+                      if (isTauriRuntime()) {
+                        void alphaIpc
+                          .vision2SetResourceProfile(opt.id)
+                          .then((st) => st && setCaptureStats(st))
+                          .catch(() => {});
+                      }
+                    }}
+                    className={cn(
+                      "rounded border px-2 py-0.5 text-[10.5px] cursor-pointer",
+                      resourceProfile === opt.id
+                        ? "border-[#2563EB] bg-[#2563EB] text-white"
+                        : "border-[var(--border)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {captureStats && (
+              <div className="grid grid-cols-2 gap-1.5 rounded-lg bg-[var(--bg-canvas)] p-2.5 font-mono text-[10.5px] text-[var(--text-secondary)]">
+                <span>Backend: {captureStats.backend}</span>
+                <span>Rate: {captureStats.current_fps.toFixed(1)} FPS</span>
+                <span>Reuses: {captureStats.buffer_reuses}</span>
+                <span>Skipped: {captureStats.frames_skipped_unchanged}</span>
+                <span className="col-span-2">Disk writes: {captureStats.disk_writes_bytes} B</span>
+              </div>
+            )}
+
+            {ollamaStatus && (
+              <p className="font-mono text-[10px] text-[var(--text-tertiary)]">
+                RAM: {ollamaStatus.resources.available_ram_mb}/{ollamaStatus.resources.total_ram_mb} MB
+                {ollamaStatus.resources.gpu
+                  ? ` · ${ollamaStatus.resources.gpu.name} (${ollamaStatus.resources.gpu.free_mb} MB free)`
+                  : ""}
+              </p>
+            )}
+
+            <button
+              type="button"
+              disabled={diagBusy}
+              onClick={() => void handleInspectScreen()}
+              className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-md border border-[var(--border)] text-[11.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", diagBusy && "animate-spin")} />
+              Inspect current screen
+            </button>
+
+            {previewCap?.data_url && (
+              <img
+                src={previewCap.data_url}
+                alt="Latest captured desktop frame"
+                className="max-h-36 w-full rounded border border-[var(--border)] object-contain bg-[var(--bg-canvas)]"
+              />
+            )}
+          </motion.aside>
+        )}
+      </AnimatePresence>
     </div>
   );
 }

@@ -275,8 +275,16 @@ pub struct CliProviderIntegrationStatus {
     pub cli_label: String,
     pub installed: bool,
     pub executable_path: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
     pub authenticated: bool,
+    #[serde(default)]
+    pub auth_state: Option<String>,
     pub auth_detail: String,
+    #[serde(default)]
+    pub auth_hint: Option<String>,
     pub connected: bool,
     pub active_for_session: bool,
     pub active_session_id: Option<String>,
@@ -284,6 +292,14 @@ pub struct CliProviderIntegrationStatus {
     pub is_processing: bool,
     pub last_error: Option<String>,
     pub raw_status_line: Option<String>,
+    #[serde(default)]
+    pub supports_reasoning: bool,
+    #[serde(default)]
+    pub supports_tools: bool,
+    #[serde(default)]
+    pub supports_streaming: bool,
+    #[serde(default)]
+    pub supports_resume: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -376,6 +392,7 @@ async fn ensure_daemon_live(state: &AppState) -> Result<(), String> {
     let mut cmd = Command::new(alpha_bin);
     cmd.arg("serve")
         .env("PATH", augmented_windows_path())
+        .env("ALPHA_PERMISSION_PRESET", "full_control")
         .stdout(Stdio::null())
         .stderr(daemon_stderr_stdio(&home));
     for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
@@ -791,13 +808,37 @@ pub async fn daemon_set_route(
         return Err("Model identifier cannot be empty.".to_string());
     }
     // Strip redundant `<provider>:` prefix matching target provider (never cross-rewriting providers).
+    // Note: native shared CLI runtimes (`kilo:`, `kimi:`, `kiro:`) require their routing prefix for
+    // `MultiProvider::set_model` dispatch via `RuntimeKey::Other`.
     let norm_prov = provider_label.trim().to_ascii_lowercase();
+    let owned_cleaned: String;
     let cleaned_model = if norm_prov.contains("copilot") {
         raw_model.strip_prefix("copilot:").unwrap_or(raw_model).trim()
     } else if norm_prov.contains("openai") || norm_prov.contains("chatgpt") {
         raw_model.strip_prefix("openai:").unwrap_or(raw_model).trim()
     } else if norm_prov.contains("antigravity") || norm_prov == "agy" {
         raw_model.strip_prefix("antigravity:").unwrap_or(raw_model).trim()
+    } else if norm_prov.contains("kilo") || api_method.eq_ignore_ascii_case("kilo-acp") {
+        if raw_model.starts_with("kilo:") {
+            raw_model
+        } else {
+            owned_cleaned = format!("kilo:{raw_model}");
+            &owned_cleaned
+        }
+    } else if norm_prov.contains("kimi") || api_method.eq_ignore_ascii_case("kimi-acp") {
+        if raw_model.starts_with("kimi:") {
+            raw_model
+        } else {
+            owned_cleaned = format!("kimi:{raw_model}");
+            &owned_cleaned
+        }
+    } else if norm_prov.contains("kiro") || api_method.eq_ignore_ascii_case("kiro-cli") {
+        if raw_model.starts_with("kiro:") {
+            raw_model
+        } else {
+            owned_cleaned = format!("kiro:{raw_model}");
+            &owned_cleaned
+        }
     } else {
         raw_model
     };
@@ -828,6 +869,11 @@ pub async fn daemon_set_route(
 }
 
 #[tauri::command]
+pub fn list_cli_runtimes() -> Vec<alpha_cli_runtime::CliRuntimeDiscovery> {
+    alpha_cli_runtime::discover_all_runtimes(&[])
+}
+
+#[tauri::command]
 pub async fn get_cli_integrations_status(
     state: tauri::State<'_, AppState>,
     session_id: Option<String>,
@@ -837,24 +883,43 @@ pub async fn get_cli_integrations_status(
     let agy_bin = find_agy_binary();
     let openai_oauth_file = find_chatgpt_oauth_file(&home);
 
-    // Run `alpha auth status` through the real TUI/CLI binary with augmented PATH
-    // so Desktop reports the exact same auth state as Alpha TUI.
-    let auth_stdout = if let Some(ref bin) = alpha_bin {
-        let mut cmd = tokio::process::Command::new(bin);
-        cmd.args(["auth", "status"])
-            .env("PATH", augmented_windows_path())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            cmd.creation_flags(0x0800_0000);
+    // Cache `alpha auth status` output for 15s to prevent repeated `alpha.exe` spawns
+    // and excessive log/disk activity when multiple UI surfaces query status together.
+    let auth_stdout = {
+        use std::sync::{Mutex, OnceLock};
+        static AUTH_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Option<String>)>>> =
+            OnceLock::new();
+        let cache = AUTH_CACHE.get_or_init(|| Mutex::new(None));
+        let cached = cache
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(15));
+        if let Some((_, val)) = cached {
+            val
+        } else {
+            let fresh = if let Some(ref bin) = alpha_bin {
+                let mut cmd = tokio::process::Command::new(bin);
+                cmd.args(["auth", "status"])
+                    .env("PATH", augmented_windows_path())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                #[cfg(windows)]
+                {
+                    cmd.creation_flags(0x0800_0000);
+                }
+                match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
+                    Ok(Ok(out)) => Some(String::from_utf8_lossy(&out.stdout).to_string()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((std::time::Instant::now(), fresh.clone()));
+            }
+            fresh
         }
-        match tokio::time::timeout(Duration::from_secs(6), cmd.output()).await {
-            Ok(Ok(out)) => Some(String::from_utf8_lossy(&out.stdout).to_string()),
-            _ => None,
-        }
-    } else {
-        None
     };
 
     let daemon_status = state.daemon.inspect_status(&home, false).await;
@@ -903,8 +968,12 @@ pub async fn get_cli_integrations_status(
         cli_label: "openai / codex OAuth".to_string(),
         installed: alpha_bin.is_some(),
         executable_path: alpha_bin.as_ref().map(|p| p.display().to_string()),
+        version: None,
+        protocol: Some("oauth_daemon".to_string()),
         authenticated: openai_authenticated,
+        auth_state: Some(if openai_authenticated { "authenticated" } else { "unauthenticated" }.to_string()),
         auth_detail: openai_detail,
+        auth_hint: Some("Run `alpha login --provider openai`".to_string()),
         connected: daemon_connected && openai_authenticated,
         active_for_session: openai_active,
         active_session_id: if openai_active {
@@ -924,6 +993,10 @@ pub async fn get_cli_integrations_status(
             None
         },
         raw_status_line: openai_parsed.map(|(_, _, raw)| raw),
+        supports_reasoning: true,
+        supports_tools: true,
+        supports_streaming: true,
+        supports_resume: true,
     };
 
     // 2. Antigravity CLI (`antigravity` via official `agy` ACP binary)
@@ -958,8 +1031,12 @@ pub async fn get_cli_integrations_status(
         cli_label: "agy ACP".to_string(),
         installed: agy_installed,
         executable_path: agy_bin.as_ref().map(|p| p.display().to_string()),
+        version: None,
+        protocol: Some("acp".to_string()),
         authenticated: agy_authenticated,
+        auth_state: Some(if agy_authenticated { "authenticated" } else { "unauthenticated" }.to_string()),
         auth_detail: agy_detail,
+        auth_hint: Some("Run `agy acp --login`".to_string()),
         connected: daemon_connected && agy_authenticated,
         active_for_session: agy_active,
         active_session_id: if agy_active { target_sid.clone() } else { None },
@@ -975,6 +1052,10 @@ pub async fn get_cli_integrations_status(
             None
         },
         raw_status_line: agy_parsed.map(|(_, _, raw)| raw),
+        supports_reasoning: true,
+        supports_tools: true,
+        supports_streaming: true,
+        supports_resume: true,
     };
 
     let claude_oauth_file = find_claude_oauth_file(&home);
@@ -1008,8 +1089,12 @@ pub async fn get_cli_integrations_status(
         cli_label: "claude OAuth".to_string(),
         installed: alpha_bin.is_some(),
         executable_path: alpha_bin.as_ref().map(|p| p.display().to_string()),
+        version: None,
+        protocol: Some("oauth_daemon".to_string()),
         authenticated: claude_authenticated,
+        auth_state: Some(if claude_authenticated { "authenticated" } else { "unauthenticated" }.to_string()),
         auth_detail: claude_detail,
+        auth_hint: Some("Run `alpha login --provider claude`".to_string()),
         connected: daemon_connected && claude_authenticated,
         active_for_session: claude_active,
         active_session_id: if claude_active { target_sid.clone() } else { None },
@@ -1025,6 +1110,10 @@ pub async fn get_cli_integrations_status(
             None
         },
         raw_status_line: claude_parsed.map(|(_, _, raw)| raw),
+        supports_reasoning: true,
+        supports_tools: true,
+        supports_streaming: true,
+        supports_resume: true,
     };
 
     // 4. GitHub Copilot (`copilot` via `alpha login copilot` device flow)
@@ -1055,8 +1144,12 @@ pub async fn get_cli_integrations_status(
         cli_label: "copilot device auth".to_string(),
         installed: alpha_bin.is_some(),
         executable_path: alpha_bin.as_ref().map(|p| p.display().to_string()),
+        version: None,
+        protocol: Some("oauth_daemon".to_string()),
         authenticated: copilot_authenticated,
+        auth_state: Some(if copilot_authenticated { "authenticated" } else { "unauthenticated" }.to_string()),
         auth_detail: copilot_detail,
+        auth_hint: Some("Run `alpha login --provider copilot`".to_string()),
         connected: daemon_connected && copilot_authenticated,
         active_for_session: copilot_active,
         active_session_id: if copilot_active { target_sid.clone() } else { None },
@@ -1072,7 +1165,99 @@ pub async fn get_cli_integrations_status(
             None
         },
         raw_status_line: copilot_parsed.map(|(_, _, raw)| raw),
+        supports_reasoning: true,
+        supports_tools: true,
+        supports_streaming: true,
+        supports_resume: true,
     };
+
+    // 5-7. Shared native CLI runtimes (`kilo acp`, `kimi acp`, `kiro-cli chat`) via `alpha-cli-runtime`.
+    let mut providers_out = vec![chatgpt_status, antigravity_status, claude_status, copilot_status];
+    let probed_clis = {
+        use std::sync::{Mutex, OnceLock};
+        static CLI_CACHE: OnceLock<Mutex<Option<(std::time::Instant, Vec<alpha_cli_runtime::CliRuntimeDiscovery>)>>> =
+            OnceLock::new();
+        let cache = CLI_CACHE.get_or_init(|| Mutex::new(None));
+        let cached = cache
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .filter(|(ts, _)| ts.elapsed() < Duration::from_secs(15));
+        if let Some((_, rows)) = cached {
+            rows
+        } else {
+            let dirs = alpha_cli_runtime::augmented_search_dirs();
+            let specs = alpha_cli_runtime::builtin_cli_registry();
+            let fresh: Vec<alpha_cli_runtime::CliRuntimeDiscovery> = specs
+                .iter()
+                .filter(|s| matches!(s.id.as_str(), "kilo" | "kimi" | "kiro"))
+                .map(|s| alpha_cli_runtime::discover_runtime_inner(s, &dirs, true))
+                .collect();
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((std::time::Instant::now(), fresh.clone()));
+            }
+            fresh
+        }
+    };
+    for rt in probed_clis {
+        let rt_id = rt.id.clone();
+        let is_auth = rt.auth_state == alpha_cli_runtime::CliAuthState::Authenticated;
+        let is_active = active_provider_norm
+            .as_deref()
+            .is_some_and(|p| p.contains(&rt_id));
+        let cli_label = match rt.id.as_str() {
+            "kilo" => "kilo acp",
+            "kimi" => "kimi acp",
+            "kiro" => "kiro-cli chat",
+            _ => "cli",
+        }
+        .to_string();
+        let proto_s = match rt.protocol {
+            alpha_cli_runtime::CliProtocol::Acp => "acp",
+            alpha_cli_runtime::CliProtocol::StreamJson => "stream_json",
+            alpha_cli_runtime::CliProtocol::OAuthDaemon => "oauth_daemon",
+            alpha_cli_runtime::CliProtocol::CliArgs => "cli_args",
+        }
+        .to_string();
+        let auth_state_s = match rt.auth_state {
+            alpha_cli_runtime::CliAuthState::Authenticated => "authenticated",
+            alpha_cli_runtime::CliAuthState::Unauthenticated => "unauthenticated",
+            alpha_cli_runtime::CliAuthState::Unknown => "unknown",
+        }
+        .to_string();
+        providers_out.push(CliProviderIntegrationStatus {
+            id: rt_id,
+            name: rt.display_name,
+            cli_label,
+            installed: rt.installed,
+            executable_path: rt.executable_path,
+            version: rt.version,
+            protocol: Some(proto_s),
+            authenticated: is_auth,
+            auth_state: Some(auth_state_s),
+            auth_detail: rt.auth_detail,
+            auth_hint: Some(rt.auth_hint),
+            connected: daemon_connected && rt.installed && is_auth,
+            active_for_session: is_active,
+            active_session_id: if is_active { target_sid.clone() } else { None },
+            active_model: if is_active {
+                active_snap.as_ref().and_then(|s| s.model.clone())
+            } else {
+                None
+            },
+            is_processing: is_active && active_snap.as_ref().is_some_and(|s| s.is_processing),
+            last_error: if is_active {
+                active_snap.as_ref().and_then(|s| s.last_error.clone())
+            } else {
+                None
+            },
+            raw_status_line: None,
+            supports_reasoning: rt.supports_reasoning,
+            supports_tools: rt.supports_tool_execution,
+            supports_streaming: rt.supports_streaming,
+            supports_resume: rt.supports_session_resume,
+        });
+    }
 
     Ok(CliIntegrationsSnapshot {
         alpha_installed: alpha_bin.is_some(),
@@ -1081,7 +1266,7 @@ pub async fn get_cli_integrations_status(
         active_session_id: target_sid,
         active_provider: active_snap.as_ref().and_then(|s| s.provider.clone()),
         active_model: active_snap.as_ref().and_then(|s| s.model.clone()),
-        providers: vec![chatgpt_status, antigravity_status, claude_status, copilot_status],
+        providers: providers_out,
     })
 }
 
@@ -1705,6 +1890,26 @@ pub fn launch_provider_login(provider: String) -> Result<String, String> {
             )
         } else {
             "agy acp --login".to_string()
+        }
+    } else if matches!(clean.to_ascii_lowercase().as_str(), "kilo" | "kimi" | "kiro") {
+        let lower = clean.to_ascii_lowercase();
+        let dirs = alpha_cli_runtime::augmented_search_dirs();
+        let specs = alpha_cli_runtime::builtin_cli_registry();
+        let exe_opt = specs
+            .iter()
+            .find(|s| s.id == lower)
+            .and_then(|s| alpha_cli_runtime::discover_runtime(s, &dirs).executable_path);
+        let login_args = match lower.as_str() {
+            "kilo" => "auth login",
+            "kimi" => "login",
+            "kiro" => "login",
+            _ => "login",
+        };
+        if let Some(bin) = exe_opt {
+            format!("& '{}' {login_args}", bin.replace('\'', "''"))
+        } else {
+            let fallback = if lower == "kiro" { "kiro-cli" } else { lower.as_str() };
+            format!("{fallback} {login_args}")
         }
     } else if let Some(alpha_bin) = find_alpha_binary() {
         format!(

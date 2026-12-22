@@ -260,6 +260,9 @@ pub use self::state::{ProviderModelSelectionSource, ProviderRuntimeState, Provid
 pub use session_restore::*;
 
 pub(crate) const GROK_BUILD_PROFILE_ID: &str = "grok-build";
+pub(crate) const KILO_PROFILE_ID: &str = "kilo";
+pub(crate) const KIMI_PROFILE_ID: &str = "kimi";
+pub(crate) const KIRO_PROFILE_ID: &str = "kiro";
 
 /// MultiProvider wraps multiple providers and allows seamless model switching
 pub struct MultiProvider {
@@ -1521,6 +1524,20 @@ impl MultiProvider {
         if let Some(grok) = ProviderRegistry::new(self).compatible_profile(GROK_BUILD_PROFILE_ID) {
             self.spawn_post_auth_model_refresh(grok, "Grok Build");
         }
+        for (profile_id, runtime_key, label) in [
+            (KILO_PROFILE_ID, external::KILO_RUNTIME, "Kilo Code CLI"),
+            (KIMI_PROFILE_ID, external::KIMI_RUNTIME, "Kimi Code CLI"),
+            (KIRO_PROFILE_ID, external::KIRO_RUNTIME, "Kiro CLI"),
+        ] {
+            if registry.compatible_profile(profile_id).is_none()
+                && let Some(rt) = external::instantiate_external_provider(runtime_key)
+            {
+                registry.install_compatible_profile(profile_id, rt);
+            }
+            if let Some(rt) = registry.compatible_profile(profile_id) {
+                self.spawn_post_auth_model_refresh(rt, label);
+            }
+        }
         crate::logging::auth_event("auth_changed_completed", "multi-provider", &[]);
     }
 
@@ -2088,6 +2105,29 @@ impl Provider for MultiProvider {
             registry.set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
             self.set_active_provider(ActiveProvider::OpenRouter);
             return Ok(());
+        }
+
+        for (prefix, profile_id, runtime_key, label) in [
+            ("kilo:", KILO_PROFILE_ID, external::KILO_RUNTIME, "Kilo Code CLI"),
+            ("kimi:", KIMI_PROFILE_ID, external::KIMI_RUNTIME, "Kimi Code CLI"),
+            ("kiro:", KIRO_PROFILE_ID, external::KIRO_RUNTIME, "Kiro CLI"),
+        ] {
+            if let Some(target_model) = requested_model.strip_prefix(prefix) {
+                let target_model = target_model.trim();
+                if target_model.is_empty() {
+                    anyhow::bail!("{label} model cannot be empty");
+                }
+                let registry = ProviderRegistry::new(self);
+                let provider = registry
+                    .compatible_profile(profile_id)
+                    .or_else(|| external::instantiate_expected_external_provider(runtime_key))
+                    .ok_or_else(|| anyhow!("{label} runtime is not registered"))?;
+                provider.set_model(target_model)?;
+                registry.install_compatible_profile(profile_id, provider);
+                registry.set_active_compatible_profile(profile_id);
+                self.set_active_provider(ActiveProvider::OpenRouter);
+                return Ok(());
+            }
         }
 
         // `alpha:<model>` is the explicit spec for the ALPHA CODE subscription

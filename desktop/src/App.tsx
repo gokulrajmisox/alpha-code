@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { DesktopCompanionApp } from "./components/companion/DesktopCompanionApp";
 import { FloatingCommandBar } from "./components/shell/FloatingCommandBar";
+import { VisionHudOverlay } from "./components/vision/VisionHudOverlay";
 import { ConfirmDialog, ToastViewport } from "./components/shell/Overlays";
 import { useAppStore } from "./lib/app-store";
 import { ChatModelProvider } from "./lib/chat-model-store";
@@ -18,15 +19,20 @@ export default function App() {
   const [standaloneCompanion, setStandaloneCompanion] = useState(
     () => typeof window !== "undefined" && window.location.hash === "#companion"
   );
+  const [standaloneHud, setStandaloneHud] = useState(
+    () => typeof window !== "undefined" && window.location.hash === "#vision-hud"
+  );
 
   useEffect(() => {
     const sync = () => {
       const hash = window.location.hash;
       const isBar = hash === "#command-bar";
       const isComp = hash === "#companion";
+      const isHud = hash === "#vision-hud";
       setStandaloneBar(isBar);
       setStandaloneCompanion(isComp);
-      if (isBar || isComp) {
+      setStandaloneHud(isHud);
+      if (isBar || isComp || isHud) {
         document.documentElement.setAttribute("data-standalone-window", "true");
       } else {
         document.documentElement.removeAttribute("data-standalone-window");
@@ -43,6 +49,10 @@ export default function App() {
 
   if (standaloneCompanion) {
     return <DesktopCompanionApp standalone defaultModel={settings?.default_model} />;
+  }
+
+  if (standaloneHud) {
+    return <VisionHudOverlay />;
   }
 
   return (

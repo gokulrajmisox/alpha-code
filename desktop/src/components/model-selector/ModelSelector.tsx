@@ -36,6 +36,7 @@ const VISION_NAME_HINTS = [
   "gemini",
   "qwen-vl",
   "qwen2.5-vl",
+  "qwen3-vl",
   "llava",
   "pixtral",
   "vision",
@@ -62,6 +63,7 @@ export interface RecentModelEntry {
 export interface ModelSelectorSelection {
   providerId: string;
   model: string;
+  supportsVision?: boolean | null;
 }
 
 interface ModelRowItem {
@@ -116,6 +118,48 @@ function saveLocalRecentModel(entry: RecentModelEntry): RecentModelEntry[] {
     // ignore storage quota errors
   }
   return next;
+}
+
+function sanitizeDiscoveryError(raw: string): { headline: string; detail: string } {
+  const text = raw.replace(/<[^>]*>/g, " ").replace(/\\n/g, " ").replace(/\s+/g, " ").trim();
+  const lower = text.toLowerCase();
+  if (lower.includes("401") || lower.includes("unauthorized") || lower.includes("invalid api key") || lower.includes("api_key_invalid")) {
+    return {
+      headline: "Authentication required",
+      detail: "Credentials for this provider were rejected. Update them in Provider Management.",
+    };
+  }
+  if (lower.includes("429") || lower.includes("rate limit")) {
+    return {
+      headline: "Rate limit reached",
+      detail: "Too many discovery requests. Wait a moment and retry.",
+    };
+  }
+  if (lower.includes("connection refused") || lower.includes("econnrefused") || lower.includes("unreachable") || lower.includes("offline")) {
+    return {
+      headline: "Provider unavailable",
+      detail: "Could not reach this provider endpoint. Ensure the service is running and retry.",
+    };
+  }
+  const jsonStart = text.indexOf("{");
+  let clean = jsonStart > 0 ? text.slice(0, jsonStart).replace(/:\s*$/, "").trim() : text;
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(text.slice(jsonStart));
+      const inner =
+        parsed?.error?.message ||
+        (typeof parsed?.error === "string" ? parsed.error : "") ||
+        parsed?.message ||
+        "";
+      if (inner) clean = String(inner).slice(0, 140);
+    } catch {
+      clean = clean.slice(0, 140);
+    }
+  }
+  return {
+    headline: "Provider unavailable",
+    detail: clean.slice(0, 140) || "The selected provider's models could not be loaded.",
+  };
 }
 
 function formatContextK(tokens: number | null): string | null {
@@ -408,9 +452,61 @@ export function ModelSelector({
       }
     }
 
-    // Merge live `alpha serve` daemon catalog (all 39+ providers including Antigravity, OAuth, local).
+    // Merge live `alpha serve` daemon routes (preserving real provider, availability,
+    // auth status, and capability metadata for Antigravity, Kilo, Kimi, Kiro, OAuth, local).
+    const rawRoutes = Array.isArray(daemonCatalog?.available_model_routes)
+      ? (daemonCatalog.available_model_routes as Record<string, unknown>[])
+      : [];
+    for (const rec of rawRoutes) {
+      if (!rec || typeof rec !== "object") continue;
+      const modelId = String(rec.model ?? rec.id ?? "").trim();
+      if (!modelId) continue;
+      const providerName = String(rec.provider ?? rec.provider_id ?? "Shared Daemon").trim() || "Shared Daemon";
+      const providerId = providerName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "daemon";
+      if (activeProvider !== "all" && providerId !== activeProvider && !providerName.toLowerCase().includes(activeProvider.toLowerCase())) {
+        continue;
+      }
+      const key = `${providerId}::${modelId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const method = String(rec.api_method ?? "").toLowerCase();
+      const isCliAgent =
+        method.includes("acp") ||
+        method.includes("kiro") ||
+        providerId.includes("kilo") ||
+        providerId.includes("kimi") ||
+        providerId.includes("kiro") ||
+        providerId.includes("antigravity");
+      rows.push({
+        key,
+        providerId,
+        providerName,
+        modelId,
+        displayName: modelId.replace(/^(kilo|kimi|kiro|antigravity|grok-build):/, ""),
+        available: rec.available !== false,
+        isDefault: typeof rec.detail === "string" && rec.detail.toLowerCase().includes("default"),
+        local: providerId === "ollama" || providerId === "lmstudio" || isCliAgent,
+        contextLength:
+          typeof rec.context_window === "number"
+            ? rec.context_window
+            : typeof rec.context_length === "number"
+              ? rec.context_length
+              : null,
+        supportsVision: null,
+        supportsTools: isCliAgent ? true : null,
+        supportsStreaming: true,
+        supportsChat: true,
+        pricingInputPerM: null,
+        pricingOutputPerM: null,
+        inferenceProviders: typeof rec.detail === "string" && rec.detail ? [rec.detail] : [],
+        ownedBy: String(rec.api_method ?? providerName),
+        source: "discovered",
+      });
+    }
+
+    // Fallback: flat `available_models` / `models` entries not already covered by structured routes.
     const rawCatalog = (daemonCatalog?.available_models ?? daemonCatalog?.models) as unknown;
-    if (Array.isArray(rawCatalog)) {
+    if (rawRoutes.length === 0 && Array.isArray(rawCatalog)) {
       for (const item of rawCatalog) {
         let modelId = "";
         let providerId = "daemon";
@@ -536,7 +632,11 @@ export function ModelSelector({
           void alphaIpc.recordRecentModel(row.providerId, row.modelId).catch(() => {});
         }
       }
-      onSelect({ providerId: row.providerId, model: row.modelId });
+      onSelect({
+        providerId: row.providerId,
+        model: row.modelId,
+        supportsVision: row.supportsVision,
+      });
       onClose(true);
     },
     [onSelect, onClose, persistGlobalHistory]
@@ -599,7 +699,11 @@ export function ModelSelector({
         );
       }
       setManualModelDraft("");
-      onSelect({ providerId: activeProviderEntry.id, model: mid });
+      onSelect({
+        providerId: activeProviderEntry.id,
+        model: mid,
+        supportsVision: activeProviderEntry.capabilities.vision || null,
+      });
       onClose(true);
     } catch (err) {
       setManualError(String(err));
@@ -619,10 +723,10 @@ export function ModelSelector({
       label={title ?? (visionOnly ? "ALPHA VISION model selector" : "Model selector")}
       onClose={onClose}
     >
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-custom-nav="true">
-        {/* Search Header */}
-        <div className="flex items-center gap-2 border-b border-[var(--border-subtle)] px-3 py-2.5">
-          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]" data-custom-nav="true">
+        {/* Search Header (shrink-0, isolated from errors and results) */}
+        <div className="flex shrink-0 items-center gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5">
+          <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
           <input
             ref={searchInputRef}
             type="text"
@@ -632,17 +736,17 @@ export function ModelSelector({
             placeholder={
               visionOnly
                 ? "Search vision-capable models…"
-                : "Search models, providers, capabilities (vision, tools, local)…"
+                : "Search models, providers, capabilities…"
             }
             aria-label={visionOnly ? "Search vision models" : "Search models"}
-            className="min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)]"
+            className="h-6 min-w-0 flex-1 bg-transparent text-[13px] leading-normal text-[var(--text-primary)] placeholder:text-[var(--text-secondary)] focus:outline-none"
           />
           {query && (
             <button
               type="button"
               onClick={() => setQuery("")}
               aria-label="Clear model search"
-              className="rounded p-0.5 text-[var(--text-tertiary)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-[var(--radius-xs)] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
@@ -654,26 +758,26 @@ export function ModelSelector({
               onClick={() => void discoverProvider(activeProviderEntry.id, true)}
               title="Refresh live catalog from /models"
               aria-label={`Refresh models for ${activeProviderEntry.name}`}
-              className="inline-flex h-6 items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] px-2 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 cursor-pointer"
+              className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--radius-xs)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 font-mono text-[10.5px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
             >
               <RefreshCw
-                className={cn("h-2.5 w-2.5", discovering === activeProviderEntry.id && "animate-spin")}
+                className={cn("h-3 w-3", discovering === activeProviderEntry.id && "animate-spin")}
                 aria-hidden="true"
               />
-              Sync
+              Retry
             </button>
           )}
         </div>
 
-        {/* Active Model & Context Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-[11px]">
+        {/* Active Model & Context Bar (shrink-0) */}
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3 py-1.5 text-[11px]">
           <div className="flex min-w-0 items-center gap-2">
             {visionOnly ? (
               <Eye className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
             ) : (
-              <Cpu className="h-3 w-3 shrink-0 text-[var(--text-tertiary)]" aria-hidden="true" />
+              <Cpu className="h-3 w-3 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
             )}
-            <span className="text-[var(--text-tertiary)]">
+            <span className="text-[var(--text-secondary)]">
               {title ? `${title}:` : visionOnly ? "Vision model:" : "Active:"}
             </span>
             <span className="truncate font-mono text-[var(--text-primary)]">
@@ -691,7 +795,7 @@ export function ModelSelector({
                 onSelect(null);
                 onClose(true);
               }}
-              className="font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline underline-offset-2 cursor-pointer"
+              className="shrink-0 font-mono text-[10px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] underline underline-offset-2 cursor-pointer"
             >
               Reset default
             </button>
@@ -699,20 +803,60 @@ export function ModelSelector({
         </div>
 
         {visionOnly && (
-          <div className="border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-[10px] text-[var(--text-tertiary)]">
-            Showing vision-capable models only · isolated from chat &amp; orchestrator selection
+          <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-mono text-[10px] text-[var(--text-secondary)]">
+            Vision-capable models only · isolated from chat selection
           </div>
         )}
 
-        {/* Provider Rail + Virtualized List */}
+        {/* Dedicated Provider / Discovery Error Region (never overlaps search or model list) */}
+        {activeProviderEntry &&
+          ((!activeProviderEntry.configured && !activeProviderEntry.local) ||
+            (activeDiscovery &&
+              ((activeDiscovery.status_code && activeDiscovery.status_code >= 400) ||
+                !activeDiscovery.reachable))) && (
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--error)]/40 bg-[var(--bg-canvas)] px-3 py-2 text-[11.5px]">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                {!activeProviderEntry.configured && !activeProviderEntry.local ? (
+                  <>
+                    <div className="font-semibold text-[var(--text-primary)]">Not connected</div>
+                    <p className="text-[11px] leading-snug text-[var(--text-secondary)]">
+                      Add credentials for {activeProviderEntry.name} ({activeProviderEntry.env_var}) in Provider Management.
+                    </p>
+                  </>
+                ) : activeDiscovery?.message ? (
+                  (() => {
+                    const clean = sanitizeDiscoveryError(activeDiscovery.message);
+                    return (
+                      <>
+                        <div className="font-semibold text-[var(--error)]">{clean.headline}</div>
+                        <p className="text-[11px] leading-snug text-[var(--text-secondary)]">{clean.detail}</p>
+                      </>
+                    );
+                  })()
+                ) : null}
+              </div>
+              {(activeProviderEntry.configured || activeProviderEntry.local) && (
+                <button
+                  type="button"
+                  disabled={discovering === activeProviderEntry.id}
+                  onClick={() => void discoverProvider(activeProviderEntry.id, true)}
+                  className="shrink-0 rounded-[var(--radius-xs)] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[10.5px] font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-50 cursor-pointer"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
+          )}
+
+        {/* Provider Rail + Independent Scrollable Model Results (strict flex/grid, no fixed overflow) */}
         <div
           className={cn(
-            "grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,1fr)] overflow-hidden",
-            width >= 500 ? "h-[300px] max-h-[300px] sm:grid-cols-[168px_minmax(0,1fr)]" : "h-[240px] max-h-[240px]"
+            "grid min-h-0 flex-1 overflow-hidden bg-[var(--bg-surface)]",
+            width >= 500 ? "sm:grid-cols-[172px_minmax(0,1fr)]" : "grid-cols-1"
           )}
         >
           {width >= 500 && (
-            <div className="hidden min-h-0 border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)] sm:flex sm:flex-col overflow-hidden">
+            <div className="hidden min-h-0 border-r border-[var(--border-subtle)] bg-[var(--bg-muted)] sm:flex sm:flex-col overflow-hidden">
               <ProviderSelector
                 providers={effectiveProviders}
                 activeProviderId={activeProvider}
@@ -727,7 +871,7 @@ export function ModelSelector({
             </div>
           )}
 
-          <div className="flex min-h-0 min-w-0 flex-col overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--bg-surface)]">
             {/* Compact horizontal provider strip on narrow containers */}
             <div
               className={cn(
@@ -820,27 +964,9 @@ export function ModelSelector({
               )}
 
               {activeProviderEntry?.shadowed_builtin && (
-                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
+                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-muted)] px-3 py-2 text-[11px] text-[var(--text-secondary)]">
                   Legacy custom config overrides built-in{" "}
-                  <span className="font-mono text-[var(--text-primary)]">{activeProviderEntry.id}</span>. Check base URL and API key in Settings.
-                </div>
-              )}
-
-              {activeProviderEntry && !activeProviderEntry.configured && !activeProviderEntry.local && (
-                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
-                  No key stored for <strong className="font-medium text-[var(--text-primary)]">{activeProviderEntry.name}</strong> ({activeProviderEntry.env_var}). Add one in Settings to enable discovery and inference.
-                </div>
-              )}
-
-              {activeDiscovery && activeDiscovery.status_code && activeDiscovery.status_code >= 400 && (
-                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
-                  {activeDiscovery.message}
-                </div>
-              )}
-
-              {activeDiscovery && !activeDiscovery.reachable && activeDiscovery.message && (
-                <div className="mx-1 mb-2 rounded-[var(--radius-sm)] border border-[var(--border)] bg-[var(--bg-surface)] px-3 py-2 text-[11.5px] text-[var(--text-secondary)]">
-                  {activeDiscovery.message}
+                  <span className="font-mono text-[var(--text-primary)]">{activeProviderEntry.id}</span>. Check base URL and API key in Provider Management.
                 </div>
               )}
 
@@ -1037,9 +1163,11 @@ export function ModelSelector({
                     {inspected.supportsVision && <span>vision</span>}
                     {inspected.pricingInputPerM != null && (
                       <span>
-                        {inspected.pricingInputPerM === 0 && inspected.pricingOutputPerM === 0
+                        {inspected.pricingInputPerM === 0 && (inspected.pricingOutputPerM ?? 0) === 0
                           ? "free (verified)"
-                          : `$${inspected.pricingInputPerM}/M in`}
+                          : inspected.pricingOutputPerM != null
+                            ? `$${inspected.pricingInputPerM}/$${inspected.pricingOutputPerM} per 1M`
+                            : `$${inspected.pricingInputPerM}/M in`}
                       </span>
                     )}
                   </>

@@ -4,7 +4,9 @@ import {
   ChevronDown,
   Eye,
   FolderCode,
+  FolderOpen,
   GitBranch,
+  GitPullRequest,
   Menu,
   MessageSquare,
   PanelLeftOpen,
@@ -13,8 +15,9 @@ import {
 } from "lucide-react";
 import { useAppStore } from "../lib/app-store";
 import { useDaemonStore } from "../lib/daemon-store";
-import { isTauriRuntime } from "../lib/ipc";
+import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout, type WorkspaceMode } from "../lib/layout-store";
+import type { ConversationWorkspaceMeta } from "../lib/types";
 import { cn } from "../lib/utils";
 
 const MODE_OPTIONS: { id: WorkspaceMode; label: string; icon: React.ReactNode }[] = [
@@ -22,6 +25,7 @@ const MODE_OPTIONS: { id: WorkspaceMode; label: string; icon: React.ReactNode }[
   { id: "swarm", label: "Alpha Swarm", icon: <Users className="h-3.5 w-3.5" /> },
   { id: "workflow", label: "Workflow", icon: <GitBranch className="h-3.5 w-3.5" /> },
   { id: "vision", label: "Alpha Vision", icon: <Eye className="h-3.5 w-3.5" /> },
+  { id: "github", label: "GitHub", icon: <GitPullRequest className="h-3.5 w-3.5" /> },
   { id: "project", label: "Project", icon: <FolderCode className="h-3.5 w-3.5" /> },
 ];
 
@@ -37,7 +41,7 @@ interface SessionHeaderProps {
 }
 
 export function SessionHeader({ compactNav = false, onOpenMobileSidebar }: SessionHeaderProps) {
-  const { projects, activeProjectId, activeConversation, activeExecution } = useAppStore();
+  const { projects, activeProjectId, activeConversation, activeConversationId, activeExecution, pushToast } = useAppStore();
   const daemon = useDaemonStore();
   const {
     leftCollapsed,
@@ -51,6 +55,7 @@ export function SessionHeader({ compactNav = false, onOpenMobileSidebar }: Sessi
 
   const [modeOpen, setModeOpen] = useState(false);
   const [creditOpen, setCreditOpen] = useState(false);
+  const [chatWsMeta, setChatWsMeta] = useState<ConversationWorkspaceMeta | null>(null);
 
   const modeWrapRef = useRef<HTMLDivElement | null>(null);
   const creditWrapRef = useRef<HTMLDivElement | null>(null);
@@ -59,6 +64,40 @@ export function SessionHeader({ compactNav = false, onOpenMobileSidebar }: Sessi
     () => projects.find((p) => p.id === activeProjectId) ?? null,
     [projects, activeProjectId]
   );
+
+  const activeChatKey = daemon.activeDaemonSessionId || activeConversationId || "";
+  const activeChatTitle = daemon.activeDaemonSessionId
+    ? daemon.snapshot?.title || "Active Session"
+    : activeConversation?.title || "New Conversation";
+
+  useEffect(() => {
+    if (!isTauriRuntime() || !activeChatKey) {
+      setChatWsMeta(null);
+      return;
+    }
+    let alive = true;
+    const refreshMeta = () => {
+      void alphaIpc
+        .cwEnsureWorkspace(activeChatKey, activeChatTitle, null)
+        .then((meta) => {
+          if (alive) setChatWsMeta(meta);
+        })
+        .catch(() => {
+          if (alive) setChatWsMeta(null);
+        });
+    };
+    refreshMeta();
+    window.addEventListener("alpha-chat-workspace-changed", refreshMeta);
+    return () => {
+      alive = false;
+      window.removeEventListener("alpha-chat-workspace-changed", refreshMeta);
+    };
+  }, [activeChatKey, activeChatTitle]);
+
+  const boundFolderPath = chatWsMeta?.linked_workspace_path || chatWsMeta?.folder_path || activeProject?.path || null;
+  const boundFolderLabel = chatWsMeta?.linked_workspace_path
+    ? chatWsMeta.linked_workspace_path.split(/[\\/]/).filter(Boolean).pop() || "Linked Project"
+    : chatWsMeta?.folder_name || activeProject?.name || null;
 
   useEffect(() => {
     const onDown = (e: MouseEvent) => {
@@ -220,13 +259,24 @@ export function SessionHeader({ compactNav = false, onOpenMobileSidebar }: Sessi
         <span aria-hidden="true" className="h-4 w-px bg-[var(--border-subtle)]" />
 
         <div className="flex min-w-0 items-center gap-2">
-          <span className="max-w-[240px] truncate text-[12.5px] font-medium text-[var(--text-primary)]">
+          <span className="max-w-[200px] truncate text-[12.5px] font-medium text-[var(--text-primary)]">
             {sessionTitle}
           </span>
-          {activeProject && (
-            <span className="hidden max-w-[140px] truncate font-mono text-[11px] text-[var(--text-secondary)] md:inline">
-              / {activeProject.name}
-            </span>
+          {boundFolderLabel && (
+            <button
+              type="button"
+              onClick={() => {
+                if (!boundFolderPath || !isTauriRuntime()) return;
+                void alphaIpc.openFileInOs(null, boundFolderPath).catch((err) => {
+                  pushToast({ tone: "error", title: "Could not open folder", description: String(err) });
+                });
+              }}
+              title={boundFolderPath ? `Open ${boundFolderPath} in Explorer` : boundFolderLabel}
+              className="hidden max-w-[210px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] md:inline-flex cursor-pointer"
+            >
+              <FolderOpen className="h-3 w-3 shrink-0" />
+              <span className="truncate">{boundFolderLabel}</span>
+            </button>
           )}
         </div>
       </div>

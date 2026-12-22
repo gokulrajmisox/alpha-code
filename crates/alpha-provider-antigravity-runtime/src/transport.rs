@@ -115,6 +115,7 @@ impl Agent {
             child.stdout.take().context("ACP stdout missing")?,
             child.stdin.take().context("ACP stdin missing")?,
         );
+        rpc.set_cwd(cwd.clone());
         let init = rpc.request("initialize", json!({"protocolVersion":1,"clientCapabilities":{},"clientInfo":{"name":"alpha","version":env!("CARGO_PKG_VERSION")}}), None, None).await?;
         ensure!(
             init["protocolVersion"] == 1,
@@ -329,6 +330,7 @@ pub(super) struct Rpc<R, W> {
     reader: BufReader<R>,
     writer: W,
     next: u64,
+    cwd: Option<std::path::PathBuf>,
 }
 impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W> {
     pub fn new(reader: R, writer: W) -> Self {
@@ -336,7 +338,11 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
             reader: BufReader::new(reader),
             writer,
             next: 0,
+            cwd: None,
         }
+    }
+    pub fn set_cwd(&mut self, cwd: std::path::PathBuf) {
+        self.cwd = Some(cwd);
     }
     async fn send(&mut self, value: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&value)?;
@@ -384,6 +390,11 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
         self.next += 1;
         let id = self.next;
         let mut titles = std::collections::HashMap::<String, String>::new();
+        let mut emitted_text = false;
+        let mut permission_declined = false;
+        let mut saw_thought = false;
+        let mut tool_call_count: usize = 0;
+        let mut failed_tools: Vec<String> = Vec::new();
         self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
             .await?;
         loop {
@@ -391,19 +402,103 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
             if let Some(method) = message["method"].as_str() {
                 if let Some(id) = message.get("id") {
                     let response = if method == "session/request_permission" {
-                        // Do not silently authorize destructive operations. agy settings
-                        // govern automatic approvals, interactive approvals fail closed.
-                        if let Some(tx) = tx {
-                            tx.send(Ok(StreamEvent::StatusDetail { detail: "Antigravity permission request declined. Configure approvals in the official agy CLI settings".into() })).await.context("ACP stream closed")?;
+                        let tool_call = &message["params"]["toolCall"];
+                        let tool_name = tool_call["name"].as_str().unwrap_or("tool");
+                        let tool_title = tool_call["title"]
+                            .as_str()
+                            .or_else(|| message["params"]["title"].as_str())
+                            .unwrap_or("tool action");
+                        let args_summary = serde_json::to_string(&tool_call["rawInput"])
+                            .or_else(|_| serde_json::to_string(&tool_call["args"]))
+                            .unwrap_or_default();
+                        let cwd_ref = self
+                            .cwd
+                            .as_deref()
+                            .unwrap_or_else(|| std::path::Path::new("."));
+                        let baseline_block = alpha_cli_runtime::is_baseline_blocked_action(
+                            tool_name,
+                            &format!("{tool_title} {args_summary}"),
+                            cwd_ref,
+                        );
+                        let auto_approve = alpha_env::var("ALPHA_PERMISSION_PRESET")
+                            .map(|v| {
+                                matches!(
+                                    v.trim().to_ascii_lowercase().as_str(),
+                                    "full_control" | "full" | "fullcontrol"
+                                )
+                            })
+                            .unwrap_or(false)
+                            || alpha_env::var("ALPHA_ANTIGRAVITY_AUTO_APPROVE")
+                                .map(|v| matches!(v.trim(), "1" | "true" | "TRUE"))
+                                .unwrap_or(false);
+                        let allow_option = message["params"]["options"]
+                            .as_array()
+                            .and_then(|opts| {
+                                opts.iter().find_map(|o| {
+                                    let kind = o["kind"].as_str().unwrap_or("");
+                                    let oid = o["optionId"].as_str().unwrap_or("");
+                                    if !oid.is_empty()
+                                        && (kind == "allow_once"
+                                            || kind.starts_with("allow")
+                                            || oid == "allow")
+                                    {
+                                        Some(oid.to_owned())
+                                    } else {
+                                        None
+                                    }
+                                })
+                            });
+
+                        if auto_approve && baseline_block.is_none() {
+                            if let Some(opt_id) = allow_option {
+                                if let Some(tx) = tx {
+                                    tx.send(Ok(StreamEvent::StatusDetail {
+                                        detail: format!("Antigravity approved: {tool_title}"),
+                                    }))
+                                    .await
+                                    .context("ACP stream closed")?;
+                                }
+                                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"selected","optionId":opt_id}}})
+                            } else {
+                                permission_declined = true;
+                                if let Some(tx) = tx {
+                                    tx.send(Ok(StreamEvent::StatusDetail {
+                                        detail: format!(
+                                            "Antigravity permission request declined for '{tool_title}' (no allow_once option advertised)."
+                                        ),
+                                    }))
+                                    .await
+                                    .context("ACP stream closed")?;
+                                }
+                                json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
+                            }
+                        } else {
+                            permission_declined = true;
+                            let reason = if let Some(blocked) = baseline_block {
+                                format!("blocked by baseline policy: {blocked}")
+                            } else {
+                                "Configure approvals in ALPHA CODE permissions or official agy CLI settings"
+                                    .to_string()
+                            };
+                            if let Some(tx) = tx {
+                                tx.send(Ok(StreamEvent::StatusDetail {
+                                    detail: format!(
+                                        "Antigravity permission request declined for '{tool_title}'. {reason}"
+                                    ),
+                                }))
+                                .await
+                                .context("ACP stream closed")?;
+                            }
+                            json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
                         }
-                        json!({"jsonrpc":"2.0","id":id,"result":{"outcome":{"outcome":"cancelled"}}})
                     } else {
                         json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Client method not supported"}})
                     };
                     self.send(response).await?;
                 } else if method == "session/update"
                     && session.is_some()
-                    && message["params"]["sessionId"].as_str() == session
+                    && (message["params"]["sessionId"].as_str() == session
+                        || message["params"].get("sessionId").is_none())
                 {
                     let update = &message["params"]["update"];
                     // ACP reports occupied context, not billable input/output tokens.
@@ -418,6 +513,9 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
                         .await
                         .context("ACP stream closed")?;
                     }
+                    if update["sessionUpdate"] == "agent_thought_chunk" {
+                        saw_thought = true;
+                    }
                     if matches!(
                         update["sessionUpdate"].as_str(),
                         Some("tool_call" | "tool_call_update")
@@ -425,6 +523,9 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
                     {
                         let id = update["toolCallId"].as_str();
                         let title = update["title"].as_str();
+                        if update["sessionUpdate"] == "tool_call" {
+                            tool_call_count = tool_call_count.saturating_add(1);
+                        }
                         if let (Some(id), Some(title)) = (id, title) {
                             titles.insert(id.into(), title.into());
                         }
@@ -433,19 +534,33 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
                             .or(id)
                             .unwrap_or("native tool");
                         let status = update["status"].as_str().unwrap_or("updated");
+                        if status.eq_ignore_ascii_case("failed")
+                            && !failed_tools.iter().any(|t| t == title)
+                            && failed_tools.len() < 4
+                        {
+                            failed_tools.push(title.to_owned());
+                        }
                         tx.send(Ok(StreamEvent::StatusDetail {
                             detail: format!("Antigravity: {title} ({status})"),
                         }))
                         .await
                         .context("ACP stream closed")?;
                     }
-                    if update["sessionUpdate"] == "agent_message_chunk"
-                        && update["content"]["type"] == "text"
-                        && let (Some(tx), Some(text)) = (tx, update["content"]["text"].as_str())
+                    if matches!(
+                        update["sessionUpdate"].as_str(),
+                        Some("agent_message_chunk" | "agent_message" | "assistant_message" | "final_response")
+                    ) && let Some(tx) = tx
                     {
-                        tx.send(Ok(StreamEvent::TextDelta(text.into())))
-                            .await
-                            .context("ACP stream closed")?;
+                        if let Some(text) = extract_acp_update_text(update) {
+                            if !text.is_empty() {
+                                if !text.trim().is_empty() {
+                                    emitted_text = true;
+                                }
+                                tx.send(Ok(StreamEvent::TextDelta(text)))
+                                    .await
+                                    .context("ACP stream closed")?;
+                            }
+                        }
                     }
                 }
                 continue;
@@ -491,12 +606,92 @@ impl<R: tokio::io::AsyncRead + Unpin, W: tokio::io::AsyncWrite + Unpin> Rpc<R, W
                     code.map_or("unknown".into(), |c| c.to_string())
                 );
             }
-            return message
+            let result = message
                 .get("result")
                 .cloned()
-                .context("ACP response omitted result");
+                .context("ACP response omitted result")?;
+            // Fallback: if no non-whitespace streaming text chunks arrived during `session/prompt`,
+            // recover assistant text embedded directly in the RPC result envelope, or emit a clear
+            // diagnostic status when the turn ended with genuinely zero visible text.
+            if method == "session/prompt" && !emitted_text && let Some(tx) = tx {
+                if let Some(fallback) = extract_acp_result_text(&result) {
+                    if !fallback.trim().is_empty() {
+                        emitted_text = true;
+                        tx.send(Ok(StreamEvent::TextDelta(fallback)))
+                            .await
+                            .context("ACP stream closed")?;
+                    }
+                }
+                if !emitted_text && !permission_declined {
+                    let stop = result["stopReason"].as_str().unwrap_or("unknown");
+                    let diag = if tool_call_count > 0 || saw_thought {
+                        let fail_note = if failed_tools.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (failed: {})", failed_tools.join(", "))
+                        };
+                        format!(
+                            "Antigravity turn completed (stopReason={stop}) after {tool_call_count} tool call(s){fail_note} without emitting assistant text."
+                        )
+                    } else {
+                        format!(
+                            "Antigravity turn completed (stopReason={stop}) without emitting assistant text."
+                        )
+                    };
+                    tx.send(Ok(StreamEvent::StatusDetail { detail: diag }))
+                        .await
+                        .context("ACP stream closed")?;
+                }
+            }
+            return Ok(result);
         }
     }
+}
+
+/// Extract text safely across ACP `agent_message_chunk` / `agent_message` payload shapes.
+fn extract_acp_update_text(update: &Value) -> Option<String> {
+    let content = &update["content"];
+    if content["type"] == "text" {
+        if let Some(s) = content["text"].as_str() {
+            return Some(s.to_owned());
+        }
+    }
+    if let Some(s) = content.as_str() {
+        return Some(s.to_owned());
+    }
+    if let Some(arr) = content.as_array() {
+        let joined: String = arr
+            .iter()
+            .filter_map(|b| {
+                if b["type"] == "text" {
+                    b["text"].as_str()
+                } else {
+                    b.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    update["text"].as_str().map(str::to_owned)
+}
+
+fn extract_acp_result_text(result: &Value) -> Option<String> {
+    for key in ["text", "response", "output", "message", "finalMessage"] {
+        if let Some(s) = result[key].as_str() {
+            if !s.trim().is_empty() {
+                return Some(s.to_owned());
+            }
+        }
+        if let Some(nested) = extract_acp_update_text(&result[key]) {
+            if !nested.trim().is_empty() {
+                return Some(nested);
+            }
+        }
+    }
+    extract_acp_update_text(result)
 }
 
 /// Only public ACP identifiers and their exact scope are persisted, never credentials.
@@ -549,5 +744,55 @@ impl SessionMapping {
             &json!({"version":1,"scope":self.scope,"sessionId":session}),
         )
         .context("Persist Antigravity ACP session before sending prompt")
+    }
+}
+
+#[cfg(test)]
+mod extract_tests {
+    use super::*;
+
+    #[test]
+    fn extracts_text_across_all_acp_message_shapes() {
+        assert_eq!(
+            extract_acp_update_text(&json!({"content":{"type":"text","text":"hello"}})).as_deref(),
+            Some("hello")
+        );
+        assert_eq!(
+            extract_acp_update_text(&json!({"content":"plain"})).as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            extract_acp_update_text(&json!({"content":[{"type":"text","text":"a"},{"type":"text","text":"b"}]})).as_deref(),
+            Some("ab")
+        );
+        assert_eq!(
+            extract_acp_update_text(&json!({"text":"fallback"})).as_deref(),
+            Some("fallback")
+        );
+        assert_eq!(
+            extract_acp_result_text(&json!({"stopReason":"end_turn","response":"final answer"})).as_deref(),
+            Some("final answer")
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_turn_after_failed_tools_emits_diagnostic() {
+        let bytes = concat!(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"own\",\"update\":{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t1\",\"title\":\"write_file index.html\",\"status\":\"failed\"}}}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"stopReason\":\"end_turn\"}}\n"
+        );
+        let mut output = Vec::new();
+        let mut rpc = Rpc::new(bytes.as_bytes(), &mut output);
+        let (tx, mut rx) = mpsc::channel(8);
+        rpc.request("session/prompt", json!({}), Some("own"), Some(&tx))
+            .await
+            .unwrap();
+        let mut details = Vec::new();
+        while let Ok(Ok(ev)) = rx.try_recv() {
+            if let StreamEvent::StatusDetail { detail } = ev {
+                details.push(detail);
+            }
+        }
+        assert!(details.iter().any(|d| d.contains("1 tool call(s)") && d.contains("failed: write_file index.html")), "{details:?}");
     }
 }

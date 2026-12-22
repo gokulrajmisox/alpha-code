@@ -24,7 +24,6 @@ import {
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
 import type {
   ConversationMessageRecord,
-  ExecutionEvent,
   JarvisSnapshot,
   ResponseModality,
   VoiceStatus,
@@ -108,10 +107,12 @@ export function JarvisPanel({
   const [submitting, setSubmitting] = useState(false);
   const [showDiag, setShowDiag] = useState(false);
   const [visionPickerOpen, setVisionPickerOpen] = useState(false);
+  const [reasoningPickerOpen, setReasoningPickerOpen] = useState(false);
   const [capturing, setCapturing] = useState(false);
   const [permProfile, setPermProfile] = useState<"read_only" | "approval_required" | "trusted">("approval_required");
 
   const visionModelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const reasoningModelBtnRef = useRef<HTMLButtonElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
   const speechRef = useRef<InstanceType<SpeechRecCtor> | null>(null);
@@ -122,7 +123,8 @@ export function JarvisPanel({
   const loadMessages = useCallback(async (cid: string) => {
     if (!isTauriRuntime() || !cid) return;
     try {
-      const list = await alphaIpc.getConversationMessages(cid);
+      // Independent Alpha Vision memory (never reads Alpha Code chat SQLite)
+      const list = await alphaIpc.vision2GetMessages(cid);
       setMessages(list);
     } catch {
       // ignore offline
@@ -214,15 +216,26 @@ export function JarvisPanel({
       }
     }).then((fn) => unlisteners.push(fn));
 
-    void listen<ExecutionEvent>("alpha://execution-event", (ev) => {
+    void listen<{
+      session_id: string;
+      event_type: string;
+      payload?: { delta?: string; state?: string };
+    }>("alpha://vision2-event", (ev) => {
       if (!active || !ev.payload) return;
       const e = ev.payload;
-      if (convIdRef.current && e.session_id !== convIdRef.current) return;
-      if (e.event_type === "model.delta") {
-        const delta = String((e.payload as { delta?: string } | undefined)?.delta ?? "");
+      if (convIdRef.current && e.session_id && e.session_id !== convIdRef.current) return;
+      if (e.event_type === "vision.response.delta") {
+        const delta = String(e.payload?.delta ?? "");
         if (delta) setStreamingText((prev) => prev + delta);
-      } else if (e.status === "COMPLETED" || e.status === "FAILED" || e.status === "CANCELLED") {
-        setStreamingText("");
+      } else if (
+        e.event_type === "vision.response.completed" ||
+        e.event_type === "vision.error" ||
+        e.event_type === "vision.task.cancelled" ||
+        e.event_type === "vision.memory.updated"
+      ) {
+        if (e.event_type !== "vision.memory.updated") {
+          setStreamingText("");
+        }
         if (convIdRef.current) void loadMessages(convIdRef.current);
       }
     }).then((fn) => unlisteners.push(fn));
@@ -549,15 +562,33 @@ export function JarvisPanel({
           <button
             ref={visionModelBtnRef}
             type="button"
-            onClick={() => setVisionPickerOpen((v) => !v)}
-            aria-label="Select ALPHA VISION model"
+            onClick={() => {
+              setReasoningPickerOpen(false);
+              setVisionPickerOpen((v) => !v);
+            }}
+            aria-label="Select ALPHA VISION perception model"
             aria-expanded={visionPickerOpen}
             aria-haspopup="dialog"
-            title="Vision model (isolated from chat)"
-            className="inline-flex h-6 max-w-[156px] items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
+            title="Vision perception model (isolated from chat)"
+            className="inline-flex h-6 max-w-[144px] items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 font-mono text-[10px] text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
           >
             <Eye className="h-2.5 w-2.5 shrink-0 text-[var(--text-secondary)]" aria-hidden="true" />
             <span className="truncate">{snap?.vision_model_id || "Vision model"}</span>
+          </button>
+          <button
+            ref={reasoningModelBtnRef}
+            type="button"
+            onClick={() => {
+              setVisionPickerOpen(false);
+              setReasoningPickerOpen((v) => !v);
+            }}
+            aria-label="Select ALPHA VISION reasoning model"
+            aria-expanded={reasoningPickerOpen}
+            aria-haspopup="dialog"
+            title="Vision reasoning model (isolated from chat)"
+            className="hidden sm:inline-flex h-6 max-w-[144px] items-center gap-1 rounded-[var(--radius-xs)] border border-[var(--border)] bg-[var(--bg-surface)] px-2 font-mono text-[10px] text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer transition-colors"
+          >
+            <span className="truncate">{snap?.reasoning_model_id || "Reasoning"}</span>
           </button>
           <button
             type="button"
@@ -616,18 +647,59 @@ export function JarvisPanel({
         persistGlobalHistory={false}
         placement="auto"
         align="right"
-        width={standalone ? 360 : 500}
-        maxHeight={380}
+        width={standalone ? 360 : 620}
+        maxHeight={460}
         onSelect={(sel) => {
           if (!isTauriRuntime()) return;
+          if (!sel) {
+            void alphaIpc
+              .jarvisSetVisionModel(null, null)
+              .then((next) => setSnap(next))
+              .catch((err) => setErrorText(String(err)));
+            return;
+          }
+          // Strictly validate image/vision capability before persisting the vision model.
           void alphaIpc
-            .jarvisSetVisionModel(sel?.providerId ?? null, sel?.model ?? null)
-            .then((next) => setSnap(next))
+            .vision2ValidateModel(sel.model, sel.supportsVision === true)
+            .then(() => alphaIpc.jarvisSetVisionModel(sel.providerId, sel.model))
+            .then((next) => {
+              setErrorText(null);
+              setSnap(next);
+            })
             .catch((err) => setErrorText(String(err)));
         }}
         onClose={() => setVisionPickerOpen(false)}
         onOpenSettings={() => {
           setVisionPickerOpen(false);
+          onOpenApp?.();
+        }}
+      />
+
+      <ModelSelector
+        open={reasoningPickerOpen}
+        anchorRef={reasoningModelBtnRef}
+        selectedProviderId={snap?.reasoning_provider_id ?? null}
+        selectedModel={snap?.reasoning_model_id ?? ""}
+        title="Vision reasoning model"
+        visionOnly={false}
+        persistGlobalHistory={false}
+        placement="auto"
+        align="right"
+        width={standalone ? 360 : 620}
+        maxHeight={460}
+        onSelect={(sel) => {
+          if (!isTauriRuntime()) return;
+          void alphaIpc
+            .jarvisSetReasoningModel(sel?.providerId ?? null, sel?.model ?? null)
+            .then((next) => {
+              setErrorText(null);
+              setSnap(next);
+            })
+            .catch((err) => setErrorText(String(err)));
+        }}
+        onClose={() => setReasoningPickerOpen(false)}
+        onOpenSettings={() => {
+          setReasoningPickerOpen(false);
           onOpenApp?.();
         }}
       />

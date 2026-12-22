@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   Check,
@@ -89,11 +89,14 @@ export function SettingsModal() {
 
   const activeProject = projects.find((p) => p.id === activeProjectId) ?? null;
 
+  const refreshCliStatusRef = useRef(daemon.refreshCliStatus);
+  refreshCliStatusRef.current = daemon.refreshCliStatus;
+
   useEffect(() => {
     if (settingsOpen && settingsTab === "models" && isTauriRuntime()) {
-      void daemon.refreshCliStatus();
+      void refreshCliStatusRef.current();
     }
-  }, [settingsOpen, settingsTab, daemon]);
+  }, [settingsOpen, settingsTab]);
 
   const CLI_TITLES: Record<"openai" | "antigravity" | "claude" | "copilot", [string, string]> = {
     openai: ["ChatGPT CLI", "openai / codex OAuth"],

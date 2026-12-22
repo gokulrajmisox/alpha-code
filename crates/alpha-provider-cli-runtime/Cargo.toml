@@ -1,0 +1,30 @@
+[package]
+name = "alpha-provider-cli-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "Shared native CLI/ACP provider runtimes (Kilo Code, Kimi Code, Kiro CLI) for ALPHA CODE TUI and Desktop"
+
+[lib]
+name = "alpha_provider_cli_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+alpha-base = { path = "../alpha-base", default-features = false }
+alpha-cli-runtime = { path = "../alpha-cli-runtime" }
+alpha-env = { path = "../alpha-env" }
+alpha-message-types = { path = "../alpha-message-types" }
+alpha-provider-core = { path = "../alpha-provider-core" }
+anyhow = "1"
+async-trait = "0.1"
+futures = "0.3"
+hex = "0.4"
+serde_json = "1"
+sha2 = "0.10"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-stream = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

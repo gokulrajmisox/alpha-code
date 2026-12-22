@@ -17,6 +17,7 @@ async-trait = "0.1"
 # feature unification, or --no-default-features release targets (e.g. Windows
 # ARM64, which cannot build tract-linalg asm) break.
 alpha-base = { path = "../alpha-base", default-features = false }
+alpha-cli-runtime = { path = "../alpha-cli-runtime" }
 alpha-message-types = { path = "../alpha-message-types" }
 alpha-provider-antigravity = { path = "../alpha-provider-antigravity" }
 alpha-provider-core = { path = "../alpha-provider-core" }

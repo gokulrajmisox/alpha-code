@@ -5,17 +5,28 @@ export type WorkspaceMode =
   | "swarm"
   | "workflow"
   | "vision"
+  | "github"
   | "project";
 
 export type RightPanelTab =
+  | "files"
   | "code"
   | "diffs"
+  | "preview"
+  | "terminal"
+  | "memory"
   | "timeline"
   | "agents"
   | "workflow"
   | "permissions"
   | "tools"
   | "logs";
+
+export interface EditorSnippet {
+  title: string;
+  language: string;
+  content: string;
+}
 
 export type DesktopSettingsTab = "appearance" | "models" | "credits" | "workspace" | "shortcuts";
 
@@ -38,7 +49,10 @@ interface LayoutContextValue extends LayoutState {
   arcadeManualOpen: boolean;
   activePreviewFile: string | null;
   activeDiffFile: string | null;
+  activeSnippet: EditorSnippet | null;
   openFileInEditor: (relativePath: string) => void;
+  openSnippetInEditor: (title: string, language: string, content: string) => void;
+  clearActiveSnippet: () => void;
   openFileDiff: (relativePath: string) => void;
   setActivePreviewFile: (relativePath: string | null) => void;
   setActiveDiffFile: (relativePath: string | null) => void;
@@ -68,12 +82,17 @@ const VALID_MODES: WorkspaceMode[] = [
   "swarm",
   "workflow",
   "vision",
+  "github",
   "project",
 ];
 
 const VALID_RIGHT_TABS: RightPanelTab[] = [
+  "files",
   "code",
   "diffs",
+  "preview",
+  "terminal",
+  "memory",
   "timeline",
   "agents",
   "workflow",
@@ -84,7 +103,7 @@ const VALID_RIGHT_TABS: RightPanelTab[] = [
 
 const DEFAULT_LAYOUT: LayoutState = {
   leftWidth: 304,
-  rightWidth: 400,
+  rightWidth: 420,
   leftCollapsed: false,
   rightCollapsed: true,
   swappedSides: false,
@@ -140,12 +159,23 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
   const [arcadeManualOpen, setArcadeManualOpen] = useState(false);
   const [activePreviewFile, setActivePreviewFile] = useState<string | null>(null);
   const [activeDiffFile, setActiveDiffFile] = useState<string | null>(null);
+  const [activeSnippet, setActiveSnippet] = useState<EditorSnippet | null>(null);
 
   const openFileInEditor = useCallback((relativePath: string) => {
     const clean = relativePath.trim().replace(/^[/\\]+/, "").replace(/\\/g, "/");
     if (!clean) return;
+    setActiveSnippet(null);
     setActivePreviewFile(clean);
     setLayout((prev) => ({ ...prev, rightTab: "code", rightCollapsed: false }));
+  }, []);
+
+  const openSnippetInEditor = useCallback((title: string, language: string, content: string) => {
+    setActiveSnippet({ title, language, content });
+    setLayout((prev) => ({ ...prev, rightTab: "code", rightCollapsed: false }));
+  }, []);
+
+  const clearActiveSnippet = useCallback(() => {
+    setActiveSnippet(null);
   }, []);
 
   const openFileDiff = useCallback((relativePath: string) => {
@@ -244,7 +274,10 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       arcadeManualOpen,
       activePreviewFile,
       activeDiffFile,
+      activeSnippet,
       openFileInEditor,
+      openSnippetInEditor,
+      clearActiveSnippet,
       openFileDiff,
       setActivePreviewFile,
       setActiveDiffFile,
@@ -276,7 +309,10 @@ export function LayoutProvider({ children }: { children: React.ReactNode }) {
       arcadeManualOpen,
       activePreviewFile,
       activeDiffFile,
+      activeSnippet,
       openFileInEditor,
+      openSnippetInEditor,
+      clearActiveSnippet,
       openFileDiff,
       setLeftWidth,
       setRightWidth,

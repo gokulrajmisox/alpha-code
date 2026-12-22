@@ -118,6 +118,27 @@ pub(super) struct ServerRuntime {
     tasks: Arc<RuntimeTaskScope>,
 }
 
+fn should_emit_client_mem_snapshot(disconnect: bool) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_CONN_SECS: AtomicU64 = AtomicU64::new(0);
+    static LAST_DISC_SECS: AtomicU64 = AtomicU64::new(0);
+    let slot = if disconnect {
+        &LAST_DISC_SECS
+    } else {
+        &LAST_CONN_SECS
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = slot.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < 60 {
+        return false;
+    }
+    slot.compare_exchange(prev, now, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+}
+
 impl ServerRuntime {
     pub(super) fn from_server(server: &super::Server) -> Self {
         Self {
@@ -312,22 +333,26 @@ impl ServerRuntime {
 
     async fn increment_client_count(&self) {
         *self.client_count.write().await += 1;
-        crate::runtime_memory_log::emit_event(
-            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
-                "client_connected",
-                "client_count_incremented",
-            ),
-        );
+        if should_emit_client_mem_snapshot(false) {
+            crate::runtime_memory_log::emit_event(
+                crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
+                    "client_connected",
+                    "client_count_incremented",
+                ),
+            );
+        }
     }
 
     async fn decrement_client_count(&self) {
         *self.client_count.write().await -= 1;
-        crate::runtime_memory_log::emit_event(
-            crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
-                "client_disconnected",
-                "client_count_decremented",
-            ),
-        );
+        if should_emit_client_mem_snapshot(true) {
+            crate::runtime_memory_log::emit_event(
+                crate::runtime_memory_log::RuntimeMemoryLogEvent::new(
+                    "client_disconnected",
+                    "client_count_decremented",
+                ),
+            );
+        }
     }
 
     async fn run_client_stream(

@@ -182,24 +182,53 @@ pub(super) fn wake() {
         std::thread::Builder::new()
             .name("alpha-usage-outbox".into())
             .spawn(move || {
+                let mut consecutive_failures: u32 = 0;
                 loop {
                     if !is_enabled() {
                         // Opt-out intentionally deletes unsent telemetry rather
                         // than retaining it for a future opt-in.
                         clear_pending();
+                        consecutive_failures = 0;
                     }
                     if is_enabled()
                         && let Ok(dir) = directory()
-                        && let Err(error) = drain(&dir, |payload| {
-                            is_enabled() && post_payload_with_retry(payload, ASYNC_SEND_TIMEOUT)
-                        })
                     {
-                        logging::warn(&format!("usage telemetry outbox replay failed: {error}"));
+                        let mut any_failed = false;
+                        match drain(&dir, |payload| {
+                            if !is_enabled() {
+                                return false;
+                            }
+                            let ok = post_payload_with_retry(payload, ASYNC_SEND_TIMEOUT);
+                            if !ok {
+                                any_failed = true;
+                            }
+                            ok
+                        }) {
+                            Ok(()) => {
+                                if any_failed {
+                                    consecutive_failures = consecutive_failures.saturating_add(1);
+                                } else {
+                                    consecutive_failures = 0;
+                                }
+                            }
+                            Err(error) => {
+                                consecutive_failures = consecutive_failures.saturating_add(1);
+                                logging::warn(&format!(
+                                    "usage telemetry outbox replay failed: {error}"
+                                ));
+                            }
+                        }
                     }
-                    // A bounded notification channel cannot lose events: events are
-                    // already on disk, and a periodic scan also covers process restarts.
+                    // Exponential backoff when endpoint is unreachable: 30s -> 120s -> 600s -> 1800s.
+                    // Prevents continuous SSD log churn & failed network bursts while offline.
+                    let wait_secs = match consecutive_failures {
+                        0 => 30,
+                        1 => 120,
+                        2 => 600,
+                        _ => 1800,
+                    };
                     if let Err(std::sync::mpsc::RecvTimeoutError::Disconnected) =
-                        receiver.recv_timeout(Duration::from_secs(30))
+                        receiver.recv_timeout(Duration::from_secs(wait_secs))
                     {
                         break;
                     }

@@ -2,7 +2,57 @@ use crate::capture::now_ms;
 use crate::platform::{MonitorInfo, Rect, WindowInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
+
+const OCR_CACHE_CAPACITY: usize = 16;
+
+fn ocr_cache_key(engine: &str, png_bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in engine.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+    }
+    hash = (hash ^ (png_bytes.len() as u64)).wrapping_mul(0x100000001b3);
+    if png_bytes.len() <= 8192 {
+        for &b in png_bytes {
+            hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
+        }
+    } else {
+        let step = (png_bytes.len() / 2048).max(1);
+        let mut i = 0usize;
+        while i < png_bytes.len() {
+            hash = (hash ^ u64::from(png_bytes[i])).wrapping_mul(0x100000001b3);
+            i += step;
+        }
+        hash = (hash ^ u64::from(png_bytes[png_bytes.len() - 1])).wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn ocr_cache() -> &'static Mutex<VecDeque<(u64, OcrResult)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(u64, OcrResult)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(OCR_CACHE_CAPACITY)))
+}
+
+fn lookup_ocr_cache(key: u64) -> Option<OcrResult> {
+    let guard = ocr_cache().lock().ok()?;
+    guard.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
+}
+
+fn store_ocr_cache(key: u64, res: &OcrResult) {
+    if !res.available {
+        return;
+    }
+    if let Ok(mut guard) = ocr_cache().lock() {
+        if guard.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if guard.len() >= OCR_CACHE_CAPACITY {
+            guard.pop_front();
+        }
+        guard.push_back((key, res.clone()));
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct OcrTextBlock {
@@ -148,6 +198,10 @@ impl OcrEngine for TesseractCliOcrEngine {
                 "Tesseract OCR binary not found on PATH; install tesseract to enable local OCR.",
             );
         }
+        let cache_key = ocr_cache_key(self.name(), png_bytes);
+        if let Some(hit) = lookup_ocr_cache(cache_key) {
+            return hit;
+        }
         let start = Instant::now();
         let tmp_path = std::env::temp_dir().join(format!(
             "alpha-vision-ocr-{}-{}.png",
@@ -168,14 +222,16 @@ impl OcrEngine for TesseractCliOcrEngine {
             Ok(out) if out.status.success() => {
                 let tsv = String::from_utf8_lossy(&out.stdout);
                 let (blocks, full_text) = Self::parse_tesseract_tsv(&tsv);
-                OcrResult {
+                let result = OcrResult {
                     engine: self.name().to_string(),
                     available: true,
                     status_message: format!("Extracted {} word block(s).", blocks.len()),
                     blocks,
                     full_text,
                     elapsed_ms: start.elapsed().as_millis() as u64,
-                }
+                };
+                store_ocr_cache(cache_key, &result);
+                result
             }
             Ok(out) => OcrResult::unavailable(
                 self.name(),
@@ -493,6 +549,10 @@ impl OcrEngine for PaddleOcrCliEngine {
                 "PaddleOCR binary (`paddleocr`) not found on PATH; install PaddlePaddle/PaddleOCR (`pip install paddlepaddle paddleocr`) or set ALPHA_VISION_PADDLEOCR_BIN.",
             );
         };
+        let cache_key = ocr_cache_key(self.name(), png_bytes);
+        if let Some(hit) = lookup_ocr_cache(cache_key) {
+            return hit;
+        }
 
         let start = Instant::now();
         let tmp_dir = std::env::temp_dir().join(format!(
@@ -582,14 +642,18 @@ impl OcrEngine for PaddleOcrCliEngine {
                 };
 
                 match parsed {
-                    Ok((blocks, full_text)) => OcrResult {
-                        engine: self.name().to_string(),
-                        available: true,
-                        status_message: format!("Extracted {} line block(s).", blocks.len()),
-                        blocks,
-                        full_text,
-                        elapsed_ms: start.elapsed().as_millis() as u64,
-                    },
+                    Ok((blocks, full_text)) => {
+                        let out = OcrResult {
+                            engine: self.name().to_string(),
+                            available: true,
+                            status_message: format!("Extracted {} line block(s).", blocks.len()),
+                            blocks,
+                            full_text,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                        };
+                        store_ocr_cache(cache_key, &out);
+                        out
+                    }
                     Err(e) => OcrResult::unavailable(self.name(), e),
                 }
             }

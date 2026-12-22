@@ -169,7 +169,7 @@ export function ContextualPopover({
             animate={{ opacity: 1 }}
             exit={reduced ? undefined : { opacity: 0 }}
             transition={{ duration: 0.14, ease: STUDIO_EASE }}
-            className="fixed inset-0 z-[55] bg-transparent"
+            className="fixed inset-0 z-[85] bg-[#111111]/10"
             onClick={() => onClose(false)}
             aria-hidden="true"
           />
@@ -193,7 +193,7 @@ export function ContextualPopover({
               boxShadow: "var(--shadow-lg)",
             }}
             className={cn(
-              "z-[60] flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-composer)] text-[var(--text-body)]",
+              "z-[90] flex flex-col overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border-strong)] bg-[#F5F5F3] text-[#111111]",
               className
             )}
           >

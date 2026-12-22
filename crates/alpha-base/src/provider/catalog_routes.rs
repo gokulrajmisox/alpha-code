@@ -472,6 +472,27 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
             }
         }
     }
+    let reg = ProviderRegistry::new(provider);
+    for (profile_id, runtime_key) in [
+        (super::KILO_PROFILE_ID, super::external::KILO_RUNTIME),
+        (super::KIMI_PROFILE_ID, super::external::KIMI_RUNTIME),
+        (super::KIRO_PROFILE_ID, super::external::KIRO_RUNTIME),
+    ] {
+        let rt = reg.compatible_profile(profile_id).or_else(|| {
+            let created = super::external::instantiate_external_provider(runtime_key)?;
+            reg.install_compatible_profile(profile_id, std::sync::Arc::clone(&created));
+            Some(created)
+        });
+        if let Some(rt) = rt {
+            for route in rt.model_routes() {
+                if !routes.iter().any(|existing| {
+                    existing.model == route.model && existing.api_method == route.api_method
+                }) {
+                    routes.push(route);
+                }
+            }
+        }
+    }
     expand_saved_account_routes(routes)
 }
 

@@ -1,10 +1,15 @@
 #![forbid(unsafe_code)]
 
+pub mod adaptive_capture;
 pub mod agents;
 pub mod bench;
 pub mod capture;
 pub mod computer_use;
 pub mod config;
+pub mod dirty_regions;
+pub mod dxgi_capture;
+pub mod frame_buffer;
+pub mod frame_transport;
 pub mod mcp_server;
 pub mod perception;
 pub mod platform;

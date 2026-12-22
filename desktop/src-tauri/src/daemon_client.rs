@@ -713,11 +713,25 @@ impl DaemonClientManager {
                     self.disconnect().await;
                     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
                     let prev_log = self.last_drop_log_ms.load(Ordering::Relaxed);
-                    // Back off aggressively so closed control sockets never spin at 30+ reconnects/sec
-                    self.backoff_until_ms.store(now_ms + 3000, Ordering::Relaxed);
-                    if now_ms.saturating_sub(prev_log) > 10_000 {
+                    // Exponential backoff so closed control sockets never spin reconnect storms.
+                    let attempts = self.reconnect_attempts.load(Ordering::Relaxed);
+                    let delay_ms: u64 = match attempts {
+                        0..=2 => 3_000,
+                        3..=5 => 8_000,
+                        6..=10 => 20_000,
+                        _ => 45_000,
+                    };
+                    self.backoff_until_ms.store(now_ms + delay_ms, Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev_log) > 30_000 {
                         self.last_drop_log_ms.store(now_ms, Ordering::Relaxed);
-                        log_event("WARN", &format!("Daemon pipe dropped ({}); backing off 3s before reconnect", e.message));
+                        log_event(
+                            "WARN",
+                            &format!(
+                                "Daemon pipe dropped ({}); backing off {}s before reconnect",
+                                e.message,
+                                delay_ms / 1000
+                            ),
+                        );
                     }
                 }
                 Err(e) => {

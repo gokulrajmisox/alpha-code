@@ -146,6 +146,7 @@ pub struct EmbeddedVisionState {
     pub runtime: Arc<AlphaVisionRuntime>,
     pub esc_active: Arc<AtomicBool>,
     pub hotkey_stop: Arc<AtomicBool>,
+    pub hotkey_started: AtomicBool,
     pub self_excluded: AtomicBool,
     pub pending_plans: Mutex<HashMap<String, VisionTaskRequest>>,
     pub frame_snapshots: Mutex<VecDeque<FrameSnapshotEntry>>,
@@ -157,6 +158,7 @@ impl Default for EmbeddedVisionState {
             runtime: Arc::new(AlphaVisionRuntime::new_native(AlphaVisionConfig::default())),
             esc_active: Arc::new(AtomicBool::new(false)),
             hotkey_stop: Arc::new(AtomicBool::new(false)),
+            hotkey_started: AtomicBool::new(false),
             self_excluded: AtomicBool::new(false),
             pending_plans: Mutex::new(HashMap::new()),
             frame_snapshots: Mutex::new(VecDeque::with_capacity(MAX_FRAME_SNAPSHOTS)),
@@ -1398,13 +1400,22 @@ pub fn set_permission_profile_impl(
 pub fn start_global_hotkey_thread(app: AppHandle, alpha_home: PathBuf, state: &EmbeddedVisionState) {
     #[cfg(target_os = "windows")]
     {
+        if state
+            .hotkey_started
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        state.hotkey_stop.store(false, Ordering::Release);
         let stop = Arc::clone(&state.hotkey_stop);
         let esc_active = Arc::clone(&state.esc_active);
+        let esc_clear = Arc::clone(&state.esc_active);
         let runtime = Arc::clone(&state.runtime);
         let app_toggle = app.clone();
         let app_ptt = app.clone();
         let app_esc = app;
-        let _ = alpha_sys::windows::desktop::spawn_global_hotkey_listener(
+        if alpha_sys::windows::desktop::spawn_global_hotkey_listener(
             stop,
             esc_active,
             move || {
@@ -1417,14 +1428,20 @@ pub fn start_global_hotkey_thread(app: AppHandle, alpha_home: PathBuf, state: &E
                 );
             },
             move || {
-                runtime.emergency_stop("physical_user", "Physical Escape emergency stop");
+                esc_clear.store(false, Ordering::Release);
+                let _ = alpha_sys::windows::desktop::release_all_held_inputs();
+                runtime.emergency_stop("physical_user", "Double-Escape emergency stop");
                 emit_vision_event(
                     &app_esc,
                     "emergency_stop",
-                    json!({ "reason": "Physical Escape emergency stop" }),
+                    json!({ "reason": "Double-Escape emergency stop" }),
                 );
             },
-        );
+        )
+        .is_err()
+        {
+            state.hotkey_started.store(false, Ordering::Release);
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1468,6 +1485,7 @@ mod tests {
             )),
             esc_active: Arc::new(AtomicBool::new(false)),
             hotkey_stop: Arc::new(AtomicBool::new(false)),
+            hotkey_started: AtomicBool::new(false),
             self_excluded: AtomicBool::new(false),
             pending_plans: Mutex::new(HashMap::new()),
             frame_snapshots: Mutex::new(VecDeque::new()),

@@ -828,6 +828,34 @@ export const alphaIpc = {
     return invoke("voice_start_recording");
   },
 
+  async startMic(): Promise<import("./types").VoiceStatus> {
+    requireTauri();
+    return invoke("start_mic");
+  },
+
+  async stopMic(): Promise<import("./types").VoiceStatus> {
+    if (!isTauriRuntime()) {
+      return {
+        enabled: false,
+        state: "idle",
+        recording: false,
+        speaking: false,
+        hands_free_active: false,
+        wake_word_active: false,
+        cloud_stt_active: false,
+        local_whisper_available: false,
+        local_piper_available: false,
+        windows_sapi_available: false,
+        native_mic_available: false,
+        last_transcript: null,
+        last_spoken: null,
+        last_error: null,
+        settings: {} as import("./types").VoiceSettings,
+      };
+    }
+    return invoke("stop_mic");
+  },
+
   async voiceStopRecording(): Promise<import("./types").VoiceStopResult> {
     requireTauri();
     return invoke("voice_stop_recording");
@@ -2027,6 +2055,10 @@ export const alphaIpc = {
     if (!isTauriRuntime()) return false;
     return invoke("companion_hide");
   },
+  async companionOpenVision(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("companion_open_vision");
+  },
   async companionSetExpanded(expanded: boolean): Promise<boolean> {
     if (!isTauriRuntime()) return expanded;
     return invoke("companion_set_expanded", { expanded });
@@ -2034,5 +2066,503 @@ export const alphaIpc = {
   async companionSetPosition(x: number, y: number): Promise<{ x: number; y: number }> {
     requireTauri();
     return invoke("companion_set_position", { x, y });
+  },
+  // --- Native GitHub integration (official `gh` CLI + OS keyring, zero exposed tokens) ---
+  async githubStatus(): Promise<import("./types").GitHubAuthStatusEx | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("github_status");
+  },
+  async githubListRepos(
+    query?: string | null,
+    limit = 20
+  ): Promise<
+    {
+      name_with_owner: string;
+      name: string;
+      description: string | null;
+      default_branch: string | null;
+      is_private: boolean;
+      url: string;
+      pushed_at: string | null;
+    }[]
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("github_list_repos", { query: query ?? null, limit });
+  },
+  async githubListBranches(repo: string): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("github_list_branches", { repo });
+  },
+  async githubListCommits(repo: string, limit = 10): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("github_list_commits", { repo, limit });
+  },
+  async githubListIssues(repo: string, state = "open", limit = 15): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("github_list_issues", { repo, state, limit });
+  },
+  async githubListPrs(repo: string, state = "open", limit = 15): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("github_list_prs", { repo, state, limit });
+  },
+  async githubGetRepoTree(repo: string, path?: string | null): Promise<Record<string, unknown>[]> {
+    requireTauri();
+    return invoke("github_get_repo_tree", { repo, path: path ?? null });
+  },
+  async githubCloneRepo(repo: string, destDir: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_clone_repo", { repo, destDir });
+  },
+  async githubCreatePr(input: {
+    repoDir: string;
+    title: string;
+    body: string;
+    base?: string | null;
+    confirmed: boolean;
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_create_pr", {
+      repoDir: input.repoDir,
+      title: input.title,
+      body: input.body,
+      base: input.base ?? null,
+      confirmed: input.confirmed,
+    });
+  },
+  async githubPrepareContext(repo: string): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_prepare_context", { repo });
+  },
+  // --- Unified Chat File Access & Native Windows Explorer Integration ---
+  async resolveWorkspaceAbsPath(projectId: string | null, path: string): Promise<string> {
+    requireTauri();
+    return invoke("resolve_workspace_abs_path", { projectId, path });
+  },
+  async openFileInOs(projectId: string | null, path: string): Promise<void> {
+    requireTauri();
+    return invoke("open_file_in_os", { projectId, path });
+  },
+  async revealFileInExplorer(projectId: string | null, path: string): Promise<void> {
+    requireTauri();
+    return invoke("reveal_file_in_explorer", { projectId, path });
+  },
+  async openParentInExplorer(projectId: string | null, path: string): Promise<void> {
+    requireTauri();
+    return invoke("open_parent_in_explorer", { projectId, path });
+  },
+  // --- Alpha Vision 2.0 Autonomous Desktop Intelligence Orchestrator ---
+  async vision2GetContext(): Promise<{
+    session_id: string;
+    task_id: string | null;
+    state: string | null;
+    current_objective: string | null;
+    active_app: string | null;
+    active_window: Record<string, unknown> | null;
+    open_windows_count: number;
+    monitors: Record<string, unknown>[];
+    previous_observation: Record<string, unknown> | null;
+    current_observation: Record<string, unknown> | null;
+    pending_action: string | null;
+    last_verified_result: string | null;
+    recovery_attempts: number;
+  } | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("vision2_get_context");
+  },
+  async vision2GetRingHistory(): Promise<
+    {
+      frame_id: number;
+      fingerprint: string;
+      captured_at_ms: number;
+      active_window_title: string | null;
+      active_window_id: number | null;
+      open_window_count: number;
+      monitor_count: number;
+      element_count: number;
+      width: number;
+      height: number;
+      changed: boolean;
+    }[]
+  > {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision2_get_ring_history");
+  },
+  async vision2StartPerception(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_start_perception");
+  },
+  async vision2StopPerception(): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("vision2_stop_perception");
+  },
+  async vision2ExecuteVerified(input: {
+    toolName: string;
+    arguments: Record<string, unknown>;
+    cwd?: string | null;
+  }): Promise<{
+    tool: string;
+    is_error: boolean;
+    output: string;
+    verification: {
+      outcome: "verified_changed" | "unchanged" | "failed";
+      reason: string;
+      window_changed: boolean;
+      frame_changed: boolean;
+      should_retry: boolean;
+    };
+    risk: "low" | "normal" | "high_impact";
+  }> {
+    requireTauri();
+    return invoke("vision2_execute_verified", {
+      toolName: input.toolName,
+      arguments: input.arguments,
+      cwd: input.cwd ?? null,
+    });
+  },
+  async vision2ValidateModel(modelId: string, declaredVision: boolean): Promise<void> {
+    requireTauri();
+    return invoke("vision2_validate_model", { modelId, declaredVision });
+  },
+  async vision2ToggleHud(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_toggle_hud");
+  },
+  async vision2GetMessages(
+    sessionId?: string | null
+  ): Promise<import("./types").ConversationMessageRecord[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision2_get_messages", { sessionId: sessionId ?? null });
+  },
+  async vision2NewSession(): Promise<string> {
+    requireTauri();
+    return invoke("vision2_new_session");
+  },
+  async vision2GetTasks(): Promise<Record<string, unknown>[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision2_get_tasks");
+  },
+  async vision2CancelActive(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_cancel_active");
+  },
+  async listCliRuntimes(): Promise<import("./types").CliRuntimeDiscovery[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("list_cli_runtimes");
+  },
+  async vision2GetCaptureStats(): Promise<import("./types").VisionCaptureStats | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("vision2_get_capture_stats");
+  },
+  async vision2SetResourceProfile(
+    profile: "low_resource" | "balanced" | "high_performance"
+  ): Promise<import("./types").VisionCaptureStats | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("vision2_set_resource_profile", { profile });
+  },
+  async vision2GetResourceProfile(): Promise<string> {
+    if (!isTauriRuntime()) return "balanced";
+    return invoke("vision2_get_resource_profile");
+  },
+  async vision2ListProviders(): Promise<import("./types").VisionProviderOption[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision2_list_providers");
+  },
+  async vision2DiscoverCliModels(
+    runtimeId: string
+  ): Promise<import("./types").CliModelDiscoveryReply> {
+    requireTauri();
+    return invoke("vision2_discover_cli_models", { runtimeId });
+  },
+  async vision2SetHudVisible(visible: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_set_hud_visible", { visible });
+  },
+  async vision2SetHudPillRect(
+    x: number,
+    y: number,
+    width: number,
+    height: number
+  ): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("vision2_set_hud_pill_rect", { x, y, width, height });
+  },
+  async vision2StopAll(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_stop_all");
+  },
+
+  // === Independent Conversation Workspaces, Memory & Scoped Changes ===
+  async cwEnsureWorkspace(
+    conversationId: string,
+    title: string,
+    linkedWorkspacePath?: string | null
+  ): Promise<import("./types").ConversationWorkspaceMeta | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_ensure_workspace", {
+      conversationId,
+      title,
+      linkedWorkspacePath: linkedWorkspacePath ?? null,
+    });
+  },
+  async cwGetWorkspace(
+    conversationId: string
+  ): Promise<import("./types").ConversationWorkspaceMeta | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_get_workspace", { conversationId });
+  },
+  async cwListWorkspaces(): Promise<import("./types").ConversationWorkspaceMeta[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("cw_list_workspaces");
+  },
+  async cwRenameWorkspace(
+    conversationId: string,
+    newTitle: string
+  ): Promise<import("./types").ConversationWorkspaceMeta | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_rename_workspace", { conversationId, newTitle });
+  },
+  async cwLinkProject(
+    conversationId: string,
+    projectPath: string | null
+  ): Promise<import("./types").ConversationWorkspaceMeta | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_link_project", { conversationId, projectPath });
+  },
+  async cwDeleteWorkspace(conversationId: string, deleteFolder: boolean): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("cw_delete_workspace", { conversationId, deleteFolder });
+  },
+  async cwGetMemory(conversationId: string): Promise<import("./types").ConversationMemory | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_get_memory", { conversationId });
+  },
+  async cwUpdateMemory(
+    conversationId: string,
+    patch: Record<string, unknown>
+  ): Promise<import("./types").ConversationMemory | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_update_memory", { conversationId, patch });
+  },
+  async cwClearMemory(conversationId: string): Promise<import("./types").ConversationMemory | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("cw_clear_memory", { conversationId });
+  },
+  async cwGetFileChanges(
+    conversationId: string
+  ): Promise<import("./types").ConversationFileChange[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("cw_get_file_changes", { conversationId });
+  },
+  async cwRecordFileChange(
+    conversationId: string,
+    path: string,
+    status: string,
+    summary?: string | null
+  ): Promise<import("./types").ConversationFileChange[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("cw_record_file_change", {
+      conversationId,
+      path,
+      status,
+      summary: summary ?? null,
+    });
+  },
+  async cwClearFileChanges(conversationId: string): Promise<void> {
+    if (!isTauriRuntime()) return;
+    return invoke("cw_clear_file_changes", { conversationId });
+  },
+  async cwListFiles(
+    conversationId: string,
+    subdir?: string | null
+  ): Promise<import("./types").WorkspaceFileEntry[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("cw_list_files", { conversationId, subdir: subdir ?? null });
+  },
+  async cwReadFile(conversationId: string, relPath: string): Promise<string> {
+    requireTauri();
+    return invoke("cw_read_file", { conversationId, relPath });
+  },
+  async cwWriteFile(
+    conversationId: string,
+    relPath: string,
+    content: string
+  ): Promise<import("./types").ConversationFileChange> {
+    requireTauri();
+    return invoke("cw_write_file", { conversationId, relPath, content });
+  },
+  async cwDeleteFile(conversationId: string, relPath: string): Promise<void> {
+    requireTauri();
+    return invoke("cw_delete_file", { conversationId, relPath });
+  },
+  async cwDiffFile(conversationId: string, relPath: string): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return invoke("cw_diff_file", { conversationId, relPath });
+  },
+
+  // === Native GitHub OAuth & Extended Git Workspace ===
+  async githubOauthLaunchBrowser(): Promise<string> {
+    requireTauri();
+    return invoke("github_oauth_launch_browser");
+  },
+  async githubOauthStartDevice(clientId?: string | null): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_oauth_start_device", { clientId: clientId ?? null });
+  },
+  async githubOauthPollDevice(
+    clientId: string,
+    deviceCode: string
+  ): Promise<{ status: string }> {
+    requireTauri();
+    return invoke("github_oauth_poll_device", { clientId, deviceCode });
+  },
+  async githubDisconnect(): Promise<string> {
+    requireTauri();
+    return invoke("github_disconnect");
+  },
+  async githubCreateRepo(input: {
+    name: string;
+    description?: string | null;
+    isPrivate: boolean;
+    initReadme: boolean;
+    gitignoreTemplate?: string | null;
+    licenseTemplate?: string | null;
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_create_repo", {
+      name: input.name,
+      description: input.description ?? null,
+      isPrivate: input.isPrivate,
+      initReadme: input.initReadme,
+      gitignoreTemplate: input.gitignoreTemplate ?? null,
+      licenseTemplate: input.licenseTemplate ?? null,
+    });
+  },
+  async githubPublishLocalRepo(input: {
+    localPath: string;
+    name: string;
+    description?: string | null;
+    isPrivate: boolean;
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_publish_local_repo", {
+      localPath: input.localPath,
+      name: input.name,
+      description: input.description ?? null,
+      isPrivate: input.isPrivate,
+    });
+  },
+  async githubPrFiles(repo: string, prNumber: number): Promise<Record<string, unknown>[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("github_pr_files", { repo, prNumber });
+  },
+  async githubMergePr(
+    repo: string,
+    prNumber: number,
+    method: "squash" | "merge" | "rebase",
+    confirmed: boolean
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_merge_pr", { repo, prNumber, method, confirmed });
+  },
+  async githubCreateIssue(
+    repo: string,
+    title: string,
+    body: string,
+    labels: string[]
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_create_issue", { repo, title, body, labels });
+  },
+  async githubEditIssue(input: {
+    repo: string;
+    number: number;
+    title?: string | null;
+    body?: string | null;
+    addLabels?: string[];
+    assignees?: string[];
+  }): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_edit_issue", {
+      repo: input.repo,
+      number: input.number,
+      title: input.title ?? null,
+      body: input.body ?? null,
+      addLabels: input.addLabels ?? [],
+      assignees: input.assignees ?? [],
+    });
+  },
+  async githubSetIssueState(
+    repo: string,
+    number: number,
+    closed: boolean
+  ): Promise<Record<string, unknown>> {
+    requireTauri();
+    return invoke("github_set_issue_state", { repo, number, closed });
+  },
+  async gitWsStatus(path: string): Promise<import("./types").GitRepoStatus | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("git_ws_status", { path });
+  },
+  async gitWsInit(path: string): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_init", { path });
+  },
+  async gitWsStage(path: string, files: string[], unstage: boolean): Promise<void> {
+    requireTauri();
+    return invoke("git_ws_stage", { path, files, unstage });
+  },
+  async gitWsDiscardFile(path: string, file: string, confirmed: boolean): Promise<void> {
+    requireTauri();
+    return invoke("git_ws_discard_file", { path, file, confirmed });
+  },
+  async gitWsCommit(path: string, message: string): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_commit", { path, message });
+  },
+  async gitWsRemoteOp(
+    path: string,
+    op: "fetch" | "pull" | "push" | "push_upstream" | "sync"
+  ): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_remote_op", { path, op });
+  },
+  async gitWsDiff(path: string, file?: string | null, staged = false): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return invoke("git_ws_diff", { path, file: file ?? null, staged });
+  },
+  async gitWsCommits(
+    path: string,
+    limit = 20
+  ): Promise<import("./types").GitCommitItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("git_ws_commits", { path, limit });
+  },
+  async gitWsBranches(path: string): Promise<import("./types").GitBranchInfo[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("git_ws_branches", { path });
+  },
+  async gitWsCreateBranch(path: string, name: string, checkout = true): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_create_branch", { path, name, checkout });
+  },
+  async gitWsSwitchBranch(path: string, name: string): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_switch_branch", { path, name });
+  },
+  async gitWsRenameBranch(path: string, oldName: string, newName: string): Promise<void> {
+    requireTauri();
+    return invoke("git_ws_rename_branch", { path, oldName, newName });
+  },
+  async gitWsDeleteBranch(path: string, name: string, confirmed: boolean): Promise<void> {
+    requireTauri();
+    return invoke("git_ws_delete_branch", { path, name, confirmed });
+  },
+  async gitWsMergeBranch(path: string, source: string): Promise<string> {
+    requireTauri();
+    return invoke("git_ws_merge_branch", { path, source });
+  },
+  async gitWsBranchDiff(path: string, base: string, compare: string): Promise<string> {
+    if (!isTauriRuntime()) return "";
+    return invoke("git_ws_branch_diff", { path, base, compare });
   },
 };

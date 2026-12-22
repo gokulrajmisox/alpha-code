@@ -51,14 +51,23 @@
   --border-focus: #3D4FE0;
   --grid-line: rgba(17, 17, 17, 0.09);
 
-  --radius-xs: 2px;
-  --radius-sm: 2px;
-  --radius-md: 2px;
-  --radius-lg: 4px;
+  --radius-xs: 6px;
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
 
   --success: #157A3D;
   --warning: #A65B00;
   --error: #C62828;
+
+  /* Compatibility aliases mapping legacy Alpha Vision tokens to exact Swiss Editorial palette */
+  --bg-composer: var(--bg-surface);
+  --bg-sidebar: var(--bg-muted);
+  --bg-app: var(--bg-canvas);
+  --border: var(--border-subtle);
+  --text-body: var(--text-primary);
+  --danger: var(--error);
+  --shadow-lg: 0 18px 40px rgba(17, 17, 17, 0.16), 0 2px 6px rgba(17, 17, 17, 0.08);
 
   --ease-swiss: cubic-bezier(0.2, 0.8, 0.2, 1);
   --dur-fast: 120ms;
@@ -126,9 +135,9 @@
 .swiss-popover {
   background: var(--bg-surface);
   color: var(--text-primary);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  box-shadow: 0 8px 24px rgba(17, 17, 17, 0.12);
+  border: 1px solid var(--border-subtle);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(17, 17, 17, 0.12), 0 2px 6px rgba(17, 17, 17, 0.05);
 }
 
 .swiss-inverse {
@@ -178,7 +187,8 @@
   transition:
     background-color var(--dur-fast) var(--ease-swiss),
     border-color var(--dur-fast) var(--ease-swiss),
-    color var(--dur-fast) var(--ease-swiss);
+    color var(--dur-fast) var(--ease-swiss),
+    transform var(--dur-fast) var(--ease-swiss);
 }
 
 .btn-primary {

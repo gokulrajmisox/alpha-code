@@ -3,14 +3,18 @@ import { motion, useReducedMotion } from "framer-motion";
 import {
   AlertTriangle,
   ArrowUpRight,
+  Brain,
   ChevronDown,
   ChevronRight,
   CircleDashed,
+  FolderOpen,
   GitFork,
+  Link2,
   Loader2,
   Minimize2,
   RotateCcw,
   Undo2,
+  Unlink2,
 } from "lucide-react";
 import { MarkdownContent } from "../components/chat/MarkdownContent";
 import { useAppStore } from "../lib/app-store";
@@ -19,7 +23,12 @@ import { useDaemonStore } from "../lib/daemon-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout } from "../lib/layout-store";
 import { usePermissions } from "../lib/permissions-store";
-import type { DaemonToolCard, GitDiffSnapshot } from "../lib/types";
+import type {
+  ConversationFileChange,
+  ConversationWorkspaceMeta,
+  DaemonToolCard,
+  GitDiffSnapshot,
+} from "../lib/types";
 import { cn } from "../lib/utils";
 import { CompactSwarmInspector } from "./CompactSwarmInspector";
 import { ExecutionActivity } from "./ExecutionActivity";
@@ -148,7 +157,7 @@ function ProviderErrorCard({ error }: { error: string }) {
   const parsed = useMemo(() => parseProviderError(error), [error]);
 
   return (
-    <div className="border border-[var(--error)]/60 bg-[var(--bg-surface)] px-4 py-3 text-[12.5px]">
+    <div className="rounded-2xl border border-[var(--error)]/45 bg-[var(--bg-surface)] px-4 py-3 text-[12.5px] shadow-[0_1px_2px_rgba(17,17,17,0.04)]">
       <div className="flex items-start gap-2.5">
         <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--error)]" />
         <div className="min-w-0 flex-1 space-y-1">
@@ -179,6 +188,7 @@ export function MainWorkspace() {
   const {
     projects,
     activeProjectId,
+    activeConversation,
     activeConversationId,
     activeMessages,
     activeExecution,
@@ -192,10 +202,11 @@ export function MainWorkspace() {
   const chatModels = useChatModels();
   const daemon = useDaemonStore();
   const perms = usePermissions();
-  const { openRightTab, openFileInEditor, openFileDiff } = useLayout();
+  const { openRightTab, openFileInEditor, openSnippetInEditor, openFileDiff } = useLayout();
   const reduced = useReducedMotion();
 
-  const [gitSnap, setGitSnap] = useState<GitDiffSnapshot | null>(null);
+  const [chatWsMeta, setChatWsMeta] = useState<ConversationWorkspaceMeta | null>(null);
+  const [chatFileChanges, setChatFileChanges] = useState<ConversationFileChange[]>([]);
   const [compacting, setCompacting] = useState(false);
   const [compactedNotice, setCompactedNotice] = useState(false);
   const [runStartedAt, setRunStartedAt] = useState<number | null>(null);
@@ -241,22 +252,54 @@ export function MainWorkspace() {
     return () => window.clearInterval(id);
   }, [isRunning]);
 
-  const refreshGitChanges = useCallback(async () => {
-    if (!isTauriRuntime() || !activeProjectId) {
-      setGitSnap(null);
+  const activeConversationIdOnly = daemon.activeDaemonSessionId || activeConversationId || "";
+  const activeChatTitle = daemon.activeDaemonSessionId
+    ? daemon.snapshot?.title || "New Conversation"
+    : activeConversation?.title || "New Conversation";
+
+  const refreshConversationWorkspace = useCallback(async () => {
+    if (!isTauriRuntime() || !activeConversationIdOnly) {
+      setChatWsMeta(null);
+      setChatFileChanges([]);
       return;
     }
     try {
-      const snap = await alphaIpc.getWorkspaceGitDiff(activeProjectId, null, false);
-      setGitSnap(snap);
+      const meta = await alphaIpc.cwEnsureWorkspace(
+        activeConversationIdOnly,
+        activeChatTitle,
+        null
+      );
+      setChatWsMeta(meta);
+      const changes = await alphaIpc.cwGetFileChanges(activeConversationIdOnly);
+      setChatFileChanges(changes);
     } catch {
-      setGitSnap(null);
+      setChatWsMeta(null);
+      setChatFileChanges([]);
     }
-  }, [activeProjectId]);
+  }, [activeConversationIdOnly, activeChatTitle]);
 
   useEffect(() => {
-    void refreshGitChanges();
-  }, [refreshGitChanges, isRunning]);
+    void refreshConversationWorkspace();
+  }, [refreshConversationWorkspace, isRunning]);
+
+  const chatChangesSnapshot = useMemo<GitDiffSnapshot | null>(() => {
+    if (chatFileChanges.length === 0) return null;
+    return {
+      is_git_repo: false,
+      branch: "",
+      files: chatFileChanges.map((ch) => ({
+        path: ch.path,
+        status: ch.status,
+        index_status: ch.status === "added" ? "A" : ch.status === "deleted" ? "D" : "M",
+        worktree_status: " ",
+        staged: false,
+        unstaged: true,
+      })),
+      diff: "",
+      status_lines: [],
+      recent_commits: [],
+    };
+  }, [chatFileChanges]);
 
   const displayMessages = useMemo(() => {
     if (usingDaemon) return daemon.messages;
@@ -279,14 +322,23 @@ export function MainWorkspace() {
   }, [displayMessages.length, activeExecution?.output_text, isRunning]);
 
   const handleRevertFile = async (relativePath: string) => {
-    if (!activeProjectId || !isTauriRuntime()) return;
-    try {
-      const msg = await alphaIpc.gitRevertFile(activeProjectId, relativePath);
-      pushToast({ tone: "success", title: "File reverted", description: msg });
-      await refreshGitChanges();
-    } catch (err) {
-      pushToast({ tone: "error", title: "Revert failed", description: String(err) });
+    if (!isTauriRuntime()) return;
+    if (chatWsMeta?.linked_workspace_path && activeProjectId) {
+      try {
+        const msg = await alphaIpc.gitRevertFile(activeProjectId, relativePath);
+        pushToast({ tone: "success", title: "File reverted", description: msg });
+        await refreshConversationWorkspace();
+      } catch (err) {
+        pushToast({ tone: "error", title: "Revert failed", description: String(err) });
+      }
+      return;
     }
+    pushToast({
+      tone: "info",
+      title: "Open Diff to inspect isolated file history",
+      description: `File "${relativePath}" belongs to this chat's isolated workspace.`,
+    });
+    openFileDiff(relativePath);
   };
 
   const handleCompact = async () => {
@@ -344,6 +396,20 @@ export function MainWorkspace() {
     return true;
   };
 
+  const resolveEffectiveWorkingDir = useCallback(
+    async (convId: string, titleHint: string): Promise<string | null> => {
+      if (!isTauriRuntime()) return null;
+      const meta =
+        chatWsMeta && chatWsMeta.conversation_id === convId
+          ? chatWsMeta
+          : await alphaIpc.cwEnsureWorkspace(convId, titleHint, null).catch(() => null);
+      if (meta?.linked_workspace_path) return meta.linked_workspace_path;
+      if (meta?.folder_path) return `${meta.folder_path.replace(/[\\/]+$/, "")}\\files`;
+      return null;
+    },
+    [chatWsMeta]
+  );
+
   const handleStartPrompt = async (trimmed: string, attachments?: string[]) => {
     setRouteError(null);
     if (!isTauriRuntime()) {
@@ -398,23 +464,32 @@ export function MainWorkspace() {
     if (daemon.activeDaemonSessionId) {
       const routeOk = await applyChatRouteBeforeSend(`daemon:${daemon.activeDaemonSessionId}`);
       if (!routeOk) return;
+      const cwd = await resolveEffectiveWorkingDir(daemon.activeDaemonSessionId, activeChatTitle);
       if (daemon.snapshot?.is_processing) {
         await daemon.softInterrupt(trimmed);
       } else {
         await daemon.sendDaemonMessage({
           content: trimmed,
-          workingDir: activeProject?.path ?? null,
+          workingDir: cwd,
         });
       }
       return;
     }
 
     const draftModel = chatModels.getChatModel(DRAFT_CHAT_KEY);
+    const seedTitle = trimmed.slice(0, 48).trim() || "New Conversation";
     const attachedId = await daemon.attachSession({
-      workingDir: activeProject?.path ?? null,
+      workingDir: null,
       autoStart: true,
     });
     if (attachedId) {
+      const meta = await alphaIpc.cwEnsureWorkspace(attachedId, seedTitle, null).catch(() => null);
+      if (meta) setChatWsMeta(meta);
+      const cwd = meta?.linked_workspace_path
+        ? meta.linked_workspace_path
+        : meta?.folder_path
+          ? `${meta.folder_path.replace(/[\\/]+$/, "")}\\files`
+          : null;
       if (draftModel) {
         await chatModels.bindDraftToChat(`daemon:${attachedId}`, draftModel);
       }
@@ -422,7 +497,7 @@ export function MainWorkspace() {
       if (!routeOk) return;
       await daemon.sendDaemonMessage({
         content: trimmed,
-        workingDir: activeProject?.path ?? null,
+        workingDir: cwd,
       });
       return;
     }
@@ -487,7 +562,7 @@ export function MainWorkspace() {
     }
   };
 
-  const changedCount = gitSnap?.files?.length ?? 0;
+  const changedCount = chatFileChanges.length;
   const visibleError = routeError || daemon.lastError;
 
   return (
@@ -521,13 +596,13 @@ export function MainWorkspace() {
               Ask a question, edit files, run commands, or switch models per chat directly from the prompt bar below.
             </p>
 
-            <div className="mt-8 grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+            <div className="mt-8 grid grid-cols-1 gap-3 sm:grid-cols-3">
               {SUGGESTIONS.map((action) => (
                 <button
                   key={action.id}
                   type="button"
                   onClick={() => void handleQuickAction(action)}
-                  className="group flex flex-col justify-between gap-3 border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
+                  className="group flex flex-col justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left shadow-[0_1px_2px_rgba(17,17,17,0.03)] transition-all hover:border-[var(--accent)] hover:shadow-sm cursor-pointer"
                 >
                   <div className="flex items-center justify-between">
                     <span className="font-mono text-[10.5px] font-semibold text-[var(--text-secondary)]">
@@ -555,31 +630,104 @@ export function MainWorkspace() {
           </motion.div>
         ) : (
           <div className="mx-auto max-w-[780px] space-y-5 py-1">
-            {usingDaemon && (
-              <div className="flex flex-wrap items-center justify-end gap-1 border-b border-[var(--border-subtle)] pb-2">
-                <button
-                  type="button"
-                  onClick={() => void daemon.forkActive()}
-                  className="btn-tertiary btn-sm text-[11.5px]"
-                >
-                  <GitFork className="h-3 w-3" /> Fork
-                </button>
-                <button
-                  type="button"
-                  disabled={compacting}
-                  onClick={() => void handleCompact()}
-                  className="btn-tertiary btn-sm text-[11.5px]"
-                >
-                  <Minimize2 className="h-3 w-3" /> Compact
-                </button>
-                {daemon.canUndoRewind && (
-                  <button
-                    type="button"
-                    onClick={() => void daemon.undoRewind()}
-                    className="btn-tertiary btn-sm text-[11.5px]"
-                  >
-                    <Undo2 className="h-3 w-3" /> Undo Rewind
-                  </button>
+            {(usingDaemon || chatWsMeta) && (
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-2">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  {chatWsMeta && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("files")}
+                      title={chatWsMeta.folder_path}
+                      className="inline-flex max-w-[240px] items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                    >
+                      <FolderOpen className="h-3 w-3 shrink-0" />
+                      <span className="truncate">
+                        {chatWsMeta.linked_workspace_path
+                          ? `Linked · ${chatWsMeta.linked_workspace_path.split(/[\\/]/).pop()}`
+                          : `Isolated · Chat ${String(chatWsMeta.seq).padStart(3, "0")}`}
+                      </span>
+                    </button>
+                  )}
+                  {chatWsMeta && (
+                    <button
+                      type="button"
+                      onClick={() => openRightTab("memory")}
+                      className="inline-flex items-center gap-1 rounded-full border border-transparent px-2.5 py-1 font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent)] cursor-pointer"
+                    >
+                      <Brain className="h-3 w-3" />
+                      <span>Memory</span>
+                    </button>
+                  )}
+                  {chatWsMeta && isTauriRuntime() && (chatWsMeta.linked_workspace_path || activeProject?.path) && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const targetPath = chatWsMeta.linked_workspace_path ? null : activeProject?.path ?? null;
+                        const updated = await alphaIpc
+                          .cwLinkProject(activeConversationIdOnly, targetPath)
+                          .catch((err) => {
+                            pushToast({ tone: "error", title: "Could not update workspace link", description: String(err) });
+                            return null;
+                          });
+                        if (updated) {
+                          setChatWsMeta(updated);
+                          window.dispatchEvent(new CustomEvent("alpha-chat-workspace-changed"));
+                          pushToast({
+                            tone: "success",
+                            title: targetPath ? "Linked project folder" : "Switched to isolated workspace",
+                            description: targetPath ?? updated.folder_path,
+                          });
+                        }
+                      }}
+                      title={
+                        chatWsMeta.linked_workspace_path
+                          ? "Unlink shared Git repository (never deletes external repo)"
+                          : `Link "${activeProject?.name ?? "project"}" to this chat`
+                      }
+                      className="inline-flex items-center gap-1 rounded-full border border-transparent px-2.5 py-1 font-mono text-[10.5px] text-[var(--text-secondary)] transition-colors hover:border-[var(--border-subtle)] hover:bg-[var(--bg-surface)] hover:text-[var(--accent)] cursor-pointer"
+                    >
+                      {chatWsMeta.linked_workspace_path ? (
+                        <>
+                          <Unlink2 className="h-3 w-3" />
+                          <span>Unlink</span>
+                        </>
+                      ) : (
+                        <>
+                          <Link2 className="h-3 w-3" />
+                          <span>Link project</span>
+                        </>
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                {usingDaemon && (
+                  <div className="flex flex-wrap items-center justify-end gap-1">
+                    <button
+                      type="button"
+                      onClick={() => void daemon.forkActive()}
+                      className="btn-tertiary btn-sm rounded-full text-[11.5px]"
+                    >
+                      <GitFork className="h-3 w-3" /> Fork
+                    </button>
+                    <button
+                      type="button"
+                      disabled={compacting}
+                      onClick={() => void handleCompact()}
+                      className="btn-tertiary btn-sm rounded-full text-[11.5px]"
+                    >
+                      <Minimize2 className="h-3 w-3" /> Compact
+                    </button>
+                    {daemon.canUndoRewind && (
+                      <button
+                        type="button"
+                        onClick={() => void daemon.undoRewind()}
+                        className="btn-tertiary btn-sm rounded-full text-[11.5px]"
+                      >
+                        <Undo2 className="h-3 w-3" /> Undo Rewind
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -615,7 +763,7 @@ export function MainWorkspace() {
                     transition={{ duration: 0.14, ease: [0.22, 1, 0.36, 1] }}
                     className="group flex flex-col items-end"
                   >
-                    <div className="max-w-[78%] border border-[var(--border-strong)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text-primary)] whitespace-pre-wrap break-words">
+                    <div className="max-w-[78%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-[1.6] text-[var(--text-primary)] shadow-[0_1px_2px_rgba(17,17,17,0.04)] whitespace-pre-wrap break-words">
                       {msg.content}
                     </div>
                     <div className="mt-1 flex items-center gap-2.5 opacity-0 transition-opacity group-hover:opacity-100">
@@ -681,13 +829,22 @@ export function MainWorkspace() {
                       }
                       changedFilesCount={isLast ? changedCount : 0}
                       onOpenFile={openFileInEditor}
+                      onCancel={isRunning && isLast ? () => void handleStop() : undefined}
                       defaultExpanded={isRunning && isLast}
                     />
                   )}
 
                   {msg.content && (
                     <div className="text-[var(--text-primary)]">
-                      <MarkdownContent content={msg.content} onOpenFile={openFileInEditor} />
+                      <MarkdownContent
+                        content={msg.content}
+                        projectId={activeProjectId}
+                        onOpenFile={openFileInEditor}
+                        onOpenSnippet={openSnippetInEditor}
+                        onNotify={(tone, title, description) =>
+                          pushToast({ tone, title, description })
+                        }
+                      />
                     </div>
                   )}
                 </motion.div>
@@ -700,17 +857,23 @@ export function MainWorkspace() {
                   isRunning
                   elapsedLabel={runStartedAt ? formatElapsed(runStartedAt, nowTick) : undefined}
                   onOpenFile={openFileInEditor}
+                  onCancel={() => void handleStop()}
                 />
                 <div className="text-[var(--text-primary)]">
                   <MarkdownContent
                     content={activeExecution.output_text}
+                    projectId={activeProjectId}
                     onOpenFile={openFileInEditor}
+                    onOpenSnippet={openSnippetInEditor}
+                    onNotify={(tone, title, description) =>
+                      pushToast({ tone, title, description })
+                    }
                   />
                 </div>
               </div>
             )}
 
-            {isRunning &&
+            {(isRunning || (usingDaemon && daemon.responseState === "finalizing")) &&
               !(
                 displayMessages.length > 0 &&
                 displayMessages[displayMessages.length - 1]?.role === "assistant" &&
@@ -720,7 +883,19 @@ export function MainWorkspace() {
                 <div className="flex items-center gap-2 py-1 text-[12.5px] text-[var(--text-secondary)]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent)]" />
                   <span>
-                    Working
+                    {daemon.snapshot?.last_status_detail
+                      ? daemon.snapshot.last_status_detail
+                      : daemon.responseState === "queued"
+                        ? "Queued"
+                        : daemon.responseState === "starting"
+                          ? "Starting"
+                          : daemon.responseState === "streaming"
+                            ? "Streaming response"
+                            : daemon.responseState === "executing_tools"
+                              ? "Executing tools"
+                              : daemon.responseState === "finalizing"
+                                ? "Finalizing response"
+                                : "Working"}
                     {runStartedAt ? ` · ${formatElapsed(runStartedAt, nowTick)}` : "…"}
                   </span>
                 </div>
@@ -728,13 +903,22 @@ export function MainWorkspace() {
 
             {!isRunning &&
               usingDaemon &&
+              daemon.responseState !== "finalizing" &&
               displayMessages.length > 0 &&
               displayMessages[displayMessages.length - 1]?.role === "user" &&
               !visibleError && (
                 <div className="flex items-center justify-between gap-3 border-l-2 border-[var(--border-strong)] bg-[var(--bg-surface)] px-3.5 py-2.5 text-[12.5px] text-[var(--text-secondary)]">
-                  <span>
-                    No response rendered yet for this turn. The provider may still be finishing or did not emit visible output.
-                  </span>
+                  <div className="min-w-0">
+                    <div>
+                      Turn completed with no visible assistant text
+                      {daemon.snapshot?.model ? ` (${daemon.snapshot.model})` : ""}.
+                    </div>
+                    {daemon.snapshot?.last_status_detail && (
+                      <div className="mt-0.5 break-words font-mono text-[11px] text-[var(--text-secondary)]">
+                        {daemon.snapshot.last_status_detail}
+                      </div>
+                    )}
+                  </div>
                   <button
                     type="button"
                     onClick={() => void daemon.refreshHistory()}
@@ -745,12 +929,18 @@ export function MainWorkspace() {
                 </div>
               )}
 
-            {changedCount > 0 && (
+            {changedCount > 0 && chatChangesSnapshot && (
               <FileChangesSummary
-                snapshot={gitSnap}
+                snapshot={chatChangesSnapshot}
+                projectId={activeProjectId}
+                heading="Conversation changes"
+                scopeBadge={chatWsMeta?.linked_workspace_path ? "Linked" : "Isolated"}
                 onOpenDiff={openFileDiff}
                 onOpenFile={openFileInEditor}
                 onRevertFile={handleRevertFile}
+                onNotify={(tone, title, description) =>
+                  pushToast({ tone, title, description })
+                }
               />
             )}
 

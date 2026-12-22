@@ -6,6 +6,8 @@ export type CompanionMood =
   | "listening"
   | "thinking"
   | "executing"
+  | "moving"
+  | "speaking"
   | "completed"
   | "error";
 
@@ -112,7 +114,20 @@ export function KipCharacter({
               rotate: [0, -2, 2, 0],
               scale: pressed ? 0.93 : [1, 1.03, 1],
             }
-          : mood === "completed"
+          : mood === "moving"
+            ? {
+                x: [0, 3, -3, 0],
+                y: [0, -2, 0],
+                rotate: [-4, 4, -4],
+                scale: pressed ? 0.93 : 1.02,
+              }
+            : mood === "speaking"
+              ? {
+                  y: [0, -2, 0],
+                  rotate: 0,
+                  scale: pressed ? 0.93 : [1, 1.04, 1],
+                }
+              : mood === "completed"
             ? {
                 y: [0, -10, 0, -4, 0],
                 rotate: [0, -5, 5, 0],
@@ -138,7 +153,11 @@ export function KipCharacter({
         ? { duration: 0.45, ease: [0.22, 1, 0.36, 1] as const }
         : mood === "executing"
           ? { duration: 0.85, repeat: Infinity, ease: "easeInOut" as const }
-          : mood === "thinking"
+          : mood === "moving"
+            ? { duration: 1.1, repeat: Infinity, ease: "easeInOut" as const }
+            : mood === "speaking"
+              ? { duration: 0.52, repeat: Infinity, ease: "easeInOut" as const }
+              : mood === "thinking"
             ? { duration: 2.2, repeat: Infinity, ease: "easeInOut" as const }
             : mood === "listening"
               ? { duration: 0.25, ease: "easeOut" as const }
@@ -224,18 +243,21 @@ export function KipCharacter({
         >
           {/* Floating crown signal pip */}
           <motion.circle
-            cx="44"
-            cy="12"
-            r="4.2"
+            cx={44}
+            cy={12}
+            r={4.2}
             fill={pipColor}
+            initial={{ cx: 44, cy: 12, scale: 1 }}
             animate={
               reduced || mood === "completed" || mood === "error"
                 ? { cx: 44, cy: 12, scale: 1 }
-                : mood === "listening" || mood === "executing"
+                : mood === "listening" || mood === "executing" || mood === "speaking"
                   ? { cx: 44, cy: [12, 8.5, 12], scale: [1, 1.22, 1] }
-                  : mood === "thinking"
-                    ? { cx: [44, 46, 42, 44], cy: [12, 9.5, 12], scale: 1 }
-                    : { cx: 44, cy: [12, 10.5, 12], scale: 1 }
+                  : mood === "moving"
+                    ? { cx: [44, 48, 40, 44], cy: [12, 10, 12], scale: 1 }
+                    : mood === "thinking"
+                      ? { cx: [44, 46, 42, 44], cy: [12, 9.5, 12], scale: 1 }
+                      : { cx: 44, cy: [12, 10.5, 12], scale: 1 }
             }
             transition={{
               duration: mood === "executing" ? 0.65 : mood === "listening" ? 0.9 : 2.8,

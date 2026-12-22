@@ -136,6 +136,9 @@ pub struct JarvisPrefs {
     pub reasoning_provider_id: Option<String>,
     #[serde(default)]
     pub reasoning_model_id: Option<String>,
+    /// Resource profile for Vision capture pipeline (`low_resource` | `balanced` | `high_performance`).
+    #[serde(default)]
+    pub resource_profile: Option<String>,
 }
 
 impl Default for JarvisPrefs {
@@ -148,6 +151,7 @@ impl Default for JarvisPrefs {
             vision_model_id: None,
             reasoning_provider_id: None,
             reasoning_model_id: None,
+            resource_profile: Some("balanced".to_string()),
         }
     }
 }
@@ -168,6 +172,8 @@ pub struct JarvisSnapshot {
     pub vision_model_id: Option<String>,
     pub reasoning_provider_id: Option<String>,
     pub reasoning_model_id: Option<String>,
+    #[serde(default)]
+    pub resource_profile: Option<String>,
     pub user_subtitle: String,
     pub user_subtitle_final: bool,
     pub assistant_subtitle: String,
@@ -236,6 +242,7 @@ impl JarvisManager {
             vision_model_id: prefs.vision_model_id,
             reasoning_provider_id: prefs.reasoning_provider_id,
             reasoning_model_id: prefs.reasoning_model_id,
+            resource_profile: prefs.resource_profile.or_else(|| Some("balanced".to_string())),
             user_subtitle: String::new(),
             user_subtitle_final: false,
             assistant_subtitle: String::new(),
@@ -269,8 +276,28 @@ impl JarvisManager {
             vision_model_id: snap.vision_model_id.clone(),
             reasoning_provider_id: snap.reasoning_provider_id.clone(),
             reasoning_model_id: snap.reasoning_model_id.clone(),
+            resource_profile: snap.resource_profile.clone(),
         };
         let _ = save_prefs(&self.alpha_home, &prefs);
+    }
+
+    pub fn set_resource_profile(
+        &self,
+        profile: String,
+        app: Option<&AppHandle>,
+    ) -> JarvisSnapshot {
+        let normalized = alpha_vision::adaptive_capture::ResourceProfile::from_str_lossy(&profile)
+            .as_str()
+            .to_string();
+        let snap = {
+            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            g.resource_profile = Some(normalized);
+            g.updated_at_ms = chrono::Utc::now().timestamp_millis();
+            g.clone()
+        };
+        self.persist_prefs(&snap);
+        self.emit(app, &snap);
+        snap
     }
 
     pub fn set_vision_model(

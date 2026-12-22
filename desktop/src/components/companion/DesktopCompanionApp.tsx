@@ -1,14 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { ArrowUp, Mic, MicOff, Square, X } from "lucide-react";
+import { ArrowUp, ExternalLink, EyeOff, Mic, MicOff, Square, X } from "lucide-react";
 import { alphaIpc, isTauriRuntime } from "../../lib/ipc";
-import type {
-  DaemonSessionEvent,
-  ExecutionEvent,
-  VoiceEventPayload,
-} from "../../lib/types";
+import type { JarvisSnapshot, VoiceEventPayload } from "../../lib/types";
 import {
   AnimatedCaretTextarea,
   DesktopTargetBadge,
@@ -23,20 +19,31 @@ interface DesktopCompanionAppProps {
   onDismiss?: () => void;
 }
 
+interface Vision2CompanionEvent {
+  session_id: string;
+  task_id: string;
+  timestamp_ms: number;
+  event_type: string;
+  payload?: {
+    state?: string;
+    objective?: string | null;
+    tool?: string;
+    text?: string;
+    error?: string | null;
+  };
+}
+
 /**
- * Minimal floating desktop companion surface (`#companion`).
+ * Minimal floating Alpha Vision desktop companion (`#companion`).
  *
- * Strictly contains ONLY the three primary interaction elements:
- *   1. Floating animated companion (Kip) — click to start/stop voice, drag to move.
- *   2. Minimal single-line state indicator.
- *   3. Compact instruction input with animated caret + [ Mic ] + [ Start / Stop ].
- *
- * Reuses the existing Alpha Code voice engine, active model/provider routing,
- * daemon session, and ExecutionManager (with all 22 desktop/filesystem/terminal tools).
+ * Strictly decoupled from Alpha Code chat (`ExecutionManager` / `daemon_session`):
+ *   - Submits typed and voice instructions directly to Alpha Vision (`jarvisSubmitInput`).
+ *   - Subscribes exclusively to `alpha://vision2-event`, `alpha://jarvis-event`,
+ *     `alpha://voice-event`, and `alpha://companion-cursor`.
+ *   - Interrupts only Alpha Vision tasks — never cancels Alpha Code chat executions.
  */
 export function DesktopCompanionApp({
   standalone = false,
-  defaultModel,
   onDismiss,
 }: DesktopCompanionAppProps) {
   const reduced = useReducedMotion();
@@ -48,11 +55,11 @@ export function DesktopCompanionApp({
   const [micDenied, setMicDenied] = useState(false);
   const [cursorPing, setCursorPing] = useState<CursorActionPing | null>(null);
 
-  const activeExecIdRef = useRef<string | null>(null);
-  const activeDaemonSidRef = useRef<string | null>(null);
   const resetTimerRef = useRef<number | null>(null);
   const dragStartRef = useRef<{ x: number; y: number } | null>(null);
   const draggedRef = useRef(false);
+  const moodRef = useRef<CompanionMood>(mood);
+  moodRef.current = mood;
 
   const micMag = useMagnetic(0.22);
   const sendMag = useMagnetic(0.22);
@@ -75,14 +82,13 @@ export function DesktopCompanionApp({
     [standalone]
   );
 
-  // Clean up timers on unmount
   useEffect(() => {
     return () => {
       if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
     };
   }, []);
 
-  // Subscribe to real Alpha Code voice, execution, daemon, computer-use, and cursor events
+  // Subscribe exclusively to Alpha Vision's own independent event streams
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let active = true;
@@ -100,76 +106,88 @@ export function DesktopCompanionApp({
         setStatusLabel(msg.length > 44 ? "Mic access needed" : msg);
         scheduleReturnIdle(3800);
       }
-      if (ev.payload.speech_ended && mood === "listening") {
+      if (ev.payload.speech_ended && moodRef.current === "listening") {
         void stopVoiceAndRun();
       }
     }).then((fn) => unlisteners.push(fn));
 
-    void listen<ExecutionEvent>("alpha://execution-event", (ev) => {
+    void listen<Vision2CompanionEvent>("alpha://vision2-event", (ev) => {
       if (!active || !ev.payload) return;
-      if (activeExecIdRef.current && ev.payload.execution_id !== activeExecIdRef.current) {
-        return;
-      }
-      const et = ev.payload.event_type || "";
-      if (et === "execution.started" || et === "execution.planning") {
-        setMood("thinking");
-        setStatusLabel("Thinking…");
-      } else if (et === "execution.tool.started") {
+      const p = ev.payload.payload;
+      if (ev.payload.event_type === "vision.task.state") {
+        const st = p?.state;
+        if (st === "OBSERVING") {
+          setMood("thinking");
+          setStatusLabel("Observing…");
+        } else if (st === "PLANNING" || st === "UNDERSTANDING") {
+          setMood("thinking");
+          setStatusLabel("Thinking…");
+        } else if (st === "EXECUTING") {
+          setMood("executing");
+          setStatusLabel("Working…");
+        } else if (st === "VERIFYING") {
+          setMood("executing");
+          setStatusLabel("Verifying…");
+        } else if (st === "WAITING_FOR_APPROVAL") {
+          setMood("thinking");
+          setStatusLabel("Approval needed in Vision");
+        } else if (st === "COMPLETED") {
+          setMood("completed");
+          setStatusLabel("Done");
+          scheduleReturnIdle(2600);
+        } else if (st === "CANCELLED") {
+          setMood("idle");
+          setStatusLabel("Stopped");
+          scheduleReturnIdle(1400);
+        } else if (st === "FAILED") {
+          setMood("error");
+          setStatusLabel("Needs attention");
+          scheduleReturnIdle(3600);
+        }
+      } else if (ev.payload.event_type === "vision.action.started" && p?.tool) {
         setMood("executing");
-        const tool = typeof ev.payload.payload?.tool_name === "string"
-          ? ev.payload.payload.tool_name
-          : "action";
-        setStatusLabel(`Running ${tool.replace(/_/g, " ")}`);
-      } else if (et === "execution.completed") {
-        activeExecIdRef.current = null;
+        setStatusLabel(`Running ${p.tool.replace(/_/g, " ")}`);
+      } else if (ev.payload.event_type === "vision.response.completed") {
         setMood("completed");
-        setStatusLabel("Done");
-        scheduleReturnIdle(2600);
-      } else if (
-        et === "execution.failed" ||
-        et === "execution.timed_out" ||
-        et === "execution.budget_exceeded"
-      ) {
-        activeExecIdRef.current = null;
+        setStatusLabel(p?.text ? p.text.slice(0, 42) : "Done");
+        scheduleReturnIdle(3200);
+      } else if (ev.payload.event_type === "vision.error") {
         setMood("error");
-        setStatusLabel("Needs attention");
-        scheduleReturnIdle(3600);
-      } else if (et === "execution.cancelled") {
-        activeExecIdRef.current = null;
-        setMood("idle");
-        setStatusLabel("Stopped");
-        scheduleReturnIdle(1400);
+        setStatusLabel(p?.error ? p.error.slice(0, 42) : "Vision error");
+        scheduleReturnIdle(3800);
       }
     }).then((fn) => unlisteners.push(fn));
 
-    void listen<DaemonSessionEvent>("alpha://daemon-session-event", (ev) => {
+    void listen<JarvisSnapshot>("alpha://jarvis-event", (ev) => {
       if (!active || !ev.payload) return;
-      if (activeDaemonSidRef.current && ev.payload.session_id !== activeDaemonSidRef.current) {
-        return;
-      }
-      const et = ev.payload.event_type;
-      if (et === "turn_started") {
+      const st = ev.payload.state;
+      if (st === "LISTENING") {
+        setMood("listening");
+        setStatusLabel("Listening…");
+      } else if (st === "OBSERVING") {
+        setMood("thinking");
+        setStatusLabel("Observing…");
+      } else if (st === "THINKING" || st === "UNDERSTANDING" || st === "PLANNING") {
         setMood("thinking");
         setStatusLabel("Thinking…");
-      } else if (et === "tool_start" || et === "tool_exec") {
+      } else if (st === "EXECUTING" || st === "VERIFYING") {
         setMood("executing");
-        const name = typeof ev.payload.payload?.name === "string" ? ev.payload.payload.name : "step";
-        setStatusLabel(`Working · ${name.replace(/_/g, " ")}`);
-      } else if (et === "done" || et === "turn_stopped") {
-        activeDaemonSidRef.current = null;
+        setStatusLabel(st === "VERIFYING" ? "Verifying…" : "Working…");
+      } else if (st === "SPEAKING") {
         setMood("completed");
-        setStatusLabel("Done");
-        scheduleReturnIdle(2600);
-      } else if (et === "interrupted") {
-        activeDaemonSidRef.current = null;
+        setStatusLabel(ev.payload.assistant_subtitle?.slice(0, 40) || "Speaking…");
+      } else if (st === "INTERRUPTED") {
         setMood("idle");
         setStatusLabel("Stopped");
         scheduleReturnIdle(1400);
-      } else if (et === "error") {
-        activeDaemonSidRef.current = null;
+      } else if (st === "ERROR") {
         setMood("error");
-        setStatusLabel("Could not complete");
-        scheduleReturnIdle(3600);
+        setStatusLabel(ev.payload.last_error?.slice(0, 42) || "Needs attention");
+        scheduleReturnIdle(3800);
+      } else if (st === "COMPLETED") {
+        setMood("completed");
+        setStatusLabel(ev.payload.assistant_subtitle?.slice(0, 42) || "Done");
+        scheduleReturnIdle(2800);
       }
     }).then((fn) => unlisteners.push(fn));
 
@@ -197,7 +215,6 @@ export function DesktopCompanionApp({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scheduleReturnIdle]);
 
-  // Esc dismisses input while leaving Kip floating
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
@@ -216,9 +233,9 @@ export function DesktopCompanionApp({
     return () => window.removeEventListener("keydown", onKey);
   });
 
-  // Execute instruction using Alpha Code's EXISTING model/session/orchestration pipeline.
+  // Route every instruction strictly to Alpha Vision's independent execution system.
   const dispatchInstruction = useCallback(
-    async (rawText: string) => {
+    async (rawText: string, modality: "text" | "voice" = "text") => {
       const prompt = rawText.trim();
       if (!prompt) return;
       if (!isTauriRuntime()) {
@@ -233,36 +250,28 @@ export function DesktopCompanionApp({
       setStatusLabel("Thinking…");
 
       try {
-        // Prefer the active Alpha Code daemon session so we reuse the EXACT selected chat model.
-        const sessions = await alphaIpc.daemonListSessions(false, 20).catch(() => []);
-        const attached = sessions.find((s) => s.is_attached) ?? null;
-        if (attached) {
-          activeDaemonSidRef.current = attached.id;
-          await alphaIpc.daemonSendMessage({
-            sessionId: attached.id,
-            content: prompt,
-          });
-          setInstruction("");
-          return;
-        }
-
-        // Otherwise dispatch via ExecutionManager (which includes all 22 desktop/filesystem/terminal tools
-        // and uses Alpha Code's configured default provider/model).
-        const rec = await alphaIpc.startExecution({
-          prompt,
-          mode: "assist",
-          model: defaultModel || null,
+        const res = await alphaIpc.jarvisSubmitInput({
+          text: prompt,
+          input_modality: modality,
         });
-        activeExecIdRef.current = rec.id;
         setInstruction("");
+        if (!res.ok) {
+          setMood("error");
+          setStatusLabel(res.speech_error?.slice(0, 44) || "Request failed");
+          scheduleReturnIdle(3800);
+        } else if (res.handled_locally && res.assistant_text) {
+          setMood("completed");
+          setStatusLabel(res.assistant_text.slice(0, 44));
+          scheduleReturnIdle(2800);
+        }
       } catch (err) {
         const msg = String(err);
         setMood("error");
-        setStatusLabel(msg.length > 48 ? "Request failed" : msg);
+        setStatusLabel(msg.length > 44 ? "Request failed" : msg);
         scheduleReturnIdle(3800);
       }
     },
-    [defaultModel, scheduleReturnIdle]
+    [scheduleReturnIdle]
   );
 
   const stopVoiceAndRun = useCallback(async () => {
@@ -287,15 +296,7 @@ export function DesktopCompanionApp({
         return;
       }
       setInstruction(transcript);
-      // Route through Alpha Code's existing voice intent classifier first (handles "stop", "open app", etc.)
-      const outcome = await alphaIpc.voiceProcessTranscript(transcript, "assist", false).catch(() => null);
-      if (outcome?.handled && !outcome.prompt_to_dispatch) {
-        setMood("completed");
-        setStatusLabel(outcome.message.slice(0, 42) || "Done");
-        scheduleReturnIdle(2400);
-        return;
-      }
-      await dispatchInstruction(outcome?.prompt_to_dispatch || transcript);
+      await dispatchInstruction(transcript, "voice");
     } catch {
       setMood("error");
       setStatusLabel("Mic error");
@@ -329,28 +330,38 @@ export function DesktopCompanionApp({
     }
   }, [expanded, scheduleReturnIdle, syncExpanded]);
 
+  // Interrupts ONLY Alpha Vision tasks — never cancels Alpha Code chat sessions.
   const handleInterrupt = useCallback(async () => {
     if (resetTimerRef.current) window.clearTimeout(resetTimerRef.current);
     setMicLevel(0);
     if (mood === "listening") {
       await alphaIpc.voiceCancelRecording().catch(() => {});
     }
-    await alphaIpc.voiceInterruptAll().catch(() => {});
-    await alphaIpc.terminalStopAll().catch(() => {});
-    if (activeExecIdRef.current) {
-      await alphaIpc.cancelExecution(activeExecIdRef.current).catch(() => {});
-      activeExecIdRef.current = null;
-    }
-    if (activeDaemonSidRef.current) {
-      await alphaIpc.daemonCancelSession(activeDaemonSidRef.current).catch(() => {});
-      activeDaemonSidRef.current = null;
-    }
+    await alphaIpc.vision2CancelActive().catch(() => {});
+    await alphaIpc.jarvisInterrupt("Stopped from companion").catch(() => {});
     setMood("idle");
     setStatusLabel("Stopped");
     scheduleReturnIdle(1400);
   }, [mood, scheduleReturnIdle]);
 
-  // Clicking Kip: if busy/listening -> stop/interrupt; otherwise -> open input & start voice immediately!
+  const handleOpenVision = useCallback(() => {
+    if (standalone && isTauriRuntime()) {
+      void alphaIpc.companionOpenVision().catch(() => {
+        void emit("alpha://open-vision", {});
+      });
+    } else {
+      window.dispatchEvent(new CustomEvent("alpha-open-vision"));
+    }
+  }, [standalone]);
+
+  const handleHideCompanion = useCallback(() => {
+    if (standalone && isTauriRuntime()) {
+      void alphaIpc.companionHide().catch(() => {});
+    } else {
+      onDismiss?.();
+    }
+  }, [onDismiss, standalone]);
+
   const handleCompanionClick = useCallback(() => {
     if (draggedRef.current) {
       draggedRef.current = false;
@@ -367,7 +378,6 @@ export function DesktopCompanionApp({
     void startVoice();
   }, [handleInterrupt, mood, startVoice, stopVoiceAndRun]);
 
-  // Allow dragging the standalone transparent window by grabbing Kip
   const handlePointerDownDrag = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (!standalone || !isTauriRuntime() || e.button !== 0) return;
@@ -428,7 +438,6 @@ export function DesktopCompanionApp({
           : "fixed bottom-6 right-6 z-[75] flex flex-col items-center gap-2 select-none"
       }
     >
-      {/* 1. Floating Animated Companion (Kip) */}
       <div
         onPointerDown={handlePointerDownDrag}
         onPointerMove={handlePointerMoveDrag}
@@ -450,7 +459,6 @@ export function DesktopCompanionApp({
         />
       </div>
 
-      {/* 2. Minimal Status Line + Real Cursor Target Feedback */}
       <AnimatePresence mode="wait">
         {(displayStatus || cursorPing) && (
           <motion.div
@@ -473,7 +481,7 @@ export function DesktopCompanionApp({
                         : mood === "listening" || mood === "executing"
                           ? "#3D4FE0"
                           : "#111111",
-                  backgroundColor: "rgba(245, 245, 243, 0.92)",
+                  backgroundColor: "rgba(245, 245, 243, 0.94)",
                   padding: "1px 8px",
                   borderRadius: 2,
                 }}
@@ -486,7 +494,6 @@ export function DesktopCompanionApp({
         )}
       </AnimatePresence>
 
-      {/* 3. Compact Instruction Input (appears smoothly beneath Kip) */}
       <AnimatePresence>
         {expanded && (
           <motion.div
@@ -503,12 +510,12 @@ export function DesktopCompanionApp({
                 onChange={setInstruction}
                 onSubmit={() => {
                   if (isBusy) return;
-                  void dispatchInstruction(instruction);
+                  void dispatchInstruction(instruction, "text");
                 }}
                 placeholder={
                   mood === "listening"
                     ? "Listening to your voice…"
-                    : "Describe anything you need..."
+                    : "Tell Alpha Vision what to do…"
                 }
                 disabled={mood === "listening"}
                 autoFocus
@@ -516,7 +523,7 @@ export function DesktopCompanionApp({
               <button
                 type="button"
                 aria-label="Hide instruction input"
-                title="Hide input (Esc)"
+                title="Collapse input (Esc)"
                 onClick={() => {
                   if (standalone) void syncExpanded(false);
                   else onDismiss?.();
@@ -527,39 +534,53 @@ export function DesktopCompanionApp({
               </button>
             </div>
 
-            <div className="mt-2.5 flex items-center justify-between border-t border-[#C9C9C7] pt-2">
-              {/* [ Mic ] control */}
-              <motion.button
-                type="button"
-                {...micMag}
-                whileTap={reduced ? undefined : { scale: 0.94 }}
-                onClick={() => {
-                  if (mood === "listening") void stopVoiceAndRun();
-                  else void startVoice();
-                }}
-                aria-label={mood === "listening" ? "Stop listening" : "Start voice"}
-                className="inline-flex h-8 items-center gap-1.5 px-2.5 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3D4FE0]"
-                style={{
-                  borderRadius: 2,
-                  color:
-                    mood === "listening"
-                      ? "#FFFFFF"
-                      : micDenied
-                        ? "#C62828"
-                        : "#111111",
-                  backgroundColor:
-                    mood === "listening" ? "#3D4FE0" : "transparent",
-                }}
-              >
-                {micDenied ? (
-                  <MicOff className="h-3.5 w-3.5" />
-                ) : (
-                  <Mic className="h-3.5 w-3.5" />
-                )}
-                <span>{mood === "listening" ? "Listening" : "Mic"}</span>
-              </motion.button>
+            <div className="mt-2.5 flex items-center justify-between gap-1 border-t border-[#C9C9C7] pt-2">
+              <div className="flex items-center gap-0.5">
+                <motion.button
+                  type="button"
+                  {...micMag}
+                  whileTap={reduced ? undefined : { scale: 0.94 }}
+                  onClick={() => {
+                    if (mood === "listening") void stopVoiceAndRun();
+                    else void startVoice();
+                  }}
+                  aria-label={mood === "listening" ? "Stop listening" : "Start voice"}
+                  className="inline-flex h-8 items-center gap-1.5 px-2.5 font-mono text-[11px] font-medium transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#3D4FE0]"
+                  style={{
+                    borderRadius: 2,
+                    color:
+                      mood === "listening"
+                        ? "#FFFFFF"
+                        : micDenied
+                          ? "#C62828"
+                          : "#111111",
+                    backgroundColor:
+                      mood === "listening" ? "#3D4FE0" : "transparent",
+                  }}
+                >
+                  {micDenied ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                  <span>{mood === "listening" ? "Listening" : "Mic"}</span>
+                </motion.button>
+                <button
+                  type="button"
+                  onClick={handleOpenVision}
+                  title="Open Alpha Vision"
+                  aria-label="Open Alpha Vision"
+                  className="flex h-8 w-8 items-center justify-center text-[#626262] transition-colors hover:bg-[#E8E8E6] hover:text-[#111111] cursor-pointer"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={handleHideCompanion}
+                  title="Hide companion"
+                  aria-label="Hide companion"
+                  className="flex h-8 w-8 items-center justify-center text-[#626262] transition-colors hover:bg-[#E8E8E6] hover:text-[#111111] cursor-pointer"
+                >
+                  <EyeOff className="h-3.5 w-3.5" />
+                </button>
+              </div>
 
-              {/* [ Start / Stop ] control */}
               {isBusy || mood === "listening" ? (
                 <motion.button
                   type="button"
@@ -579,7 +600,7 @@ export function DesktopCompanionApp({
                   {...sendMag}
                   whileTap={reduced ? undefined : { scale: 0.94 }}
                   disabled={!instruction.trim()}
-                  onClick={() => void dispatchInstruction(instruction)}
+                  onClick={() => void dispatchInstruction(instruction, "text")}
                   aria-label="Start"
                   className="inline-flex h-8 items-center gap-1.5 bg-[#3D4FE0] px-3 font-mono text-[11px] font-medium text-white transition-opacity hover:bg-[#2E3EC9] disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#111111]"
                   style={{ borderRadius: 2 }}

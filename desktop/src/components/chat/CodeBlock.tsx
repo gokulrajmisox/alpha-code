@@ -116,7 +116,7 @@ export function CodeBlock({ language = "text", code }: CodeBlockProps) {
   };
 
   return (
-    <div className="my-3 overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-canvas)]">
+    <div className="my-3 overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] shadow-[0_1px_2px_rgba(17,17,17,0.03)]">
       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5">
         <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)]">
           {language || "text"}

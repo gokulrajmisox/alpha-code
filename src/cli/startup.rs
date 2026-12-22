@@ -240,6 +240,18 @@ pub fn register_external_provider_runtimes() {
         || std::sync::Arc::new(alpha_provider_grok_build_runtime::GrokBuildProvider::new()),
     );
     crate::provider::external::register_external_provider(
+        crate::provider::external::KILO_RUNTIME,
+        || std::sync::Arc::new(alpha_provider_cli_runtime::kilo_provider()),
+    );
+    crate::provider::external::register_external_provider(
+        crate::provider::external::KIMI_RUNTIME,
+        || std::sync::Arc::new(alpha_provider_cli_runtime::kimi_provider()),
+    );
+    crate::provider::external::register_external_provider(
+        crate::provider::external::KIRO_RUNTIME,
+        || std::sync::Arc::new(alpha_provider_cli_runtime::kiro_provider()),
+    );
+    crate::provider::external::register_external_provider(
         crate::provider::external::GEMINI_RUNTIME,
         || std::sync::Arc::new(alpha_provider_gemini_runtime::GeminiProvider::new()),
     );

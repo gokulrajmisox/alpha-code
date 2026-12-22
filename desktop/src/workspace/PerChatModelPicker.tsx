@@ -7,6 +7,7 @@ import { useDaemonStore } from "../lib/daemon-store";
 import { alphaIpc, isTauriRuntime } from "../lib/ipc";
 import { useLayout } from "../lib/layout-store";
 import { usePermissions } from "../lib/permissions-store";
+import type { CliRuntimeDiscovery } from "../lib/types";
 import { cn } from "../lib/utils";
 
 interface CatalogModelItem {
@@ -19,12 +20,41 @@ interface CatalogModelItem {
   fromRoute: boolean;
 }
 
-const CLI_LABELS: Record<"openai" | "antigravity" | "claude" | "copilot", string> = {
+const CLI_LABELS: Record<
+  "openai" | "antigravity" | "claude" | "copilot" | "kilo" | "kimi" | "kiro",
+  string
+> = {
   openai: "ChatGPT CLI",
   antigravity: "Antigravity CLI",
   claude: "Claude CLI",
   copilot: "GitHub Copilot",
+  kilo: "Kilo Code",
+  kimi: "Kimi Code",
+  kiro: "Kiro CLI",
 };
+
+const CLI_IDS = [
+  "openai",
+  "antigravity",
+  "claude",
+  "copilot",
+  "kilo",
+  "kimi",
+  "kiro",
+] as const;
+type CliId = (typeof CLI_IDS)[number];
+
+function cliBadge(id: string): string {
+  const k = id.toLowerCase();
+  if (k.includes("kilo")) return "KL";
+  if (k.includes("kimi")) return "KM";
+  if (k.includes("kiro")) return "KR";
+  if (k.includes("antigravity") || k === "agy") return "AG";
+  if (k.includes("copilot")) return "GH";
+  if (k.includes("claude") || k.includes("anthropic")) return "CL";
+  if (k.includes("openai") || k.includes("chatgpt") || k.includes("codex")) return "OA";
+  return "AI";
+}
 
 function parseCatalogModels(catalog: Record<string, unknown> | null): CatalogModelItem[] {
   if (!catalog) return [];
@@ -127,11 +157,13 @@ export function PerChatModelPicker({
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [providerFilter, setProviderFilter] = useState<
-    "all" | "openai" | "antigravity" | "claude" | "copilot"
+    "all" | "openai" | "antigravity" | "claude" | "copilot" | "kilo" | "kimi" | "kiro"
   >("all");
   const [showUnavailable, setShowUnavailable] = useState(false);
   const [cliSwitching, setCliSwitching] = useState<string | null>(null);
   const [modelSwitchingKey, setModelSwitchingKey] = useState<string | null>(null);
+  const [allRuntimesOpen, setAllRuntimesOpen] = useState(false);
+  const [allRuntimes, setAllRuntimes] = useState<CliRuntimeDiscovery[]>([]);
 
   const wrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -139,6 +171,20 @@ export function PerChatModelPicker({
     () => projects.find((p) => p.id === activeProjectId) ?? null,
     [projects, activeProjectId]
   );
+
+  useEffect(() => {
+    if (!open || !isTauriRuntime()) return;
+    let active = true;
+    void alphaIpc
+      .listCliRuntimes()
+      .then((rows) => {
+        if (active) setAllRuntimes(rows);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [open]);
 
   useEffect(() => {
     if (!open) return;
@@ -234,6 +280,21 @@ export function PerChatModelPicker({
           !(prov.includes("copilot") || method.includes("copilot"))
         )
           return false;
+        if (
+          providerFilter === "kilo" &&
+          !(prov.includes("kilo") || method.includes("kilo"))
+        )
+          return false;
+        if (
+          providerFilter === "kimi" &&
+          !(prov.includes("kimi") || method.includes("kimi"))
+        )
+          return false;
+        if (
+          providerFilter === "kiro" &&
+          !(prov.includes("kiro") || method.includes("kiro"))
+        )
+          return false;
       }
       if (!q) return true;
       return (
@@ -245,11 +306,9 @@ export function PerChatModelPicker({
     return [...list].sort((a, b) => Number(b.available) - Number(a.available)).slice(0, 80);
   }, [catalogModels, search, providerFilter, showUnavailable, hasAnyAvailable]);
 
-  const handleQuickConnectCli = async (
-    providerId: "openai" | "antigravity" | "claude" | "copilot"
-  ) => {
+  const handleQuickConnectCli = async (providerId: CliId) => {
     const info = daemon.cliStatus?.providers.find((p) => p.id === providerId);
-    if (info && !info.authenticated) {
+    if (info && info.auth_state === "unauthenticated") {
       try {
         const msg = await alphaIpc.launchProviderLogin(providerId);
         pushToast({ tone: "info", title: `${CLI_LABELS[providerId]} Login`, description: msg });
@@ -413,16 +472,19 @@ export function PerChatModelPicker({
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {(["openai", "antigravity", "claude", "copilot"] as const).map((cid) => {
+                  {CLI_IDS.map((cid) => {
                     const info = daemon.cliStatus?.providers.find((p) => p.id === cid);
                     const label = CLI_LABELS[cid];
+                    const authState = info?.auth_state ?? (info?.authenticated ? "authenticated" : "unknown");
                     const ready = Boolean(info?.authenticated);
                     const isActive = Boolean(info?.active_for_session);
+                    const isConnected = Boolean(info?.connected);
                     return (
                       <button
                         key={cid}
                         type="button"
                         disabled={cliSwitching === cid}
+                        title={info?.auth_detail || info?.auth_hint || label}
                         onClick={() => void handleQuickConnectCli(cid)}
                         className={cn(
                           "flex flex-col items-start border px-2 py-1.5 text-left transition-colors cursor-pointer disabled:opacity-50",
@@ -432,40 +494,124 @@ export function PerChatModelPicker({
                         )}
                       >
                         <div className="flex w-full items-center justify-between gap-1">
-                          <span className="truncate text-[11px] font-semibold text-[var(--text-primary)]">
-                            {label}
-                          </span>
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="inline-flex h-4 w-4 shrink-0 items-center justify-center border border-[var(--border)] bg-[var(--bg-canvas)] font-mono text-[8px] font-semibold text-[var(--text-primary)]">
+                              {cliBadge(cid)}
+                            </span>
+                            <span className="truncate text-[11px] font-semibold text-[var(--text-primary)]">
+                              {label}
+                            </span>
+                          </div>
                           <span
                             className={cn(
                               "h-1.5 w-1.5 shrink-0",
                               isActive
                                 ? "bg-[var(--accent)]"
-                                : ready
+                                : isConnected || ready
                                   ? "bg-[var(--success)]"
-                                  : "bg-[var(--border-strong)]"
+                                  : info?.installed && authState === "unknown"
+                                    ? "bg-[#A65B00]"
+                                    : "bg-[var(--border-strong)]"
                             )}
                           />
                         </div>
-                        <span className="font-mono text-[9.5px] text-[var(--text-secondary)]">
-                          {cliSwitching === cid
-                            ? "Switching…"
-                            : isActive
-                              ? "Active route"
-                              : ready
-                                ? "Ready · Switch"
-                                : info?.installed
-                                  ? "Click to Login"
-                                  : "Not installed"}
-                        </span>
+                        <div className="mt-0.5 flex w-full items-center justify-between gap-1 font-mono text-[9px] text-[var(--text-secondary)]">
+                          <span className="truncate">
+                            {cliSwitching === cid
+                              ? "Switching…"
+                              : isActive
+                                ? "Active route"
+                                : isConnected
+                                  ? "Connected"
+                                  : ready
+                                    ? "Ready"
+                                    : info?.installed && authState === "unknown"
+                                      ? "Installed (ACP)"
+                                      : info?.installed
+                                        ? "Sign in"
+                                        : "Not installed"}
+                          </span>
+                          {info?.version && (
+                            <span className="shrink-0 text-[var(--text-tertiary)]">
+                              {info.version.replace(/^kiro-cli\s+/i, "")}
+                            </span>
+                          )}
+                        </div>
+                        {info?.installed && (info.supports_reasoning || info.supports_tools) && (
+                          <div className="mt-1 flex items-center gap-1 font-mono text-[8px] text-[var(--text-tertiary)]">
+                            {info.supports_reasoning && (
+                              <span className="border border-[var(--border-subtle)] px-1">Reason</span>
+                            )}
+                            {info.supports_tools && (
+                              <span className="border border-[var(--border-subtle)] px-1">Tools</span>
+                            )}
+                            {info.supports_streaming && (
+                              <span className="border border-[var(--border-subtle)] px-1">Stream</span>
+                            )}
+                          </div>
+                        )}
                       </button>
                     );
                   })}
                 </div>
+                {allRuntimes.length > 0 && (
+                  <div className="mt-1.5 border-t border-[var(--border-subtle)] pt-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setAllRuntimesOpen((v) => !v)}
+                      className="flex w-full items-center justify-between text-left font-mono text-[9.5px] uppercase tracking-[0.06em] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <span>
+                        All CLI Runtimes ({allRuntimes.filter((r) => r.installed).length}/{allRuntimes.length} detected)
+                      </span>
+                      <span>{allRuntimesOpen ? "Hide" : "Show"}</span>
+                    </button>
+                    {allRuntimesOpen && (
+                      <ul className="mt-1.5 max-h-36 space-y-1 overflow-y-auto pr-1">
+                        {allRuntimes.map((rt) => (
+                          <li
+                            key={rt.id}
+                            title={rt.executable_path || rt.install_hint}
+                            className="flex items-center justify-between gap-2 border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[10px]"
+                          >
+                            <div className="min-w-0 truncate">
+                              <span className="font-mono text-[9px] text-[var(--text-tertiary)] mr-1.5">
+                                {rt.tier}
+                              </span>
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {rt.display_name}
+                              </span>
+                              <span className="ml-1.5 font-mono text-[9px] text-[var(--text-tertiary)]">
+                                {rt.protocol}
+                              </span>
+                            </div>
+                            <span
+                              className={cn(
+                                "shrink-0 font-mono text-[9px]",
+                                rt.installed && rt.execution_integrated
+                                  ? "text-[var(--success)]"
+                                  : rt.installed
+                                    ? "text-[var(--text-primary)]"
+                                    : "text-[var(--text-tertiary)]"
+                              )}
+                            >
+                              {rt.installed
+                                ? rt.execution_integrated
+                                  ? "Installed"
+                                  : "Detected"
+                                : "Missing"}
+                            </span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
             {/* Provider Filter Tabs */}
-            <div className="mb-2 flex items-center gap-1 overflow-x-auto">
+            <div className="mb-2 flex flex-wrap items-center gap-1">
               {(
                 [
                   { id: "all", label: "All" },
@@ -473,6 +619,9 @@ export function PerChatModelPicker({
                   { id: "antigravity", label: "Antigravity" },
                   { id: "claude", label: "Claude" },
                   { id: "copilot", label: "Copilot" },
+                  { id: "kilo", label: "Kilo" },
+                  { id: "kimi", label: "Kimi" },
+                  { id: "kiro", label: "Kiro" },
                 ] as const
               ).map((tab) => (
                 <button

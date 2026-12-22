@@ -95,6 +95,15 @@ pub enum ProviderChoice {
     /// Grok Build subscription via the authenticated Grok CLI ACP transport.
     #[value(name = "grok-build")]
     GrokBuild,
+    /// Kilo Code CLI via native `kilo acp` stdio transport.
+    #[value(name = "kilo", alias = "kilocode")]
+    Kilo,
+    /// Kimi Code CLI via native `kimi acp` stdio transport.
+    #[value(name = "kimi-acp", alias = "kimi-cli")]
+    KimiAcp,
+    /// Kiro CLI via native `kiro-cli chat` transport.
+    #[value(name = "kiro", alias = "kiro-cli")]
+    Kiro,
     #[value(alias = "nvidia", alias = "nim")]
     NvidiaNim,
     #[value(alias = "xiaomi", alias = "mimo", alias = "xiaomi-mimo-api")]
@@ -190,6 +199,9 @@ impl ProviderChoice {
             Self::Minimax => "minimax",
             Self::Xai => "xai",
             Self::GrokBuild => "grok-build",
+            Self::Kilo => "kilo",
+            Self::KimiAcp => "kimi-acp",
+            Self::Kiro => "kiro",
             Self::NvidiaNim => "nvidia-nim",
             Self::XiaomiMimo => "xiaomi-mimo",
             Self::MetaMuse => "meta-muse",
@@ -1533,6 +1545,36 @@ async fn init_provider_with_model_policy(
                 crate::provider::external::GROK_BUILD_RUNTIME,
             )
             .ok_or_else(|| anyhow::anyhow!("Grok Build runtime is not registered"))?
+        }
+        ProviderChoice::Kilo => {
+            disable_subscription_runtime_mode();
+            init_notice("Using Kilo Code CLI (`kilo acp`)");
+            clear_initial_model_provider();
+            crate::env::set_var("ALPHA_ACTIVE_PROVIDER", "kilo");
+            crate::provider::external::instantiate_external_provider(
+                crate::provider::external::KILO_RUNTIME,
+            )
+            .ok_or_else(|| anyhow::anyhow!("Kilo Code CLI runtime is not registered"))?
+        }
+        ProviderChoice::KimiAcp => {
+            disable_subscription_runtime_mode();
+            init_notice("Using Kimi Code CLI (`kimi acp`)");
+            clear_initial_model_provider();
+            crate::env::set_var("ALPHA_ACTIVE_PROVIDER", "kimi");
+            crate::provider::external::instantiate_external_provider(
+                crate::provider::external::KIMI_RUNTIME,
+            )
+            .ok_or_else(|| anyhow::anyhow!("Kimi Code CLI runtime is not registered"))?
+        }
+        ProviderChoice::Kiro => {
+            disable_subscription_runtime_mode();
+            init_notice("Using Kiro CLI (`kiro-cli chat`)");
+            clear_initial_model_provider();
+            crate::env::set_var("ALPHA_ACTIVE_PROVIDER", "kiro");
+            crate::provider::external::instantiate_external_provider(
+                crate::provider::external::KIRO_RUNTIME,
+            )
+            .ok_or_else(|| anyhow::anyhow!("Kiro CLI runtime is not registered"))?
         }
         ProviderChoice::Openrouter => {
             disable_subscription_runtime_mode();

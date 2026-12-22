@@ -10,6 +10,7 @@ default-run = "alpha"
 members = [
     ".",
     "crates/alpha-agent-runtime",
+    "crates/alpha-cli-runtime",
     "crates/alpha-vision",
     "crates/alpha-alloc-counter",
     "crates/alpha-app-core",
@@ -76,6 +77,7 @@ members = [
     "crates/alpha-provider-anthropic-runtime",
     "crates/alpha-provider-openai-runtime",
     "crates/alpha-provider-grok-build-runtime",
+    "crates/alpha-provider-cli-runtime",
     "crates/alpha-provider-doctor",
     "crates/alpha-tui-markdown",
     "crates/alpha-tui-messages",
@@ -229,6 +231,7 @@ alpha-provider-openrouter-runtime = { path = "crates/alpha-provider-openrouter-r
 alpha-provider-anthropic-runtime = { path = "crates/alpha-provider-anthropic-runtime" }
 alpha-provider-openai-runtime = { path = "crates/alpha-provider-openai-runtime" }
 alpha-provider-grok-build-runtime = { path = "crates/alpha-provider-grok-build-runtime" }
+alpha-provider-cli-runtime = { path = "crates/alpha-provider-cli-runtime" }
 alpha-selfdev-types = { path = "crates/alpha-selfdev-types" }
 
 # Archive extraction (for auto-update)

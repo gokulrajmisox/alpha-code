@@ -13,6 +13,7 @@ import {
   FolderPlus,
   FolderTree,
   GitBranch,
+  GitPullRequest,
   Globe,
   MessageSquare,
   MoreHorizontal,
@@ -177,7 +178,6 @@ export function LeftWorkspaceRail({
     renameConversation,
     archiveConversation,
     deleteConversation,
-    askConfirm,
     pushToast,
   } = useAppStore();
   const daemon = useDaemonStore();
@@ -204,7 +204,23 @@ export function LeftWorkspaceRail({
   const [renameDraft, setRenameDraft] = useState("");
   const [connecting, setConnecting] = useState(false);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
-  const [plusHovered, setPlusHovered] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<UnifiedSessionItem | null>(null);
+
+  // Automatically open Project Files tab when "Search in Files" is triggered from chat.
+  useEffect(() => {
+    const onSearchFiles = (e: Event) => {
+      const q = (e as CustomEvent<string>).detail;
+      setRailSection("files");
+      if (typeof q === "string" && q.trim()) {
+        // Re-emit on next tick after ProjectFileTree mounts if switching tabs.
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("alpha-search-in-files-mount", { detail: q.trim() }));
+        }, 40);
+      }
+    };
+    window.addEventListener("alpha-search-in-files", onSearchFiles);
+    return () => window.removeEventListener("alpha-search-in-files", onSearchFiles);
+  }, []);
 
   const moreWrapRef = useRef<HTMLDivElement | null>(null);
 
@@ -302,36 +318,26 @@ export function LeftWorkspaceRail({
     chatModels.modelsByChat,
   ]);
 
-  const sideChats = useMemo(() => allSessions.filter((s) => !s.archived), [allSessions]);
+  const conversationsList = useMemo(() => allSessions.filter((s) => !s.archived), [allSessions]);
   const archivedChats = useMemo(() => allSessions.filter((s) => s.archived), [allSessions]);
 
-  const isOnMainChat =
-    workspaceMode === "chat" &&
-    !visionDrawerOpen &&
-    !daemon.activeDaemonSessionId &&
-    !activeConversationId;
-
-  const handleOpenMainChat = () => {
-    setVisionDrawerOpen(false);
-    setWorkspaceMode("chat");
-    daemon.setActiveDaemonSessionId(null);
-    void selectConversation("");
-    onCloseMobileDrawer?.();
-  };
-
-  const handleNewSideChat = async () => {
+  const handleNewConversation = async () => {
     setVisionDrawerOpen(false);
     setWorkspaceMode("chat");
     const cwd = activeProject?.path ?? null;
     if (isTauriRuntime() && daemon.daemonReady) {
       const id = await daemon.attachSession({ workingDir: cwd, autoStart: true });
       if (id) {
+        await alphaIpc.cwEnsureWorkspace(id, "New Conversation", null).catch(() => null);
         onCloseMobileDrawer?.();
         return;
       }
     }
     const created = await createNewChat({ projectId: activeProjectId });
     if (created) {
+      await alphaIpc
+        .cwEnsureWorkspace(created.id, created.title || "New Conversation", null)
+        .catch(() => null);
       daemon.setActiveDaemonSessionId(null);
       onCloseMobileDrawer?.();
     }
@@ -402,6 +408,9 @@ export function LeftWorkspaceRail({
     } else {
       await renameConversation(item.id, trimmed);
     }
+    if (isTauriRuntime()) {
+      await alphaIpc.cwRenameWorkspace(item.id, trimmed).catch(() => null);
+    }
   };
 
   const handleTogglePin = async (item: UnifiedSessionItem) => {
@@ -420,15 +429,17 @@ export function LeftWorkspaceRail({
 
   const handleDelete = (item: UnifiedSessionItem) => {
     if (item.kind !== "local") return;
-    askConfirm({
-      title: "Delete chat?",
-      description: `Permanently delete "${item.title}" and its local history.`,
-      confirmLabel: "Delete",
-      danger: true,
-      onConfirm: async () => {
-        await deleteConversation(item.id);
-      },
-    });
+    setDeleteTarget(item);
+  };
+
+  const confirmDelete = async (deleteFolder: boolean) => {
+    const target = deleteTarget;
+    setDeleteTarget(null);
+    if (!target) return;
+    if (isTauriRuntime()) {
+      await alphaIpc.cwDeleteWorkspace(target.id, deleteFolder).catch(() => false);
+    }
+    await deleteConversation(target.id);
   };
 
   return (
@@ -527,6 +538,19 @@ export function LeftWorkspaceRail({
           </RailIconButton>
 
           <RailIconButton
+            label="GitHub & Git"
+            active={workspaceMode === "github"}
+            reducedMotion={reducedMotion}
+            onClick={() => {
+              setVisionDrawerOpen(false);
+              setWorkspaceMode("github");
+              onCloseMobileDrawer?.();
+            }}
+          >
+            <GitPullRequest className="h-[17px] w-[17px]" strokeWidth={1.7} />
+          </RailIconButton>
+
+          <RailIconButton
             label="Project"
             active={workspaceMode === "project"}
             reducedMotion={reducedMotion}
@@ -592,7 +616,7 @@ export function LeftWorkspaceRail({
               <div className="flex shrink-0 items-center gap-1.5 px-3 pb-2 pt-3">
                 <div
                   className={cn(
-                    "flex h-8 min-w-0 flex-1 items-center gap-2 rounded-[var(--radius-sm)] border px-2.5 transition-colors duration-150",
+                    "flex h-9 min-w-0 flex-1 items-center gap-2 rounded-xl border px-3 transition-colors duration-150",
                     searchFocused
                       ? "border-[var(--accent)] bg-[var(--bg-surface)]"
                       : "border-[var(--border-subtle)] bg-[var(--bg-canvas)] hover:border-[var(--border-strong)]"
@@ -670,12 +694,12 @@ export function LeftWorkspaceRail({
                           type="button"
                           onClick={() => {
                             setMoreOpen(false);
-                            void handleNewSideChat();
+                            void handleNewConversation();
                           }}
                           className="flex w-full items-center gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left text-[var(--text-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
                         >
                           <Plus className="h-3.5 w-3.5 text-[var(--text-secondary)]" strokeWidth={1.8} />
-                          <span>New side chat</span>
+                          <span>New conversation</span>
                         </button>
                         <button
                           type="button"
@@ -721,73 +745,34 @@ export function LeftWorkspaceRail({
 
               {/* Scrollable Conversations List */}
               <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3 pt-1">
-                {/* Primary Item: Main Chat */}
+                {/* Single Primary Action: New Conversation */}
                 <motion.button
                   type="button"
                   whileTap={reducedMotion ? undefined : { scale: 0.985 }}
                   transition={{ duration: 0.12 }}
-                  onClick={handleOpenMainChat}
-                  className={cn(
-                    "relative mb-3 flex w-full items-center gap-2.5 rounded-[var(--radius-sm)] px-2.5 py-2 text-left text-[13px] transition-colors duration-150 cursor-pointer",
-                    isOnMainChat
-                      ? "font-semibold text-[var(--accent)]"
-                      : "font-medium text-[var(--text-primary)] hover:bg-[var(--bg-hover)]"
-                  )}
+                  onClick={() => void handleNewConversation()}
+                  className="mb-3 flex w-full items-center justify-center gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-3 py-2 text-[12.5px] font-semibold text-[var(--text-primary)] shadow-[0_1px_2px_rgba(17,17,17,0.03)] transition-all duration-150 hover:border-[var(--accent)] hover:bg-[var(--accent-soft)] hover:text-[var(--accent)] cursor-pointer"
                 >
-                  {isOnMainChat && (
-                    <>
-                      <motion.span
-                        layoutId="chat-active-bg"
-                        transition={reducedMotion ? { duration: 0 } : INDICATOR_SPRING}
-                        aria-hidden="true"
-                        className="pointer-events-none absolute inset-0 rounded-[var(--radius-sm)] bg-[var(--accent-soft)]"
-                      />
-                      <motion.span
-                        layoutId="chat-active-bar"
-                        transition={reducedMotion ? { duration: 0 } : INDICATOR_SPRING}
-                        aria-hidden="true"
-                        className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-[var(--accent)]"
-                      />
-                    </>
-                  )}
-                  <MessageSquare className="relative z-10 h-3.5 w-3.5 shrink-0" strokeWidth={1.8} />
-                  <span className="relative z-10 truncate">Main Chat</span>
+                  <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={2} />
+                  <span>New conversation</span>
                 </motion.button>
 
-                {/* Side Chats Header with Tactile '+' Button */}
-                <div className="mb-1 flex items-center justify-between px-2.5">
+                {/* Conversations Header */}
+                <div className="mb-1 px-2.5">
                   <span className="font-mono text-[10px] font-semibold uppercase tracking-[0.08em] text-[var(--text-secondary)]">
-                    Side Chats
+                    Conversations
                   </span>
-                  <motion.button
-                    type="button"
-                    onMouseEnter={() => setPlusHovered(true)}
-                    onMouseLeave={() => setPlusHovered(false)}
-                    whileTap={reducedMotion ? undefined : { scale: 0.88 }}
-                    onClick={() => void handleNewSideChat()}
-                    title="New side chat"
-                    aria-label="New side chat"
-                    className="flex h-6 w-6 items-center justify-center rounded-[var(--radius-sm)] text-[var(--text-secondary)] transition-colors duration-150 hover:bg-[var(--bg-hover)] hover:text-[var(--accent)] cursor-pointer"
-                  >
-                    <motion.span
-                      animate={reducedMotion ? undefined : { rotate: plusHovered ? 90 : 0 }}
-                      transition={{ duration: 0.18, ease: QUICK_EASE }}
-                      className="flex items-center justify-center"
-                    >
-                      <Plus className="h-3.5 w-3.5" strokeWidth={2} />
-                    </motion.span>
-                  </motion.button>
                 </div>
 
                 {/* Clean Borderless Vertical Conversation List */}
-                {sideChats.length === 0 ? (
+                {conversationsList.length === 0 ? (
                   <div className="px-2.5 py-3 text-[12px] text-[var(--text-secondary)]">
-                    {normalizedQuery ? "No matching chats." : "No side chats yet."}
+                    {normalizedQuery ? "No matching conversations." : "No conversations yet."}
                   </div>
                 ) : (
                   <div className="space-y-0.5">
                     <AnimatePresence initial={false}>
-                      {sideChats.map((item, idx) => {
+                      {conversationsList.map((item, idx) => {
                         if (renamingId === item.id) {
                           return (
                             <div key={item.id} className="px-1.5 py-0.5">
@@ -824,27 +809,19 @@ export function LeftWorkspaceRail({
                               setContextMenu({ x: e.clientX, y: e.clientY, item });
                             }}
                             className={cn(
-                              "group relative flex w-full items-center justify-between gap-2 rounded-[var(--radius-sm)] px-2.5 py-1.5 text-left transition-colors duration-150 cursor-pointer",
+                              "group relative flex w-full items-center justify-between gap-2 rounded-xl px-3 py-2 text-left transition-colors duration-150 cursor-pointer",
                               item.active
                                 ? "text-[var(--text-primary)]"
                                 : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
                             )}
                           >
                             {item.active && (
-                              <>
-                                <motion.span
-                                  layoutId="chat-active-bg"
-                                  transition={reducedMotion ? { duration: 0 } : INDICATOR_SPRING}
-                                  aria-hidden="true"
-                                  className="pointer-events-none absolute inset-0 rounded-[var(--radius-sm)] bg-[var(--accent-soft)]"
-                                />
-                                <motion.span
-                                  layoutId="chat-active-bar"
-                                  transition={reducedMotion ? { duration: 0 } : INDICATOR_SPRING}
-                                  aria-hidden="true"
-                                  className="pointer-events-none absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-[var(--accent)]"
-                                />
-                              </>
+                              <motion.span
+                                layoutId="chat-active-bg"
+                                transition={reducedMotion ? { duration: 0 } : INDICATOR_SPRING}
+                                aria-hidden="true"
+                                className="pointer-events-none absolute inset-0 rounded-xl bg-[var(--accent-soft)]"
+                              />
                             )}
                             <span
                               className={cn(
@@ -1082,6 +1059,60 @@ export function LeftWorkspaceRail({
                 </button>
               </>
             )}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Explicit Conversation Delete Dialog (chat-only vs chat+isolated folder) */}
+      <AnimatePresence>
+        {deleteTarget && (
+          <motion.div
+            initial={reducedMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={reducedMotion ? undefined : { opacity: 0 }}
+            transition={{ duration: 0.12 }}
+            onMouseDown={(e) => {
+              if (e.target === e.currentTarget) setDeleteTarget(null);
+            }}
+            className="fixed inset-0 z-[70] flex items-center justify-center bg-black/40 p-4"
+          >
+            <motion.div
+              initial={reducedMotion ? false : { opacity: 0, scale: 0.97 }}
+              animate={{ opacity: 1, scale: 1 }}
+              exit={reducedMotion ? undefined : { opacity: 0, scale: 0.97 }}
+              transition={{ duration: 0.14 }}
+              className="w-full max-w-md border border-[var(--border-strong)] bg-[var(--bg-surface)] p-5 shadow-xl"
+            >
+              <div className="text-[15px] font-semibold text-[var(--text-primary)]">
+                Delete &ldquo;{deleteTarget.title}&rdquo;?
+              </div>
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--text-secondary)]">
+                Choose whether to remove only the conversation record or also delete its isolated folder under <code>Alpha Projects/</code>. Linked external project repositories are never deleted.
+              </p>
+              <div className="mt-4 flex flex-col gap-2 sm:flex-row sm:justify-end">
+                <button
+                  type="button"
+                  onClick={() => setDeleteTarget(null)}
+                  className="btn-tertiary btn-sm"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmDelete(false)}
+                  className="btn-secondary btn-sm"
+                >
+                  Delete chat only
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void confirmDelete(true)}
+                  className="inline-flex h-8 items-center justify-center bg-[var(--error)] px-3 text-[12px] font-semibold text-white hover:opacity-90 cursor-pointer"
+                >
+                  Delete chat &amp; folder
+                </button>
+              </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

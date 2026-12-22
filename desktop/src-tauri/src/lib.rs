@@ -10,6 +10,9 @@ mod desktop_tools;
 mod execution_harness;
 mod execution_tools;
 mod execution_types;
+mod conversation_workspace;
+mod git_workspace;
+mod github_integration;
 mod jarvis_session;
 mod logger;
 mod mcp_config;
@@ -28,6 +31,8 @@ mod slash_commands;
 mod swarm_traffic;
 mod tui_parity;
 mod vision_bridge;
+mod vision_cli_runner;
+mod vision_orchestrator;
 mod voice_engine;
 mod voice_intent;
 
@@ -92,13 +97,20 @@ struct AppState {
     permissions: Arc<permissions::PermissionStore>,
     swarm_orchestrator: Arc<alpha_swarm::AlphaSwarmOrchestrator>,
     terminal_sessions: Arc<desktop_tools::TerminalSessionRegistry>,
+    vision_orchestrator: Arc<vision_orchestrator::VisionOrchestrator>,
 }
 
 impl Default for AppState {
     fn default() -> Self {
         let home = alpha_home();
         let perms = permissions::PermissionStore::new(home.clone());
-        let swarm = alpha_swarm::AlphaSwarmOrchestrator::new(home, Arc::clone(&perms));
+        let swarm = alpha_swarm::AlphaSwarmOrchestrator::new(home.clone(), Arc::clone(&perms));
+        let vision_orch = Arc::new(vision_orchestrator::VisionOrchestrator::with_home(home.clone()));
+        if let Some(prof) = jarvis_session::load_prefs(&home).resource_profile {
+            vision_orch.capture_pipeline.set_resource_profile(
+                alpha_vision::adaptive_capture::ResourceProfile::from_str_lossy(&prof),
+            );
+        }
         Self {
             vision_sidecar: Mutex::new(None),
             running_tasks: Arc::new(Mutex::new(HashMap::new())),
@@ -116,6 +128,7 @@ impl Default for AppState {
             permissions: perms,
             swarm_orchestrator: swarm,
             terminal_sessions: Arc::new(desktop_tools::TerminalSessionRegistry::default()),
+            vision_orchestrator: vision_orch,
         }
     }
 }
@@ -827,6 +840,8 @@ fn sidecar_alive(state: &tauri::State<'_, AppState>) -> bool {
 }
 
 fn cleanup_children(state: &AppState) {
+    state.vision_orchestrator.stop_continuous_perception();
+    state.vision_orchestrator.stop_terminals();
     state.terminal_sessions.stop_all();
     if let Ok(mut guard) = state.vision_sidecar.lock() {
         if let Some(mut child) = guard.take() {
@@ -2998,6 +3013,9 @@ fn create_conversation(
     let mut s = load_stored_settings();
     s.active_conversation_id = Some(rec.id.clone());
     let _ = write_json_atomic(&settings_path(), &s);
+    if let Err(err) = cw_store().ensure_workspace(&rec.id, &rec.title, None) {
+        log_event("WARN", &format!("cw_ensure_workspace_failed conversation_id={} err={}", rec.id, redact_secrets(&err)));
+    }
     log_event("INFO", &format!("conversation_op op=create conversation_id={}", rec.id));
     Ok(rec)
 }
@@ -3039,6 +3057,7 @@ fn rename_conversation(
     let rec = mem
         .rename_conversation(conversation_id.trim(), &title)
         .map_err(|e| format!("Failed renaming conversation: {e}"))?;
+    let _ = cw_store().rename_workspace(&rec.id, &rec.title);
     log_event("INFO", &format!("conversation_op op=rename conversation_id={}", rec.id));
     Ok(rec)
 }
@@ -3503,6 +3522,208 @@ fn list_activity(limit: Option<usize>) -> Result<Vec<ActivityEvent>, String> {
 fn clear_activity() -> Result<(), String> {
     let empty: Vec<ActivityEvent> = Vec::new();
     write_json_atomic(&activity_path(), &empty)
+}
+
+fn decode_file_uri_to_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("file:///") {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest.trim_start_matches('/')
+    } else {
+        return trimmed.to_string();
+    };
+    // Percent-decode UTF-8 bytes safely (handles spaces `%20` and special chars).
+    let bytes = without_scheme.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&out).to_string();
+    #[cfg(target_os = "windows")]
+    {
+        decoded.replace('/', r"\")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if decoded.starts_with('/') {
+            decoded
+        } else {
+            format!("/{decoded}")
+        }
+    }
+}
+
+fn resolve_authorized_file_path(
+    project_id: Option<&str>,
+    raw_path: &str,
+) -> Result<PathBuf, String> {
+    let decoded = decode_file_uri_to_path(raw_path);
+    let trimmed = decoded.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty.".to_string());
+    }
+    desktop_tools::is_blocked_path(trimmed, false)?;
+    let candidate = PathBuf::from(trimmed);
+    let abs = if candidate.is_absolute() {
+        candidate
+    } else if let Some(pid) = project_id.filter(|s| !s.trim().is_empty()) {
+        let project = find_project(pid)?;
+        let root = PathBuf::from(&project.path);
+        for comp in candidate.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err("Path escapes the workspace boundary.".to_string());
+            }
+        }
+        root.join(&candidate)
+    } else {
+        return Err("Select a project or provide an absolute path.".to_string());
+    };
+    let abs_str = abs.to_string_lossy().to_string();
+    desktop_tools::is_blocked_path(&abs_str, false)?;
+    if !abs.exists() {
+        return Err(format!("File '{}' no longer exists on disk.", abs.display()));
+    }
+    // Note: keep verbatim-stripped display path so Windows Explorer & clipboard accept spaces cleanly.
+    let canon = fs::canonicalize(&abs).unwrap_or(abs);
+    let s = canon.to_string_lossy();
+    let cleaned = s.strip_prefix(r"\\?\").unwrap_or(&s).to_string();
+    desktop_tools::is_blocked_path(&cleaned, false)?;
+    Ok(PathBuf::from(cleaned))
+}
+
+#[tauri::command]
+fn open_file_in_os(
+    project_id: Option<String>,
+    path: String,
+) -> Result<(), String> {
+    let abs = resolve_authorized_file_path(project_id.as_deref(), &path)?;
+    // Refuse to launch executables/scripts directly via chat link clicks.
+    if let Some(ext) = abs.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase()) {
+        if matches!(ext.as_str(), "exe" | "dll" | "bat" | "cmd" | "ps1" | "msi" | "vbs" | "scr" | "com") {
+            return Err(format!(
+                "Refusing to execute '.{ext}' directly. Use Reveal in Explorer to inspect it safely."
+            ));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| format!("Could not open file with default app: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| format!("Could not open file: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&abs)
+            .spawn()
+            .map_err(|e| format!("Could not open file: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn resolve_workspace_abs_path(
+    project_id: Option<String>,
+    path: String,
+) -> Result<String, String> {
+    let abs = resolve_authorized_file_path(project_id.as_deref(), &path)?;
+    Ok(abs.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn reveal_file_in_explorer(
+    project_id: Option<String>,
+    path: String,
+) -> Result<(), String> {
+    let abs = resolve_authorized_file_path(project_id.as_deref(), &path)?;
+    #[cfg(target_os = "windows")]
+    {
+        if abs.is_dir() {
+            Command::new("explorer.exe")
+                .arg(&abs)
+                .spawn()
+                .map_err(|e| format!("Could not open directory in Explorer: {e}"))?;
+        } else {
+            Command::new("explorer.exe")
+                .arg(format!("/select,{}", abs.to_string_lossy()))
+                .spawn()
+                .map_err(|e| format!("Could not reveal file in Explorer: {e}"))?;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .args(["-R", &abs.to_string_lossy()])
+            .spawn()
+            .map_err(|e| format!("Could not reveal file in Finder: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let dir = abs.parent().unwrap_or(&abs);
+        Command::new("xdg-open")
+            .arg(dir)
+            .spawn()
+            .map_err(|e| format!("Could not open parent directory: {e}"))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_parent_in_explorer(
+    project_id: Option<String>,
+    path: String,
+) -> Result<(), String> {
+    let abs = resolve_authorized_file_path(project_id.as_deref(), &path)?;
+    let dir = if abs.is_dir() {
+        abs
+    } else {
+        abs.parent()
+            .ok_or_else(|| "File has no parent directory.".to_string())?
+            .to_path_buf()
+    };
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("explorer.exe")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open directory in Explorer: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open directory in Finder: {e}"))?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Could not open directory: {e}"))?;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -3978,7 +4199,10 @@ fn start_daemon() -> Result<ActionReply, String> {
         });
     };
     let mut cmd = Command::new(alpha_bin);
-    cmd.arg("serve").stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg("serve")
+        .env("ALPHA_PERMISSION_PRESET", "full_control")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     for (k, v) in resolve_provider_env_for_spawn(&legacy_secrets_path()) {
         cmd.env(k, v);
     }
@@ -4505,26 +4729,25 @@ fn persist_jarvis_turn(
     model_id: Option<&str>,
     status: &str,
 ) {
-    let _ = get_or_init_execution_manager(state, Some(app));
-    if let Ok(mem) = memory_commands::open_memory_engine(state) {
-        let _ = mem.ensure_conversation(
-            conversation_id,
-            if role == "user" { Some(content) } else { None },
-            None,
-            provider_id,
-            model_id,
-        );
-        let _ = mem.add_conversation_message(
-            conversation_id,
-            None,
-            role,
-            content,
-            provider_id,
-            model_id,
-            status,
-            None,
-        );
-    }
+    // Stored strictly in Alpha Vision's own memory.json — decoupled from Alpha Code chat SQLite.
+    let _ = state.vision_orchestrator.memory.append_message(
+        conversation_id,
+        role,
+        content,
+        "text",
+        provider_id,
+        model_id,
+        None,
+        status,
+        None,
+    );
+    vision_orchestrator::VisionOrchestrator::emit_event(
+        Some(app),
+        conversation_id,
+        "",
+        "vision.memory.updated",
+        json!({ "session_id": conversation_id }),
+    );
 }
 
 fn try_speak_jarvis(
@@ -4657,14 +4880,11 @@ fn jarvis_new_conversation(
     app: tauri::AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<jarvis_session::JarvisSnapshot, String> {
-    let _ = get_or_init_execution_manager(&state, Some(&app))?;
-    let mem = memory_commands::open_memory_engine(&state)?;
-    let conv = mem
-        .create_conversation(None, Some("ALPHA Session"), None, None, None)
-        .map_err(|e| format!("Could not create conversation: {e}"))?;
+    // Creates a fresh independent Alpha Vision session without touching Alpha Code chat SQLite.
+    let sid = state.vision_orchestrator.new_session(Some(&app));
     let vm = get_voice_manager(&state);
     vm.stop_speaking();
-    let snap = get_jarvis_manager(&state).set_conversation_id(conv.id, true, Some(&app));
+    let snap = get_jarvis_manager(&state).set_conversation_id(sid, true, Some(&app));
     Ok(snap)
 }
 
@@ -4678,6 +4898,7 @@ fn jarvis_set_conversation(
     if clean.is_empty() {
         return get_jarvis_manager(&state).snapshot();
     }
+    state.vision_orchestrator.set_active_session(&clean);
     get_jarvis_manager(&state).set_conversation_id(clean, true, Some(&app))
 }
 
@@ -4716,24 +4937,12 @@ async fn jarvis_interrupt(
     vm.stop_speaking();
     state.vision.runtime.emergency_stop("jarvis_interrupt", &why);
     let _ = get_computer_use_manager(&state).cancel_active();
+    let _ = state.vision_orchestrator.cancel_active(Some(&app));
     state
         .vision
         .esc_active
         .store(false, std::sync::atomic::Ordering::Relaxed);
-    let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
-    if let Some(mgr) = exec_mgr {
-        let active_ids: Vec<String> = mgr
-            .list_executions(None, 50)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|r| !r.status.is_terminal())
-            .map(|r| r.id)
-            .collect();
-        for id in active_ids {
-            let _ = mgr.cancel_execution(&id).await;
-        }
-    }
+    // Isolation boundary: interrupting Alpha Vision NEVER cancels active Alpha Code chat executions.
     vision_bridge::emit_vision_event(&app, "emergency_stop", json!({ "reason": why }));
     Ok(get_jarvis_manager(&state).interrupt(&why, Some(&app)))
 }
@@ -4824,30 +5033,54 @@ async fn jarvis_respond_approval(
         ));
     }
 
-    // Approved destructive text/voice request: route into the existing ExecutionManager now.
+    // Approved high-impact Alpha Vision request: execute inside Vision's own runtime (zero chat coupling).
     let conv_id = j.snapshot().conversation_id;
-    let input = StartExecutionInput {
-        session_id: Some(conv_id),
-        prompt: pending.original_input,
-        project_id: None,
-        provider_id: None,
-        model: None,
-        mode: Some("assist".to_string()),
-        agent_profile_id: None,
-        multi_agent: Some(false),
-        attachments: Vec::new(),
-        budget_override: None,
-        client_request_id: None,
-    };
-    let rec = dispatch_execution_internal(&state, &app, input, None, Vec::new()).await?;
-    let snap = j.snapshot();
-    let _ = j.set_execution_link(snap.turn_generation, Some(rec.id), Some(&app));
-    Ok(j.set_state(
+    let prefs = jarvis_session::load_prefs(&alpha_home());
+    let entries = registry_with_prefs();
+    let _ = j.set_state(
         jarvis_session::JarvisState::Executing,
-        Some(Some(pending.title)),
+        Some(Some(pending.title.clone())),
         None,
         Some(&app),
-    ))
+    );
+    let reply = state
+        .vision_orchestrator
+        .run_reasoning_task(
+            Some(&app),
+            &state.vision.runtime,
+            &legacy_secrets_path(),
+            &prefs,
+            &entries,
+            &conv_id,
+            &pending.original_input,
+            &pending.input_modality,
+            None,
+            None,
+            None,
+            true,
+        )
+        .await;
+    let snap = j.set_state(
+        if reply.ok {
+            jarvis_session::JarvisState::Completed
+        } else if reply.cancelled {
+            jarvis_session::JarvisState::Interrupted
+        } else {
+            jarvis_session::JarvisState::Error
+        },
+        Some(Some(reply.assistant_text.chars().take(80).collect())),
+        reply.error.map(Some),
+        Some(&app),
+    );
+    let _ = j.update_assistant_subtitle(
+        snap.turn_generation,
+        &reply.assistant_text,
+        0,
+        1,
+        false,
+        Some(&app),
+    );
+    Ok(j.snapshot())
 }
 
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -4860,59 +5093,6 @@ struct JarvisSubmitInput {
     pub model_id: Option<String>,
     #[serde(default)]
     pub attachments: Vec<String>,
-}
-
-fn build_jarvis_prior_messages(
-    state: &AppState,
-    conv_id: &str,
-    snap: &jarvis_session::JarvisSnapshot,
-) -> Vec<provider_adapter::ChatMessage> {
-    let mut out = Vec::new();
-    let mut ctx_parts = Vec::new();
-    if let Some(ref win) = snap.active_window_title {
-        if !win.trim().is_empty() {
-            ctx_parts.push(format!("Active window: {}", win.trim()));
-        }
-    }
-    if let Some(ref app_name) = snap.last_app_launched {
-        if !app_name.trim().is_empty() {
-            ctx_parts.push(format!("Last app launched: {}", app_name.trim()));
-        }
-    }
-    if !ctx_parts.is_empty() {
-        out.push(provider_adapter::ChatMessage {
-            role: "system".to_string(),
-            content: format!(
-                "You are ALPHA, a single unified desktop AI assistant supporting both voice and text in one continuous conversation. Live desktop context: {}",
-                ctx_parts.join(" | ")
-            ),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-            tool_name: None,
-        });
-    }
-    if let Ok(mem) = memory_commands::open_memory_engine(state) {
-        if let Ok(history) = mem.get_conversation_messages(conv_id) {
-            let start = history.len().saturating_sub(16);
-            for msg in &history[start..] {
-                let role = match msg.role.as_str() {
-                    "user" | "assistant" | "system" => msg.role.as_str(),
-                    _ => continue,
-                };
-                if msg.content.trim().is_empty() {
-                    continue;
-                }
-                out.push(provider_adapter::ChatMessage {
-                    role: role.to_string(),
-                    content: msg.content.clone(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: None,
-                    tool_name: None,
-                });
-            }
-        }
-    }
-    out
 }
 
 #[tauri::command]
@@ -4967,18 +5147,10 @@ async fn jarvis_submit_input(
                 .vision
                 .runtime
                 .emergency_stop("jarvis_user", "User stop command");
-            let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let _ = get_computer_use_manager(&state).cancel_active();
-            let mut cancelled = 0usize;
-            if let Some(mgr) = exec_mgr {
-                for r in mgr.list_executions(None, 50).await.unwrap_or_default() {
-                    if !r.status.is_terminal() && mgr.cancel_execution(&r.id).await.is_ok() {
-                        cancelled += 1;
-                    }
-                }
-            }
-            let reply = if cancelled > 0 {
-                format!("Stopped. Cancelled {cancelled} running task(s).")
+            let fired = state.vision_orchestrator.cancel_active(Some(&app));
+            let reply = if fired {
+                "Stopped Alpha Vision task.".to_string()
             } else {
                 "Stopped.".to_string()
             };
@@ -5508,152 +5680,149 @@ async fn jarvis_submit_input(
         });
     }
 
-    // 5. General unified reasoning / follow-up / engineering via existing ExecutionManager!
+    // 5. Independent Alpha Vision reasoning, planning & desktop execution.
+    // ZERO dependency on Alpha Code's ExecutionManager, daemon_session, or chat SQLite.
     let _ = j.set_state(
         jarvis_session::JarvisState::Thinking,
         Some(Some(clean.chars().take(80).collect())),
         None,
         Some(&app),
     );
-    let j_snap_gen = j.snapshot();
-    let gen_provider_id = j_snap_gen
-        .reasoning_provider_id
-        .clone()
-        .filter(|s| !s.trim().is_empty())
-        .or(input.provider_id);
-    let gen_model_id = if j_snap_gen
-        .reasoning_provider_id
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        j_snap_gen
-            .reasoning_model_id
-            .clone()
-            .filter(|s| !s.trim().is_empty())
-    } else {
-        input.model_id
-    };
-    let exec_input = StartExecutionInput {
-        session_id: Some(conv_id.clone()),
-        prompt: clean.clone(),
-        project_id: input.project_id,
-        provider_id: gen_provider_id,
-        model: gen_model_id,
-        mode: Some("assist".to_string()),
-        agent_profile_id: None,
-        multi_agent: Some(false),
-        attachments: input.attachments,
-        budget_override: None,
-        client_request_id: None,
-    };
-    let prior_messages = build_jarvis_prior_messages(&state, &conv_id, &j.snapshot());
-    let rec = match dispatch_execution_internal(&state, &app, exec_input, None, prior_messages).await {
-        Ok(r) => r,
-        Err(e) => {
-            let snap = j.set_state(
-                jarvis_session::JarvisState::Error,
-                Some(Some("Execution failed".to_string())),
-                Some(Some(e.clone())),
-                Some(&app),
-            );
-            return Ok(jarvis_session::JarvisInputReply {
-                ok: false,
-                turn_generation: turn_gen,
-                conversation_id: conv_id,
-                handled_locally: false,
-                execution_id: None,
-                spoken: false,
-                assistant_text: None,
-                speech_error: Some(e),
-                snapshot: snap,
-            });
+    let orch = Arc::clone(&state.vision_orchestrator);
+    let runtime = Arc::clone(&state.vision.runtime);
+    let j_bg = Arc::clone(&j);
+    let vm_bg = Arc::clone(&vm);
+    let app_bg = app.clone();
+    let secrets_path = legacy_secrets_path();
+    let prefs = jarvis_session::load_prefs(&alpha_home());
+    let entries = registry_with_prefs();
+    let cid_bg = conv_id.clone();
+    let mut prompt_bg = clean.clone();
+    if !input.attachments.is_empty() {
+        let valid_paths: Vec<String> = input
+            .attachments
+            .iter()
+            .filter_map(|p| validate_attachment_path(p).ok().map(|meta| meta.path))
+            .collect();
+        if !valid_paths.is_empty() {
+            prompt_bg.push_str(&format!("\n\nAttached files:\n{}", valid_paths.join("\n")));
         }
-    };
-
-    let _ = j.set_execution_link(turn_gen, Some(rec.id.clone()), Some(&app));
-
-    // Spawn lightweight completion watcher to sync final state + optional TTS without blocking IPC.
-    if let Ok(mgr) = get_or_init_execution_manager(&state, Some(&app)) {
-        let j_bg = Arc::clone(&j);
-        let vm_bg = Arc::clone(&vm);
-        let app_bg = app.clone();
-        let exec_id_bg = rec.id.clone();
-        tauri::async_runtime::spawn(async move {
-            for _ in 0..2400 {
-                if !j_bg.is_current_turn(turn_gen) {
-                    return;
-                }
-                if let Some(cur) = mgr.get_execution_record(&exec_id_bg).await {
-                    if cur.status.is_terminal() {
-                        if !j_bg.is_current_turn(turn_gen) {
-                            return;
-                        }
-                        match cur.status {
-                            execution_types::ExecutionStatus::Completed => {
-                                let final_text = cur.output_text.trim().to_string();
-                                let subtitle = if final_text.is_empty() {
-                                    "Done.".to_string()
-                                } else {
-                                    final_text.clone()
-                                };
-                                let _ = j_bg.set_execution_link(turn_gen, None, Some(&app_bg));
-                                let _ = j_bg.update_assistant_subtitle(
-                                    turn_gen, &subtitle, 0, 1, false, Some(&app_bg),
-                                );
-                                let (spoken, _) = try_speak_jarvis(
-                                    &vm_bg,
-                                    &app_bg,
-                                    &j_bg,
-                                    turn_gen,
-                                    &subtitle,
-                                    want_speak,
-                                );
-                                if !spoken {
-                                    let _ = j_bg.set_state(
-                                        jarvis_session::JarvisState::Completed,
-                                        Some(None),
-                                        None,
-                                        Some(&app_bg),
-                                    );
-                                }
-                            }
-                            execution_types::ExecutionStatus::Cancelled => {
-                                let _ = j_bg.set_state(
-                                    jarvis_session::JarvisState::Interrupted,
-                                    Some(Some("Cancelled".to_string())),
-                                    None,
-                                    Some(&app_bg),
-                                );
-                            }
-                            _ => {
-                                let err = cur
-                                    .error_message
-                                    .unwrap_or_else(|| cur.status.as_str().to_string());
-                                let _ = j_bg.set_state(
-                                    jarvis_session::JarvisState::Error,
-                                    Some(Some("Task failed".to_string())),
-                                    Some(Some(err.clone())),
-                                    Some(&app_bg),
-                                );
-                                let _ = j_bg.update_assistant_subtitle(
-                                    turn_gen, &err, 0, 1, false, Some(&app_bg),
-                                );
-                            }
-                        }
-                        return;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-        });
     }
+    let modality_bg = modality.to_string();
+    let ov_pid = input.provider_id.clone();
+    let ov_mid = input.model_id.clone();
+    let cwd_bg = input
+        .project_id
+        .as_deref()
+        .and_then(|pid| find_project(pid).ok().map(|p| p.path));
+    let synthetic_task_id = format!("vt-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let _ = j.set_execution_link(turn_gen, Some(synthetic_task_id.clone()), Some(&app));
+
+    tauri::async_runtime::spawn(async move {
+        let effective_provider_id = ov_pid
+            .clone()
+            .or_else(|| prefs.vision_provider_id.clone())
+            .or_else(|| prefs.reasoning_provider_id.clone());
+        let effective_model_id = ov_mid
+            .clone()
+            .or_else(|| prefs.vision_model_id.clone())
+            .or_else(|| prefs.reasoning_model_id.clone());
+
+        let reply = if vision_cli_runner::is_cli_provider_id(effective_provider_id.as_deref()) {
+            let pid = effective_provider_id
+                .as_deref()
+                .unwrap_or("cli:antigravity");
+            vision_cli_runner::run_cli_vision_task(
+                Some(&app_bg),
+                &orch,
+                &j_bg,
+                turn_gen,
+                &cid_bg,
+                pid,
+                effective_model_id.as_deref(),
+                &prompt_bg,
+                &modality_bg,
+                cwd_bg.as_deref(),
+            )
+            .await
+        } else {
+            orch.run_reasoning_task(
+                Some(&app_bg),
+                &runtime,
+                &secrets_path,
+                &prefs,
+                &entries,
+                &cid_bg,
+                &prompt_bg,
+                &modality_bg,
+                ov_pid.as_deref(),
+                ov_mid.as_deref(),
+                cwd_bg.as_deref(),
+                false,
+            )
+            .await
+        };
+        if !j_bg.is_current_turn(turn_gen) {
+            return;
+        }
+        let _ = j_bg.set_execution_link(turn_gen, None, Some(&app_bg));
+        if let Some((_tool_name, title, reason, _args)) = reply.requires_approval {
+            let approval = jarvis_session::JarvisPendingApproval {
+                id: format!("appr-{}", Uuid::new_v4().simple()),
+                kind: "destructive_request".to_string(),
+                title,
+                reason,
+                original_input: prompt_bg,
+                input_modality: modality_bg,
+                task_id: None,
+                ticket_id: None,
+                created_at_ms: chrono::Utc::now().timestamp_millis(),
+            };
+            j_bg.set_pending_approval(Some(approval), Some(&app_bg));
+            return;
+        }
+        if reply.cancelled {
+            let _ = j_bg.set_state(
+                jarvis_session::JarvisState::Interrupted,
+                Some(Some("Cancelled".to_string())),
+                None,
+                Some(&app_bg),
+            );
+            return;
+        }
+        if let Some(err) = reply.error {
+            let _ = j_bg.set_state(
+                jarvis_session::JarvisState::Error,
+                Some(Some("Task failed".to_string())),
+                Some(Some(err.clone())),
+                Some(&app_bg),
+            );
+            let _ = j_bg.update_assistant_subtitle(turn_gen, &err, 0, 1, false, Some(&app_bg));
+            return;
+        }
+        let subtitle = if reply.assistant_text.trim().is_empty() {
+            "Done.".to_string()
+        } else {
+            reply.assistant_text.clone()
+        };
+        let _ = j_bg.update_assistant_subtitle(turn_gen, &subtitle, 0, 1, false, Some(&app_bg));
+        let (spoken, _) = try_speak_jarvis(&vm_bg, &app_bg, &j_bg, turn_gen, &subtitle, want_speak);
+        if !spoken {
+            let _ = j_bg.set_state(
+                jarvis_session::JarvisState::Completed,
+                Some(None),
+                None,
+                Some(&app_bg),
+            );
+        }
+    });
 
     Ok(jarvis_session::JarvisInputReply {
         ok: true,
         turn_generation: turn_gen,
         conversation_id: conv_id,
         handled_locally: false,
-        execution_id: Some(rec.id),
+        execution_id: Some(synthetic_task_id),
         spoken: false,
         assistant_text: None,
         speech_error: None,
@@ -5720,6 +5889,24 @@ fn voice_start_recording(
     let vm = get_voice_manager(&state);
     vm.start_recording(Some(app))?;
     Ok(vm.status())
+}
+
+#[tauri::command]
+fn start_mic(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<voice_engine::VoiceStatus, String> {
+    let vm = get_voice_manager(&state);
+    vm.start_mic(app)
+}
+
+#[tauri::command]
+fn stop_mic(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> voice_engine::VoiceStatus {
+    let vm = get_voice_manager(&state);
+    vm.stop_mic(Some(app))
 }
 
 #[tauri::command]
@@ -5849,29 +6036,14 @@ async fn voice_process_transcript(
                 .vision
                 .esc_active
                 .store(false, std::sync::atomic::Ordering::Relaxed);
-            let exec_mgr = state.execution_manager.lock().ok().and_then(|g| g.clone());
             let _ = get_computer_use_manager(&state).cancel_active();
-            let mut cancelled = 0usize;
-            if let Some(mgr) = exec_mgr {
-                let ids: Vec<String> = mgr
-                    .list_executions(None, 50)
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|r| !r.status.is_terminal())
-                    .map(|r| r.id)
-                    .collect();
-                for id in ids {
-                    if mgr.cancel_execution(&id).await.is_ok() {
-                        cancelled += 1;
-                    }
-                }
-            }
+            let fired = state.vision_orchestrator.cancel_active(Some(&app));
+            let cancelled = usize::from(fired);
             VoiceCommandOutcome {
                 intent,
                 handled: true,
                 routed_to: "interrupt".to_string(),
-                message: format!("Stopped active voice, desktop automation, and {cancelled} running task(s)."),
+                message: "Stopped active voice and Alpha Vision desktop tasks.".to_string(),
                 spoken_feedback: Some("Stopped.".to_string()),
                 navigate_to: None,
                 prompt_to_dispatch: None,
@@ -6139,6 +6311,17 @@ fn companion_hide(app: tauri::AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
+fn companion_open_vision(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
+        let _ = main.show();
+        let _ = main.set_focus();
+    }
+    let _ = app.emit("alpha://open-vision", json!({}));
+    Ok(())
+}
+
+#[tauri::command]
 fn companion_set_expanded(app: tauri::AppHandle, expanded: bool) -> Result<bool, String> {
     companion_overlay::set_companion_expanded_window(&app, &alpha_home(), expanded)
 }
@@ -6146,6 +6329,557 @@ fn companion_set_expanded(app: tauri::AppHandle, expanded: bool) -> Result<bool,
 #[tauri::command]
 fn companion_set_position(x: i32, y: i32) -> Result<companion_overlay::CompanionPosition, String> {
     companion_overlay::save_companion_pos(&alpha_home(), x, y)
+}
+
+#[tauri::command]
+async fn github_status() -> github_integration::GitHubAuthStatus {
+    github_integration::github_status_impl().await
+}
+
+#[tauri::command]
+fn github_list_repos(
+    query: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<github_integration::GitHubRepo>, String> {
+    github_integration::github_list_repos_impl(query.as_deref(), limit.unwrap_or(20))
+}
+
+#[tauri::command]
+fn github_list_branches(repo: String) -> Result<Value, String> {
+    github_integration::github_list_branches_impl(&repo)
+}
+
+#[tauri::command]
+fn github_list_commits(repo: String, limit: Option<usize>) -> Result<Value, String> {
+    github_integration::github_list_commits_impl(&repo, limit.unwrap_or(10))
+}
+
+#[tauri::command]
+fn github_list_issues(
+    repo: String,
+    state: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    github_integration::github_list_issues_impl(
+        &repo,
+        state.as_deref().unwrap_or("open"),
+        limit.unwrap_or(15),
+    )
+}
+
+#[tauri::command]
+fn github_list_prs(
+    repo: String,
+    state: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    github_integration::github_list_prs_impl(
+        &repo,
+        state.as_deref().unwrap_or("open"),
+        limit.unwrap_or(15),
+    )
+}
+
+#[tauri::command]
+fn github_get_repo_tree(repo: String, path: Option<String>) -> Result<Value, String> {
+    github_integration::github_get_repo_tree_impl(&repo, path.as_deref())
+}
+
+#[tauri::command]
+fn github_clone_repo(repo: String, dest_dir: String) -> Result<Value, String> {
+    github_integration::github_clone_repo_impl(&repo, &dest_dir)
+}
+
+#[tauri::command]
+fn github_create_pr(
+    repo_dir: String,
+    title: String,
+    body: String,
+    base: Option<String>,
+    confirmed: bool,
+) -> Result<Value, String> {
+    github_integration::github_create_pr_impl(&repo_dir, &title, &body, base.as_deref(), confirmed)
+}
+
+fn cw_store() -> conversation_workspace::ConversationWorkspaceStore {
+    conversation_workspace::ConversationWorkspaceStore::with_root(
+        conversation_workspace::ConversationWorkspaceStore::default_root(&alpha_home()),
+    )
+}
+
+#[tauri::command]
+fn cw_ensure_workspace(
+    conversation_id: String,
+    title: String,
+    linked_workspace_path: Option<String>,
+) -> Result<conversation_workspace::ConversationWorkspaceMeta, String> {
+    cw_store().ensure_workspace(&conversation_id, &title, linked_workspace_path.as_deref())
+}
+
+#[tauri::command]
+fn cw_get_workspace(
+    conversation_id: String,
+) -> Result<Option<conversation_workspace::ConversationWorkspaceMeta>, String> {
+    cw_store().get_workspace(&conversation_id)
+}
+
+#[tauri::command]
+fn cw_list_workspaces() -> Vec<conversation_workspace::ConversationWorkspaceMeta> {
+    cw_store().list_workspaces()
+}
+
+#[tauri::command]
+fn cw_rename_workspace(
+    conversation_id: String,
+    new_title: String,
+) -> Result<conversation_workspace::ConversationWorkspaceMeta, String> {
+    cw_store().rename_workspace(&conversation_id, &new_title)
+}
+
+#[tauri::command]
+fn cw_link_project(
+    conversation_id: String,
+    project_path: Option<String>,
+) -> Result<conversation_workspace::ConversationWorkspaceMeta, String> {
+    cw_store().link_project(&conversation_id, project_path.as_deref())
+}
+
+#[tauri::command]
+fn cw_delete_workspace(conversation_id: String, delete_folder: bool) -> Result<bool, String> {
+    cw_store().delete_workspace(&conversation_id, delete_folder)
+}
+
+#[tauri::command]
+fn cw_get_memory(
+    conversation_id: String,
+) -> Result<conversation_workspace::ConversationMemory, String> {
+    cw_store().get_memory(&conversation_id)
+}
+
+#[tauri::command]
+fn cw_update_memory(
+    conversation_id: String,
+    patch: conversation_workspace::ConversationMemoryPatch,
+) -> Result<conversation_workspace::ConversationMemory, String> {
+    cw_store().update_memory(&conversation_id, patch)
+}
+
+#[tauri::command]
+fn cw_clear_memory(
+    conversation_id: String,
+) -> Result<conversation_workspace::ConversationMemory, String> {
+    cw_store().clear_memory(&conversation_id)
+}
+
+#[tauri::command]
+fn cw_get_file_changes(
+    conversation_id: String,
+) -> Result<Vec<conversation_workspace::ConversationFileChange>, String> {
+    cw_store().get_file_changes(&conversation_id)
+}
+
+#[tauri::command]
+fn cw_record_file_change(
+    conversation_id: String,
+    path: String,
+    status: String,
+    summary: Option<String>,
+) -> Result<Vec<conversation_workspace::ConversationFileChange>, String> {
+    cw_store().record_file_change(&conversation_id, &path, &status, summary.as_deref(), None, None)
+}
+
+#[tauri::command]
+fn cw_clear_file_changes(conversation_id: String) -> Result<(), String> {
+    cw_store().clear_file_changes(&conversation_id)
+}
+
+#[tauri::command]
+fn cw_list_files(
+    conversation_id: String,
+    subdir: Option<String>,
+) -> Result<Vec<conversation_workspace::WorkspaceFileEntry>, String> {
+    cw_store().list_files(&conversation_id, subdir.as_deref())
+}
+
+#[tauri::command]
+fn cw_read_file(conversation_id: String, rel_path: String) -> Result<String, String> {
+    cw_store().read_file(&conversation_id, &rel_path)
+}
+
+#[tauri::command]
+fn cw_write_file(
+    conversation_id: String,
+    rel_path: String,
+    content: String,
+) -> Result<conversation_workspace::ConversationFileChange, String> {
+    cw_store().write_file(&conversation_id, &rel_path, &content)
+}
+
+#[tauri::command]
+fn cw_delete_file(conversation_id: String, rel_path: String) -> Result<(), String> {
+    cw_store().delete_file(&conversation_id, &rel_path)
+}
+
+#[tauri::command]
+fn cw_diff_file(conversation_id: String, rel_path: String) -> Result<String, String> {
+    cw_store().diff_file(&conversation_id, &rel_path)
+}
+
+#[tauri::command]
+fn github_oauth_launch_browser() -> Result<String, String> {
+    github_integration::github_oauth_launch_browser_impl()
+}
+
+#[tauri::command]
+async fn github_oauth_start_device(client_id: Option<String>) -> Result<Value, String> {
+    github_integration::github_oauth_start_device_impl(client_id.as_deref()).await
+}
+
+#[tauri::command]
+async fn github_oauth_poll_device(client_id: String, device_code: String) -> Result<Value, String> {
+    github_integration::github_oauth_poll_device_impl(&client_id, &device_code).await
+}
+
+#[tauri::command]
+fn github_disconnect() -> Result<String, String> {
+    github_integration::github_disconnect_impl()
+}
+
+#[tauri::command]
+fn github_create_repo(
+    name: String,
+    description: Option<String>,
+    is_private: bool,
+    init_readme: bool,
+    gitignore_template: Option<String>,
+    license_template: Option<String>,
+) -> Result<Value, String> {
+    github_integration::github_create_repo_impl(
+        &name,
+        description.as_deref(),
+        is_private,
+        init_readme,
+        gitignore_template.as_deref(),
+        license_template.as_deref(),
+    )
+}
+
+#[tauri::command]
+fn github_publish_local_repo(
+    local_path: String,
+    name: String,
+    description: Option<String>,
+    is_private: bool,
+) -> Result<Value, String> {
+    github_integration::github_publish_local_repo_impl(
+        &local_path,
+        &name,
+        description.as_deref(),
+        is_private,
+    )
+}
+
+#[tauri::command]
+fn github_pr_files(repo: String, pr_number: u32) -> Result<Value, String> {
+    github_integration::github_pr_files_impl(&repo, pr_number)
+}
+
+#[tauri::command]
+fn github_merge_pr(
+    repo: String,
+    pr_number: u32,
+    method: String,
+    confirmed: bool,
+) -> Result<Value, String> {
+    github_integration::github_merge_pr_impl(&repo, pr_number, &method, confirmed)
+}
+
+#[tauri::command]
+fn github_create_issue(
+    repo: String,
+    title: String,
+    body: String,
+    labels: Vec<String>,
+) -> Result<Value, String> {
+    github_integration::github_create_issue_impl(&repo, &title, &body, &labels)
+}
+
+#[tauri::command]
+fn github_edit_issue(
+    repo: String,
+    number: u32,
+    title: Option<String>,
+    body: Option<String>,
+    add_labels: Vec<String>,
+    assignees: Vec<String>,
+) -> Result<Value, String> {
+    github_integration::github_edit_issue_impl(
+        &repo,
+        number,
+        title.as_deref(),
+        body.as_deref(),
+        &add_labels,
+        &assignees,
+    )
+}
+
+#[tauri::command]
+fn github_set_issue_state(repo: String, number: u32, closed: bool) -> Result<Value, String> {
+    github_integration::github_set_issue_state_impl(&repo, number, closed)
+}
+
+#[tauri::command]
+fn git_ws_status(path: String) -> Result<git_workspace::GitRepoStatus, String> {
+    git_workspace::git_status_detailed_impl(&path)
+}
+
+#[tauri::command]
+fn git_ws_init(path: String) -> Result<String, String> {
+    git_workspace::git_init_repo_impl(&path)
+}
+
+#[tauri::command]
+fn git_ws_stage(path: String, files: Vec<String>, unstage: bool) -> Result<(), String> {
+    git_workspace::git_stage_impl(&path, &files, unstage)
+}
+
+#[tauri::command]
+fn git_ws_discard_file(path: String, file: String, confirmed: bool) -> Result<(), String> {
+    git_workspace::git_discard_file_impl(&path, &file, confirmed)
+}
+
+#[tauri::command]
+fn git_ws_commit(path: String, message: String) -> Result<String, String> {
+    git_workspace::git_commit_impl(&path, &message)
+}
+
+#[tauri::command]
+fn git_ws_remote_op(path: String, op: String) -> Result<String, String> {
+    git_workspace::git_remote_op_impl(&path, &op)
+}
+
+#[tauri::command]
+fn git_ws_diff(path: String, file: Option<String>, staged: bool) -> Result<String, String> {
+    git_workspace::git_diff_detailed_impl(&path, file.as_deref(), staged)
+}
+
+#[tauri::command]
+fn git_ws_commits(path: String, limit: Option<usize>) -> Result<Vec<git_workspace::GitCommitItem>, String> {
+    git_workspace::git_list_commits_local_impl(&path, limit.unwrap_or(20))
+}
+
+#[tauri::command]
+fn git_ws_branches(path: String) -> Result<Vec<git_workspace::GitBranchInfo>, String> {
+    git_workspace::git_list_branches_full_impl(&path)
+}
+
+#[tauri::command]
+fn git_ws_create_branch(path: String, name: String, checkout: bool) -> Result<String, String> {
+    git_workspace::git_create_branch_impl(&path, &name, checkout)
+}
+
+#[tauri::command]
+fn git_ws_switch_branch(path: String, name: String) -> Result<String, String> {
+    git_workspace::git_switch_branch_impl(&path, &name)
+}
+
+#[tauri::command]
+fn git_ws_rename_branch(path: String, old_name: String, new_name: String) -> Result<(), String> {
+    git_workspace::git_rename_branch_impl(&path, &old_name, &new_name)
+}
+
+#[tauri::command]
+fn git_ws_delete_branch(path: String, name: String, confirmed: bool) -> Result<(), String> {
+    git_workspace::git_delete_branch_impl(&path, &name, confirmed)
+}
+
+#[tauri::command]
+fn git_ws_merge_branch(path: String, source: String) -> Result<String, String> {
+    git_workspace::git_merge_branch_impl(&path, &source)
+}
+
+#[tauri::command]
+fn git_ws_branch_diff(path: String, base: String, compare: String) -> Result<String, String> {
+    git_workspace::git_branch_diff_impl(&path, &base, &compare)
+}
+
+#[tauri::command]
+fn github_prepare_context(repo: String) -> Result<Value, String> {
+    github_integration::github_prepare_context_impl(&repo)
+}
+
+#[tauri::command]
+fn vision2_get_context(
+    state: tauri::State<'_, AppState>,
+) -> vision_orchestrator::DesktopContext {
+    state.vision_orchestrator.snapshot_context()
+}
+
+#[tauri::command]
+fn vision2_get_ring_history(
+    state: tauri::State<'_, AppState>,
+) -> Vec<vision_orchestrator::ObservationSummary> {
+    state.vision_orchestrator.ring_history()
+}
+
+// CRITICAL (Windows WebView2 stability): `vision2_start_perception`, `vision2_toggle_hud`,
+// `vision2_set_hud_visible`, and `vision2_stop_all` MUST be `async fn` so Tauri executes
+// `WebviewWindowBuilder::build()` and capture thread teardown OFF the main Windows UI thread,
+// eliminating WebView2 message-loop deadlocks (`Application Hang` Id 1002) and aborts (`0xc0000409`).
+#[tauri::command]
+async fn vision2_start_perception(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<bool, String> {
+    let started = state
+        .vision_orchestrator
+        .start_continuous_perception(app.clone(), Arc::clone(&state.vision.runtime));
+    if let Err(e) = vision_orchestrator::set_vision_hud_visible(&app, true) {
+        log_event("WARN", &format!("Vision HUD overlay unavailable: {e}"));
+    }
+    Ok(started)
+}
+
+#[tauri::command]
+async fn vision2_stop_perception(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let orch = Arc::clone(&state.vision_orchestrator);
+    let _ = tokio::task::spawn_blocking(move || orch.stop_continuous_perception()).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn vision2_execute_verified(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    tool_name: String,
+    arguments: Value,
+    cwd: Option<String>,
+) -> Result<Value, String> {
+    state
+        .vision_orchestrator
+        .execute_verified_action(
+            Some(&app),
+            &state.vision.runtime,
+            &tool_name,
+            &arguments,
+            cwd.as_deref(),
+        )
+        .await
+}
+
+#[tauri::command]
+fn vision2_validate_model(model_id: String, declared_vision: bool) -> Result<(), String> {
+    vision_orchestrator::validate_vision_capability(&model_id, declared_vision)
+}
+
+#[tauri::command]
+async fn vision2_toggle_hud(app: tauri::AppHandle) -> Result<bool, String> {
+    vision_orchestrator::toggle_vision_hud_window(&app)
+}
+
+#[tauri::command]
+fn vision2_get_messages(
+    state: tauri::State<'_, AppState>,
+    session_id: Option<String>,
+) -> Vec<vision_orchestrator::VisionMemoryMessage> {
+    state
+        .vision_orchestrator
+        .memory
+        .get_messages(session_id.as_deref())
+}
+
+#[tauri::command]
+fn vision2_new_session(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> String {
+    state.vision_orchestrator.new_session(Some(&app))
+}
+
+#[tauri::command]
+fn vision2_get_tasks(
+    state: tauri::State<'_, AppState>,
+) -> Vec<vision_orchestrator::VisionTaskRecord> {
+    state.vision_orchestrator.memory.list_tasks()
+}
+
+#[tauri::command]
+fn vision2_cancel_active(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> bool {
+    state.vision_orchestrator.cancel_active(Some(&app))
+}
+
+#[tauri::command]
+fn vision2_get_capture_stats(
+    state: tauri::State<'_, AppState>,
+) -> alpha_vision::dxgi_capture::CapturePipelineSnapshot {
+    state.vision_orchestrator.capture_stats()
+}
+
+#[tauri::command]
+fn vision2_set_resource_profile(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+    profile: String,
+) -> alpha_vision::dxgi_capture::CapturePipelineSnapshot {
+    let parsed = alpha_vision::adaptive_capture::ResourceProfile::from_str_lossy(&profile);
+    state.vision_orchestrator.capture_pipeline.set_resource_profile(parsed);
+    get_jarvis_manager(&state).set_resource_profile(parsed.as_str().to_string(), Some(&app));
+    state.vision_orchestrator.capture_stats()
+}
+
+#[tauri::command]
+fn vision2_get_resource_profile(
+    state: tauri::State<'_, AppState>,
+) -> String {
+    state
+        .vision_orchestrator
+        .capture_pipeline
+        .resource_profile()
+        .as_str()
+        .to_string()
+}
+
+#[tauri::command]
+fn vision2_list_providers() -> Vec<vision_cli_runner::VisionProviderOption> {
+    let entries = registry_with_prefs();
+    vision_cli_runner::list_vision_providers(&entries)
+}
+
+#[tauri::command]
+async fn vision2_discover_cli_models(
+    runtime_id: String,
+) -> vision_cli_runner::CliModelDiscoveryReply {
+    vision_cli_runner::discover_cli_models(&runtime_id).await
+}
+
+#[tauri::command]
+async fn vision2_set_hud_visible(app: tauri::AppHandle, visible: bool) -> Result<bool, String> {
+    vision_orchestrator::set_vision_hud_visible(&app, visible)
+}
+
+#[tauri::command]
+fn vision2_set_hud_pill_rect(x: f64, y: f64, width: f64, height: f64) {
+    vision_orchestrator::set_vision_hud_pill_rect(x, y, width, height);
+}
+
+#[tauri::command]
+async fn vision2_stop_all(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<bool, String> {
+    if let Ok(guard) = state.voice.lock() {
+        if let Some(vm) = guard.as_ref() {
+            vm.stop_mic(Some(app.clone()));
+            vm.stop_speaking();
+        }
+    }
+    let orch = Arc::clone(&state.vision_orchestrator);
+    let _ = tokio::task::spawn_blocking(move || orch.stop_continuous_perception()).await;
+    let cancelled = state.vision_orchestrator.cancel_active(Some(&app));
+    let _ = get_jarvis_manager(&state).interrupt("Vision stopped", Some(&app));
+    let _ = vision_orchestrator::set_vision_hud_visible(&app, false);
+    let _ = app.emit("alpha://companion-cursor", json!({ "kind": "idle", "label": "" }));
+    Ok(cancelled)
 }
 
 pub fn run() {
@@ -6317,6 +7051,8 @@ pub fn run() {
             voice_list_devices,
             voice_list_voices,
             voice_start_recording,
+            start_mic,
+            stop_mic,
             voice_stop_recording,
             voice_cancel_recording,
             voice_process_transcript,
@@ -6418,6 +7154,7 @@ pub fn run() {
             parity_commands::daemon_refresh_models,
             parity_commands::daemon_set_model,
             parity_commands::daemon_set_route,
+            parity_commands::list_cli_runtimes,
             parity_commands::get_cli_integrations_status,
             parity_commands::daemon_cycle_model,
             parity_commands::daemon_set_reasoning_effort,
@@ -6486,8 +7223,85 @@ pub fn run() {
             companion_toggle,
             companion_show,
             companion_hide,
+            companion_open_vision,
             companion_set_expanded,
             companion_set_position,
+            github_status,
+            github_list_repos,
+            github_list_branches,
+            github_list_commits,
+            github_list_issues,
+            github_list_prs,
+            github_get_repo_tree,
+            github_clone_repo,
+            github_create_pr,
+            github_prepare_context,
+            cw_ensure_workspace,
+            cw_get_workspace,
+            cw_list_workspaces,
+            cw_rename_workspace,
+            cw_link_project,
+            cw_delete_workspace,
+            cw_get_memory,
+            cw_update_memory,
+            cw_clear_memory,
+            cw_get_file_changes,
+            cw_record_file_change,
+            cw_clear_file_changes,
+            cw_list_files,
+            cw_read_file,
+            cw_write_file,
+            cw_delete_file,
+            cw_diff_file,
+            github_oauth_launch_browser,
+            github_oauth_start_device,
+            github_oauth_poll_device,
+            github_disconnect,
+            github_create_repo,
+            github_publish_local_repo,
+            github_pr_files,
+            github_merge_pr,
+            github_create_issue,
+            github_edit_issue,
+            github_set_issue_state,
+            git_ws_status,
+            git_ws_init,
+            git_ws_stage,
+            git_ws_discard_file,
+            git_ws_commit,
+            git_ws_remote_op,
+            git_ws_diff,
+            git_ws_commits,
+            git_ws_branches,
+            git_ws_create_branch,
+            git_ws_switch_branch,
+            git_ws_rename_branch,
+            git_ws_delete_branch,
+            git_ws_merge_branch,
+            git_ws_branch_diff,
+            resolve_workspace_abs_path,
+            open_file_in_os,
+            reveal_file_in_explorer,
+            open_parent_in_explorer,
+            vision2_get_context,
+            vision2_get_ring_history,
+            vision2_start_perception,
+            vision2_stop_perception,
+            vision2_execute_verified,
+            vision2_validate_model,
+            vision2_toggle_hud,
+            vision2_get_messages,
+            vision2_new_session,
+            vision2_get_tasks,
+            vision2_cancel_active,
+            vision2_get_capture_stats,
+            vision2_set_resource_profile,
+            vision2_get_resource_profile,
+            vision2_list_providers,
+            vision2_discover_cli_models,
+            vision2_set_hud_visible,
+            vision2_set_hud_pill_rect,
+            vision2_stop_all,
         ])
         .build(tauri::generate_context!())
         .expect("error while building ALPHA CODE Desktop");
@@ -6496,6 +7310,11 @@ pub fn run() {
         if matches!(event, tauri::RunEvent::Exit) {
             log_event("INFO", "Shutting down execution harness, daemon client, and managed child processes");
             let state = handle.state::<AppState>();
+            state.vision_orchestrator.stop_continuous_perception();
+            let _ = state.vision_orchestrator.cancel_active(None);
+            let _ = get_jarvis_manager(&state).interrupt("App exit", None);
+            // Do NOT call WebviewWindow hide/destroy during RunEvent::Exit (triggers tao 0xc0000409 on Windows).
+            vision_orchestrator::stop_hud_hit_test();
             state
                 .vision
                 .hotkey_stop
@@ -6732,6 +7551,44 @@ mod tests {
         assert!(formatted.contains("notes.txt"));
         assert!(validate_attachment_path(&bad_env.display().to_string()).is_err());
         assert!(validate_attachment_path(&dir.join("missing.txt").display().to_string()).is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn resolve_authorized_file_path_handles_spaces_and_blocks_sensitive_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "alpha-explorer-path test-{}",
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let spaced = dir.join("my notes file.txt");
+        let env_file = dir.join(".env");
+        let canary = dir.join("protected-canary.txt");
+        fs::write(&spaced, "ok").unwrap();
+        fs::write(&env_file, "SECRET=1").unwrap();
+        fs::write(&canary, "deny").unwrap();
+
+        let resolved = resolve_authorized_file_path(None, &spaced.display().to_string()).unwrap();
+        assert!(resolved.to_string_lossy().ends_with("my notes file.txt"));
+        assert!(!resolved.to_string_lossy().starts_with(r"\\?\"));
+
+        // Verify file:/// URI decoding with spaces and forward slashes (as emitted by Antigravity ACP).
+        let file_uri = format!(
+            "file:///{}",
+            spaced.to_string_lossy().replace('\\', "/").replace(' ', "%20")
+        );
+        let uri_resolved = resolve_authorized_file_path(None, &file_uri).unwrap();
+        assert_eq!(uri_resolved, resolved);
+
+        // Verify directory resolution succeeds for Open in Explorer.
+        assert!(resolve_authorized_file_path(None, &dir.display().to_string()).unwrap().is_dir());
+
+        // Security boundary checks stay strict.
+        assert!(resolve_authorized_file_path(None, &env_file.display().to_string()).is_err());
+        assert!(resolve_authorized_file_path(None, &canary.display().to_string()).is_err());
+        assert!(resolve_authorized_file_path(None, r"..\..\Windows\System32\cmd.exe").is_err());
+        assert!(resolve_authorized_file_path(None, &dir.join("missing.txt").display().to_string()).is_err());
+
         let _ = fs::remove_dir_all(dir);
     }
 }
