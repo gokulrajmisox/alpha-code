@@ -6021,6 +6021,7 @@ async fn voice_process_transcript(
     if cleaned.is_empty() {
         return Err("Transcript is empty.".to_string());
     }
+    voice_engine::emit_caption(&app, "user", &cleaned, true);
     let intent = voice_intent::classify_voice_intent(&cleaned);
     let want_speak = speak_reply.unwrap_or(false);
 
@@ -6064,6 +6065,57 @@ async fn voice_process_transcript(
                 routed_to: "vision_safety".to_string(),
                 message: "Paused desktop automation — you have control.".to_string(),
                 spoken_feedback: Some("Paused. You have control.".to_string()),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "save_memory" => {
+            let saved = state
+                .vision_orchestrator
+                .memory
+                .maybe_capture_explicit_memory(&cleaned);
+            let msg = if let Some(item) = saved {
+                let _ = app.emit(
+                    "alpha://vision2-event",
+                    json!({
+                        "session_id": state.vision_orchestrator.active_session_id(),
+                        "task_id": "",
+                        "timestamp_ms": Utc::now().timestamp_millis(),
+                        "event_type": "vision.memory.updated",
+                        "payload": { "item_id": item.id }
+                    }),
+                );
+                format!("Remembered: {}", item.content)
+            } else {
+                "Could not extract a memory note from that phrase.".to_string()
+            };
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "vision_memory".to_string(),
+                message: msg.clone(),
+                spoken_feedback: Some(msg),
+                navigate_to: None,
+                prompt_to_dispatch: None,
+                vision_mode: None,
+                cancelled_executions: 0,
+            }
+        }
+        "scroll_down" | "scroll_up" => {
+            let delta = if intent.action == "scroll_down" { -4 } else { 4 };
+            #[cfg(target_os = "windows")]
+            let _ = alpha_sys::windows::desktop::send_mouse_scroll(0, delta);
+            #[cfg(not(target_os = "windows"))]
+            let _ = delta;
+            let dir = if intent.action == "scroll_down" { "down" } else { "up" };
+            VoiceCommandOutcome {
+                intent,
+                handled: true,
+                routed_to: "desktop_scroll".to_string(),
+                message: format!("Scrolled {dir}."),
+                spoken_feedback: Some(format!("Scrolled {dir}.")),
                 navigate_to: None,
                 prompt_to_dispatch: None,
                 vision_mode: None,
@@ -6866,6 +6918,49 @@ fn vision2_set_hud_pill_rect(x: f64, y: f64, width: f64, height: f64) {
 }
 
 #[tauri::command]
+fn vision2_list_memory(
+    state: tauri::State<'_, AppState>,
+    query: Option<String>,
+    category: Option<String>,
+) -> Vec<vision_orchestrator::VisionMemoryItem> {
+    state
+        .vision_orchestrator
+        .memory
+        .list_items(query.as_deref(), category.as_deref())
+}
+
+#[tauri::command]
+fn vision2_add_memory(
+    state: tauri::State<'_, AppState>,
+    category: String,
+    content: String,
+    pinned: Option<bool>,
+) -> Result<vision_orchestrator::VisionMemoryItem, String> {
+    state
+        .vision_orchestrator
+        .memory
+        .add_item(&category, &content, pinned.unwrap_or(false), "user")
+}
+
+#[tauri::command]
+fn vision2_toggle_memory_pin(
+    state: tauri::State<'_, AppState>,
+    item_id: String,
+) -> Option<vision_orchestrator::VisionMemoryItem> {
+    state.vision_orchestrator.memory.toggle_pin(&item_id)
+}
+
+#[tauri::command]
+fn vision2_delete_memory(state: tauri::State<'_, AppState>, item_id: String) -> bool {
+    state.vision_orchestrator.memory.delete_item(&item_id)
+}
+
+#[tauri::command]
+fn vision2_clear_memory(state: tauri::State<'_, AppState>) -> usize {
+    state.vision_orchestrator.memory.clear_items()
+}
+
+#[tauri::command]
 async fn vision2_stop_all(app: tauri::AppHandle, state: tauri::State<'_, AppState>) -> Result<bool, String> {
     if let Ok(guard) = state.voice.lock() {
         if let Some(vm) = guard.as_ref() {
@@ -7301,6 +7396,11 @@ pub fn run() {
             vision2_discover_cli_models,
             vision2_set_hud_visible,
             vision2_set_hud_pill_rect,
+            vision2_list_memory,
+            vision2_add_memory,
+            vision2_toggle_memory_pin,
+            vision2_delete_memory,
+            vision2_clear_memory,
             vision2_stop_all,
         ])
         .build(tauri::generate_context!())

@@ -192,17 +192,53 @@ export function KipCharacter({
         />
       )}
 
-      {/* Subtle orbiting signal ring while thinking / executing */}
-      {(mood === "thinking" || mood === "executing") && !reduced && (
+      {/* Pulsing halo + orbiting signal ring + floating thought dots while thinking / executing */}
+      {(mood === "thinking" || mood === "executing" || mood === "moving") && !reduced && (
+        <>
+          <motion.span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0.5 rounded-full bg-[#3D4FE0]/10"
+            animate={{ scale: [0.96, 1.08, 0.96], opacity: [0.35, 0.75, 0.35] }}
+            transition={{ duration: 1.6, repeat: Infinity, ease: "easeInOut" }}
+          />
+          <motion.span
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-1.5 rounded-full border-[1.5px] border-dashed border-[#3D4FE0]/75"
+            animate={{ rotate: 360 }}
+            transition={{
+              duration: mood === "executing" ? 2.0 : 3.6,
+              repeat: Infinity,
+              ease: "linear",
+            }}
+          />
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute -right-1 -top-1 flex items-center gap-1 rounded-full border border-[#3D4FE0]/30 bg-[#F5F5F3] px-1.5 py-1 shadow-sm"
+          >
+            {[0, 1, 2].map((i) => (
+              <motion.span
+                key={i}
+                className="h-1.5 w-1.5 rounded-full bg-[#3D4FE0]"
+                animate={{ y: [0, -3, 0], opacity: [0.4, 1, 0.4] }}
+                transition={{
+                  duration: 0.75,
+                  repeat: Infinity,
+                  delay: i * 0.14,
+                  ease: "easeInOut",
+                }}
+              />
+            ))}
+          </span>
+        </>
+      )}
+
+      {/* Speaking acoustic pulse ring */}
+      {mood === "speaking" && !reduced && (
         <motion.span
           aria-hidden="true"
-          className="pointer-events-none absolute inset-1.5 rounded-full border border-dashed border-[#3D4FE0]/65"
-          animate={{ rotate: 360 }}
-          transition={{
-            duration: mood === "executing" ? 2.2 : 4.5,
-            repeat: Infinity,
-            ease: "linear",
-          }}
+          className="pointer-events-none absolute inset-1 rounded-full border-[1.5px] border-[#3D4FE0]/70"
+          animate={{ scale: [1, 1.12, 1], opacity: [0.6, 0.25, 0.6] }}
+          transition={{ duration: 0.9, repeat: Infinity, ease: "easeInOut" }}
         />
       )}
 
@@ -377,13 +413,46 @@ export function KipCharacter({
               </>
             )}
 
-            {/* Subtle tiny mouth / thinking dots */}
-            {mood === "thinking" ? (
+            {/* Subtle tiny mouth / thinking dots / speaking bars */}
+            {mood === "thinking" || mood === "executing" ? (
               <>
-                <circle cx="38" cy="55" r="1.4" fill="#626262" />
-                <circle cx="44" cy="55" r="1.4" fill="#3D4FE0" />
-                <circle cx="50" cy="55" r="1.4" fill="#626262" />
+                <motion.circle
+                  cx="38"
+                  cy="55"
+                  r="1.6"
+                  fill="#3D4FE0"
+                  animate={reduced ? undefined : { cy: [55, 52.8, 55], opacity: [0.45, 1, 0.45] }}
+                  transition={{ duration: 0.8, repeat: Infinity, delay: 0 }}
+                />
+                <motion.circle
+                  cx="44"
+                  cy="55"
+                  r="1.6"
+                  fill="#3D4FE0"
+                  animate={reduced ? undefined : { cy: [55, 52.8, 55], opacity: [0.45, 1, 0.45] }}
+                  transition={{ duration: 0.8, repeat: Infinity, delay: 0.16 }}
+                />
+                <motion.circle
+                  cx="50"
+                  cy="55"
+                  r="1.6"
+                  fill="#3D4FE0"
+                  animate={reduced ? undefined : { cy: [55, 52.8, 55], opacity: [0.45, 1, 0.45] }}
+                  transition={{ duration: 0.8, repeat: Infinity, delay: 0.32 }}
+                />
               </>
+            ) : mood === "speaking" ? (
+              <motion.rect
+                x="39"
+                y="53"
+                width="10"
+                height="4"
+                rx="2"
+                fill="#3D4FE0"
+                animate={reduced ? undefined : { scaleY: [0.5, 1.35, 0.7, 1.2, 0.5] }}
+                style={{ originX: "44px", originY: "55px" }}
+                transition={{ duration: 0.48, repeat: Infinity, ease: "easeInOut" }}
+              />
             ) : mood === "listening" ? (
               <rect
                 x="40"

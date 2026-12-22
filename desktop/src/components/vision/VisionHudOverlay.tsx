@@ -65,6 +65,10 @@ export function VisionHudOverlay() {
 
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const micActiveRef = useRef(micActive);
+  micActiveRef.current = micActive;
+  const overlayOwnedMicRef = useRef(false);
+  const [speaking, setSpeaking] = useState(false);
   const lastSpokenRef = useRef<string>("");
   const fadeTimerRef = useRef<number | null>(null);
 
@@ -74,7 +78,8 @@ export function VisionHudOverlay() {
     setLiveCaptions((prev) => {
       const next = [...prev];
       const last = next[next.length - 1];
-      if (last && last.speaker === speaker && !last.isFinal) {
+      if (last && last.speaker === speaker && (!last.isFinal || last.text === clean)) {
+        if (last.text === clean && last.isFinal === isFinal) return prev;
         next[next.length - 1] = {
           id: last.id,
           speaker,
@@ -83,7 +88,7 @@ export function VisionHudOverlay() {
         };
       } else {
         next.push({
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          id: `${speaker}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           speaker,
           text: clean,
           isFinal,
@@ -95,9 +100,11 @@ export function VisionHudOverlay() {
       window.clearTimeout(fadeTimerRef.current);
     }
     fadeTimerRef.current = window.setTimeout(() => {
-      setLiveCaptions([]);
+      if (!micActiveRef.current) {
+        setLiveCaptions([]);
+      }
       fadeTimerRef.current = null;
-    }, 4000);
+    }, 7000);
   }, []);
 
   const narrate = useCallback(
@@ -126,6 +133,7 @@ export function VisionHudOverlay() {
   const handleToggleMic = async () => {
     if (!isTauriRuntime()) return;
     if (micActive) {
+      overlayOwnedMicRef.current = false;
       setMicActive(false);
       setMicLevel(0);
       await alphaIpc.stopMic().catch(() => {});
@@ -133,9 +141,11 @@ export function VisionHudOverlay() {
     }
     setMicError(null);
     try {
+      overlayOwnedMicRef.current = true;
       await alphaIpc.startMic();
       setMicActive(true);
     } catch (err) {
+      overlayOwnedMicRef.current = false;
       setMicActive(false);
       setMicError(String(err));
       pushLiveCaption("agent", `Microphone unavailable: ${String(err)}`, true);
@@ -212,23 +222,58 @@ export function VisionHudOverlay() {
     void listen<VoiceCaptionEvent>("voice://caption", (ev) => {
       if (!active || !ev.payload) return;
       const speaker = ev.payload.speaker === "user" ? "user" : "agent";
-      pushLiveCaption(speaker, ev.payload.text, Boolean(ev.payload.is_final));
+      const text = ev.payload.text.trim();
+      if (!text) return;
+      pushLiveCaption(speaker, text, Boolean(ev.payload.is_final));
+      if (speaker === "user" && ev.payload.is_final && overlayOwnedMicRef.current) {
+        setCaption(text);
+        setRawState("THINKING");
+        void alphaIpc
+          .voiceProcessTranscript(text, "act", true)
+          .then((outcome) => {
+            if (!outcome.handled) {
+              return alphaIpc.jarvisSubmitInput({
+                text,
+                input_modality: "voice",
+              });
+            }
+          })
+          .catch(() => {});
+      }
     }).then((fn) => unlisteners.push(fn));
 
-    void listen<VoiceEventPayload & { live_mic?: boolean; stt_notice?: string }>(
+    void listen<
+      VoiceEventPayload & {
+        live_mic?: boolean;
+        speaking?: boolean;
+        completed?: boolean;
+        subtitle_text?: string;
+        stt_notice?: string;
+      }
+    >(
       "alpha://voice-event",
       (ev) => {
         if (!active || !ev.payload) return;
         if (typeof ev.payload.level === "number") {
           setMicLevel(ev.payload.level);
         }
-        if (ev.payload.state === "recording") {
+        if (ev.payload.state === "speaking" || ev.payload.speaking === true) {
+          setSpeaking(true);
+          if (ev.payload.subtitle_text) {
+            setCaption(ev.payload.subtitle_text);
+            pushLiveCaption("agent", ev.payload.subtitle_text, true);
+          }
+        } else if (ev.payload.completed === true || ev.payload.speaking === false) {
+          setSpeaking(false);
+        } else if (ev.payload.state === "recording") {
           setMicActive(true);
           setMicError(null);
         } else if (ev.payload.state === "idle" && ev.payload.live_mic === false) {
+          overlayOwnedMicRef.current = false;
           setMicActive(false);
           setMicLevel(0);
         } else if (ev.payload.state === "error" && ev.payload.error) {
+          overlayOwnedMicRef.current = false;
           setMicActive(false);
           setMicLevel(0);
           setMicError(ev.payload.error);
@@ -260,7 +305,7 @@ export function VisionHudOverlay() {
     };
   }, [narrate, pushLiveCaption]);
 
-  const mood = micActive ? "listening" : stateToMood(rawState);
+  const mood = speaking ? "speaking" : micActive ? "listening" : stateToMood(rawState);
   const label =
     rawState === "IDLE"
       ? "Alpha Vision Active"

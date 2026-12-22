@@ -15,24 +15,33 @@
 //! `#![forbid(unsafe_code)]` preserved throughout.
 
 use crate::mcp_config::{strip_utf8_bom, write_json_atomic};
-use crate::logger::redact_secrets;
+use crate::logger::{log_event, redact_secrets};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 pub const TARGET_SAMPLE_RATE: u32 = 16_000;
 pub const MAX_RECORDING_SECS: usize = 60;
-pub const MAX_PCM_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * MAX_RECORDING_SECS; // ~1.92 MB
+pub const MAX_PCM_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * MAX_RECORDING_SECS;
 pub const MAX_TTS_QUEUE: usize = 8;
+pub const PRE_ROLL_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 250) / 1000;
+pub const SILENCE_TAIL_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 350) / 1000;
+pub const MIN_PARTIAL_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 400) / 1000;
+pub const MIN_FINAL_SAMPLES: usize = TARGET_SAMPLE_RATE as usize;
+pub const MIN_SPEECH_RMS: f32 = 0.012;
+pub const PARTIAL_INTERVAL_MS: u64 = 400;
+pub const SILENCE_HANG_MS: u32 = 500;
+pub const MAX_UTTERANCE_SAMPLES: usize = TARGET_SAMPLE_RATE as usize * 15;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct VoiceSettings {
@@ -222,7 +231,6 @@ impl VadDetector {
     }
 }
 
-/// Pure-Rust linear downmixer/resampler into bounded mono 16 kHz PCM16.
 pub fn resample_to_mono_16k(
     interleaved_f32: &[f32],
     channels: usize,
@@ -233,19 +241,64 @@ pub fn resample_to_mono_16k(
     if frames == 0 || source_rate == 0 {
         return Vec::new();
     }
-    let ratio = (source_rate as f64) / (TARGET_SAMPLE_RATE as f64);
-    let out_len = ((frames as f64) / ratio).ceil().max(1.0) as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = (i as f64) * ratio;
-        let idx = (src_pos.floor() as usize).min(frames - 1);
-        let base = idx * ch;
+    let mut mono_src = Vec::with_capacity(frames);
+    let inv_ch = 1.0f32 / (ch as f32);
+    for f in 0..frames {
+        let base = f * ch;
         let mut sum = 0.0f32;
         for c in 0..ch {
-            sum += interleaved_f32[base + c];
+            let s = interleaved_f32[base + c];
+            if s.is_finite() {
+                sum += s;
+            }
         }
-        let mono = (sum / (ch as f32)).clamp(-1.0, 1.0);
-        out.push((mono * (i16::MAX as f32)) as i16);
+        mono_src.push((sum * inv_ch).clamp(-1.0, 1.0));
+    }
+
+    if source_rate == TARGET_SAMPLE_RATE {
+        return mono_src
+            .into_iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .collect();
+    }
+
+    let ratio = (source_rate as f64) / (TARGET_SAMPLE_RATE as f64);
+    let out_len = ((frames as f64) / ratio).round().max(1.0) as usize;
+    let mut out = Vec::with_capacity(out_len);
+
+    if ratio > 1.0 {
+        for i in 0..out_len {
+            let start_f = (i as f64) * ratio;
+            let end_f = ((i + 1) as f64) * ratio;
+            let start_idx = (start_f.floor() as usize).min(frames - 1);
+            let end_idx = (end_f.ceil() as usize).min(frames).max(start_idx + 1);
+            let mut acc = 0.0f64;
+            let mut weight_sum = 0.0f64;
+            for idx in start_idx..end_idx {
+                let left = (idx as f64).max(start_f);
+                let right = ((idx + 1) as f64).min(end_f);
+                let w = (right - left).max(0.0);
+                if w > 0.0 {
+                    acc += (mono_src[idx] as f64) * w;
+                    weight_sum += w;
+                }
+            }
+            let sample = if weight_sum > 0.0 {
+                (acc / weight_sum) as f32
+            } else {
+                mono_src[start_idx]
+            };
+            out.push((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+    } else {
+        for i in 0..out_len {
+            let src_pos = (i as f64) * ratio;
+            let idx0 = (src_pos.floor() as usize).min(frames - 1);
+            let idx1 = (idx0 + 1).min(frames - 1);
+            let frac = (src_pos - (idx0 as f64)) as f32;
+            let sample = mono_src[idx0] * (1.0 - frac) + mono_src[idx1] * frac;
+            out.push((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
     }
     out
 }
@@ -322,6 +375,10 @@ pub fn find_whisper_binary() -> Option<PathBuf> {
     find_binary_on_path(&["whisper-cli.exe", "whisper-cli", "whisper.exe", "whisper"])
 }
 
+pub fn find_whisper_server_binary() -> Option<PathBuf> {
+    find_binary_on_path(&["whisper-server.exe", "whisper-server"])
+}
+
 pub fn find_piper_binary() -> Option<PathBuf> {
     find_binary_on_path(&["piper.exe", "piper"])
 }
@@ -333,6 +390,174 @@ pub fn find_whisper_model(alpha_home: &Path, model_size: &str) -> Option<PathBuf
         Some(candidate)
     } else {
         None
+    }
+}
+
+pub fn resolve_best_whisper_model(alpha_home: &Path, configured: &str) -> Option<PathBuf> {
+    let pref = configured.trim().to_ascii_lowercase();
+    let order: Vec<&str> = match pref.as_str() {
+        "medium" => vec!["medium", "small", "base", "tiny"],
+        "small" => vec!["small", "base", "tiny"],
+        "base" => vec!["small", "base", "tiny"],
+        "tiny" => vec!["small", "base", "tiny"],
+        "" => vec!["small", "base", "tiny"],
+        _ => vec![pref.as_str(), "small", "base", "tiny"],
+    };
+    for size in order {
+        if let Some(p) = find_whisper_model(alpha_home, size) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn sanitize_whisper_transcript(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .replace("[BLANK_AUDIO]", "")
+        .replace("(BLANK_AUDIO)", "")
+        .replace("[Silence]", "")
+        .replace("(silence)", "")
+        .replace("[Music]", "")
+        .replace("(music)", "")
+        .replace("[Applause]", "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().all(|c| c.is_ascii_punctuation() || c.is_whitespace())
+    {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+struct SttJob {
+    samples: Vec<i16>,
+    is_final: bool,
+    enqueued_at: Instant,
+}
+
+struct LatestSttSlot {
+    state: Mutex<(Option<SttJob>, bool)>,
+    cv: Condvar,
+}
+
+impl LatestSttSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new((None, false)),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn push(&self, job: SttJob) {
+        if let Ok(mut g) = self.state.lock() {
+            if let Some(ref existing) = g.0 {
+                if existing.is_final && !job.is_final {
+                    return;
+                }
+            }
+            g.0 = Some(job);
+            self.cv.notify_one();
+        }
+    }
+
+    fn take_blocking(&self, timeout: Duration) -> Option<SttJob> {
+        let Ok(mut g) = self.state.lock() else {
+            return None;
+        };
+        if g.0.is_none() && !g.1 {
+            let Ok((guard, _)) = self.cv.wait_timeout(g, timeout) else {
+                return None;
+            };
+            g = guard;
+        }
+        g.0.take()
+    }
+
+    fn close(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.1 = true;
+            g.0 = None;
+            self.cv.notify_all();
+        }
+    }
+}
+
+struct WarmWhisperServer {
+    child: Child,
+    endpoint: String,
+    model_name: String,
+}
+
+impl WarmWhisperServer {
+    fn start(model: &Path, settings: &VoiceSettings) -> Result<Self, String> {
+        let Some(bin) = find_whisper_server_binary() else {
+            return Err("whisper-server binary not found on PATH".to_string());
+        };
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("Failed to bind local whisper-server port: {e}"))?;
+        let port = listener
+            .local_addr()
+            .map_err(|e| format!("Failed to read local whisper-server port: {e}"))?
+            .port();
+        drop(listener);
+
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4)
+            .to_string();
+        let mut cmd = Command::new(bin);
+        cmd.args([
+            "-m",
+            &model.display().to_string(),
+            "--host",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "-t",
+            &threads,
+            "--no-timestamps",
+        ]);
+        if settings.input_language != "auto" {
+            let lang = settings.input_language.split('-').next().unwrap_or("en");
+            cmd.args(["-l", lang]);
+        }
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start whisper-server: {e}"))?;
+        let endpoint = format!("http://127.0.0.1:{port}/inference");
+        let model_name = model
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("ggml-model.bin")
+            .to_string();
+        log_event(
+            "INFO",
+            &format!("Warm whisper-server started on 127.0.0.1:{port} with model={model_name}"),
+        );
+        Ok(Self {
+            child,
+            endpoint,
+            model_name,
+        })
+    }
+}
+
+impl Drop for WarmWhisperServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -421,24 +646,127 @@ impl Drop for CaptureHandle {
     }
 }
 
+fn build_multipart_wav_body(
+    wav: &[u8],
+    boundary: &str,
+    settings: &VoiceSettings,
+    include_model: bool,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    if include_model {
+        let model_name = if settings.whisper_model.trim().is_empty() {
+            "whisper-1"
+        } else {
+            settings.whisper_model.trim()
+        };
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{model_name}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"temperature\"\r\n\r\n0.0\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\njson\r\n"
+        )
+        .as_bytes(),
+    );
+    if settings.input_language != "auto" {
+        let lang = settings.input_language.split('-').next().unwrap_or("en");
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\n{lang}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
+
+async fn transcribe_pcm16_http_warm(
+    client: &reqwest::Client,
+    endpoint: &str,
+    samples: &[i16],
+    settings: &VoiceSettings,
+    include_model: bool,
+) -> Result<Option<String>, String> {
+    let wav = encode_pcm16_wav(samples, TARGET_SAMPLE_RATE);
+    let boundary = format!("----AlphaVoice{}", Uuid::new_v4().simple());
+    let body = build_multipart_wav_body(&wav, &boundary, settings, include_model);
+    let resp = client
+        .post(endpoint)
+        .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| format!("Warm STT HTTP error: {e}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!(
+            "Warm STT returned HTTP {}: {}",
+            status.as_u16(),
+            redact_secrets(&text.chars().take(160).collect::<String>())
+        ));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| "Warm STT returned invalid JSON".to_string())?;
+    let raw = parsed.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    Ok(sanitize_whisper_transcript(raw))
+}
+
 fn transcribe_pcm16_whisper_sync(
     alpha_home: &Path,
     samples: &[i16],
     settings: &VoiceSettings,
+    pad_silence_tail: bool,
 ) -> Result<Option<String>, String> {
+    let rms = VadDetector::rms_pcm16(samples);
+    let dur_ms = (samples.len() as u64 * 1000) / (TARGET_SAMPLE_RATE as u64);
+    if rms < MIN_SPEECH_RMS {
+        return Ok(None);
+    }
     let Some(bin) = find_whisper_binary() else {
         return Err(
             "Local whisper-cli binary not found on PATH. Install whisper.cpp or configure local STT."
                 .to_string(),
         );
     };
-    let Some(model) = find_whisper_model(alpha_home, &settings.whisper_model) else {
+    let Some(model) = resolve_best_whisper_model(alpha_home, &settings.whisper_model) else {
         return Err(format!(
             "Whisper model 'ggml-{}.bin' not found in {}\\models\\whisper\\.",
             settings.whisper_model,
             alpha_home.display()
         ));
     };
+
+    let model_name = model
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unknown");
+
+    let mut padded = Vec::with_capacity(
+        samples.len() + if pad_silence_tail { SILENCE_TAIL_SAMPLES } else { 0 },
+    );
+    padded.extend_from_slice(samples);
+    if pad_silence_tail {
+        padded.resize(samples.len() + SILENCE_TAIL_SAMPLES, 0i16);
+    }
 
     struct TempFileGuard(PathBuf);
     impl Drop for TempFileGuard {
@@ -447,9 +775,10 @@ fn transcribe_pcm16_whisper_sync(
         }
     }
 
+    let started = Instant::now();
     let tmp_wav = std::env::temp_dir().join(format!("alpha-voice-{}.wav", Uuid::new_v4().simple()));
     let _cleanup = TempFileGuard(tmp_wav.clone());
-    let wav_bytes = encode_pcm16_wav(samples, TARGET_SAMPLE_RATE);
+    let wav_bytes = encode_pcm16_wav(&padded, TARGET_SAMPLE_RATE);
     {
         let mut f = fs::File::create(&tmp_wav)
             .map_err(|e| format!("Failed to create temporary WAV: {e}"))?;
@@ -457,31 +786,212 @@ fn transcribe_pcm16_whisper_sync(
             .map_err(|e| format!("Failed to write temporary WAV: {e}"))?;
     }
 
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(4)
+        .to_string();
+    let lang = if settings.input_language == "auto" {
+        "auto"
+    } else {
+        settings.input_language.split('-').next().unwrap_or("en")
+    };
+
     let mut cmd = Command::new(bin);
-    cmd.args(["-m", &model.display().to_string(), "-f", &tmp_wav.display().to_string(), "-nt"]);
-    if settings.input_language != "auto" {
-        let lang = settings.input_language.split('-').next().unwrap_or("en");
-        cmd.args(["-l", lang]);
-    }
+    cmd.args([
+        "-m",
+        &model.display().to_string(),
+        "-f",
+        &tmp_wav.display().to_string(),
+        "-nt",
+        "-t",
+        &threads,
+        "-l",
+        lang,
+        "--beam-size",
+        "3",
+        "--temperature",
+        "0.0",
+        "--no-fallback",
+    ]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.output().map_err(|e| format!("whisper-cli failed to start: {e}"))?;
+    let elapsed_ms = started.elapsed().as_millis();
+    let stdout_raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let stderr_raw = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    log_event(
+        "INFO",
+        &format!(
+            "STT whisper-cli model={model_name} dur_ms={dur_ms} rms={rms:.4} latency_ms={elapsed_ms} stdout='{}' stderr='{}'",
+            redact_secrets(&stdout_raw.chars().take(120).collect::<String>()),
+            redact_secrets(&stderr_raw.chars().take(120).collect::<String>())
+        ),
+    );
     if !out.status.success() {
         return Err(format!(
             "whisper-cli exited with {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
+            out.status, stderr_raw
         ));
     }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if text.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(text))
+    Ok(sanitize_whisper_transcript(&stdout_raw))
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_windows_sapi_live_stt(
+    app: AppHandle,
+    gen_ref: Arc<AtomicU64>,
+    my_gen: u64,
+    last_transcript: Arc<Mutex<Option<String>>>,
+    tts_speaking: Arc<AtomicBool>,
+) -> Result<Child, String> {
+    use std::os::windows::process::CommandExt;
+    let script = r#"
+$ErrorActionPreference = 'Stop'
+$cs = @'
+using System;
+using System.Speech.Recognition;
+using System.Threading;
+public static class AlphaSapiLive {
+    public static void Run() {
+        using (var rec = new SpeechRecognitionEngine()) {
+            rec.LoadGrammar(new DictationGrammar());
+            rec.SetInputToDefaultAudioDevice();
+            rec.BabbleTimeout = TimeSpan.Zero;
+            rec.InitialSilenceTimeout = TimeSpan.Zero;
+            rec.EndSilenceTimeout = TimeSpan.FromMilliseconds(450);
+            rec.EndSilenceTimeoutAmbiguous = TimeSpan.FromMilliseconds(600);
+            long lastLevelMs = 0;
+            rec.AudioLevelUpdated += (s, e) => {
+                long now = Environment.TickCount;
+                if (now - lastLevelMs >= 70) {
+                    lastLevelMs = now;
+                    Console.WriteLine("LEVEL:" + e.AudioLevel);
+                    Console.Out.Flush();
+                }
+            };
+            rec.SpeechHypothesized += (s, e) => {
+                if (e.Result != null && !string.IsNullOrWhiteSpace(e.Result.Text)) {
+                    var t = e.Result.Text.Replace("\r", " ").Replace("\n", " ").Trim();
+                    Console.WriteLine("PARTIAL:" + t);
+                    Console.Out.Flush();
+                }
+            };
+            rec.SpeechRecognized += (s, e) => {
+                if (e.Result != null && !string.IsNullOrWhiteSpace(e.Result.Text) && e.Result.Confidence >= 0.22f) {
+                    var t = e.Result.Text.Replace("\r", " ").Replace("\n", " ").Trim();
+                    Console.WriteLine("FINAL:" + t);
+                    Console.Out.Flush();
+                }
+            };
+            rec.RecognizeCompleted += (s, e) => {
+                if (e.Error != null) {
+                    Console.WriteLine("ERR:" + e.Error.Message.Replace("\r", " ").Replace("\n", " "));
+                    Console.Out.Flush();
+                }
+            };
+            rec.RecognizeAsync(RecognizeMode.Multiple);
+            Console.WriteLine("READY");
+            Console.Out.Flush();
+            Thread.Sleep(Timeout.Infinite);
+        }
     }
+}
+'@
+Add-Type -TypeDefinition $cs -ReferencedAssemblies 'System.Speech'
+[AlphaSapiLive]::Run()
+"#;
+    let mut child = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(0x0800_0000)
+        .spawn()
+        .map_err(|e| format!("Windows SAPI live speech failed to start: {e}"))?;
+
+    if let Some(stdout) = child.stdout.take() {
+        let _ = std::thread::Builder::new()
+            .name("alpha-voice-sapi-live-stt".to_string())
+            .spawn(move || {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines().map_while(Result::ok) {
+                    if gen_ref.load(Ordering::SeqCst) != my_gen {
+                        return;
+                    }
+                    let trimmed = line.trim();
+                    if let Some(lvl_str) = trimmed.strip_prefix("LEVEL:") {
+                        if let Ok(raw_lvl) = lvl_str.trim().parse::<f32>() {
+                            let norm = ((raw_lvl / 35.0).clamp(0.0, 1.0)).max(if raw_lvl > 0.0 { 0.08 } else { 0.0 });
+                            let _ = app.emit(
+                                "alpha://voice-event",
+                                serde_json::json!({
+                                    "state": "recording",
+                                    "level": norm,
+                                    "live_mic": true,
+                                }),
+                            );
+                        }
+                    } else if let Some(partial) = trimmed.strip_prefix("PARTIAL:") {
+                        if tts_speaking.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let clean = partial.trim();
+                        if !clean.is_empty() {
+                            emit_caption(&app, "user", clean, false);
+                        }
+                    } else if let Some(final_txt) = trimmed.strip_prefix("FINAL:") {
+                        if tts_speaking.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        let clean = final_txt.trim();
+                        if !clean.is_empty() {
+                            if let Ok(mut lt) = last_transcript.lock() {
+                                *lt = Some(clean.to_string());
+                            }
+                            emit_caption(&app, "user", clean, true);
+                        }
+                    } else if let Some(err_msg) = trimmed.strip_prefix("ERR:") {
+                        let _ = app.emit(
+                            "alpha://voice-event",
+                            serde_json::json!({
+                                "state": "error",
+                                "live_mic": false,
+                                "error": err_msg.trim(),
+                            }),
+                        );
+                    }
+                }
+            });
+    }
+    Ok(child)
+}
+
+fn clean_text_for_speech(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            continue;
+        }
+        let cleaned = trimmed
+            .trim_start_matches('#')
+            .trim_start_matches('>')
+            .trim_start_matches("- ")
+            .trim_start_matches("* ")
+            .replace("**", "")
+            .replace("__", "")
+            .replace('`', "");
+        if !cleaned.trim().is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(cleaned.trim());
+        }
+    }
+    out
 }
 
 pub fn split_sentences(text: &str) -> Vec<String> {
@@ -517,10 +1027,13 @@ pub struct VoiceManager {
     settings: Mutex<VoiceSettings>,
     capture: Mutex<Option<CaptureHandle>>,
     live_mic_active: AtomicBool,
+    sapi_live_child: Mutex<Option<Child>>,
+    sapi_live_gen: Arc<AtomicU64>,
     tts_child: Mutex<Option<Child>>,
     tts_gen: Arc<AtomicU64>,
+    tts_speaking: Arc<AtomicBool>,
     tts_queue: Mutex<VecDeque<String>>,
-    last_transcript: Mutex<Option<String>>,
+    last_transcript: Arc<Mutex<Option<String>>>,
     last_spoken: Mutex<Option<String>>,
     last_error: Mutex<Option<String>>,
     state: Mutex<String>,
@@ -534,10 +1047,13 @@ impl VoiceManager {
             settings: Mutex::new(loaded),
             capture: Mutex::new(None),
             live_mic_active: AtomicBool::new(false),
+            sapi_live_child: Mutex::new(None),
+            sapi_live_gen: Arc::new(AtomicU64::new(0)),
             tts_child: Mutex::new(None),
             tts_gen: Arc::new(AtomicU64::new(0)),
+            tts_speaking: Arc::new(AtomicBool::new(false)),
             tts_queue: Mutex::new(VecDeque::new()),
-            last_transcript: Mutex::new(None),
+            last_transcript: Arc::new(Mutex::new(None)),
             last_spoken: Mutex::new(None),
             last_error: Mutex::new(None),
             state: Mutex::new("idle".to_string()),
@@ -579,14 +1095,16 @@ impl VoiceManager {
 
     pub fn status(&self) -> VoiceStatus {
         let s = self.settings();
-        let recording = self.capture.lock().unwrap().is_some();
-        let speaking = self
-            .tts_child
-            .lock()
-            .unwrap()
-            .as_mut()
-            .map(|c| matches!(c.try_wait(), Ok(None)))
-            .unwrap_or(false);
+        let recording =
+            self.capture.lock().unwrap().is_some() || self.live_mic_active.load(Ordering::Acquire);
+        let speaking = self.tts_speaking.load(Ordering::Acquire)
+            || self
+                .tts_child
+                .lock()
+                .unwrap()
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
         let cloud_stt_active = s.stt_engine == "local_http" && !is_loopback_url(&s.stt_endpoint);
         let native_mic_available = cpal::default_host().default_input_device().is_some();
         VoiceStatus {
@@ -781,8 +1299,19 @@ impl VoiceManager {
         }
     }
 
+    fn stop_sapi_live_stt(&self) {
+        self.sapi_live_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut guard) = self.sapi_live_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
     pub fn cancel_recording(&self) {
         self.live_mic_active.store(false, Ordering::Release);
+        self.stop_sapi_live_stt();
         let handle = self.capture.lock().unwrap().take();
         drop(handle);
         *self.state.lock().unwrap() = "idle".to_string();
@@ -832,47 +1361,184 @@ impl VoiceManager {
         let stt_settings = settings.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
 
-        let (chunk_tx, chunk_rx) = std::sync::mpsc::sync_channel::<(Vec<i16>, bool)>(2);
+        let resolved_model = resolve_best_whisper_model(&alpha_home, &stt_settings.whisper_model);
+        let use_local_http =
+            stt_settings.stt_engine == "local_http" && is_loopback_url(&stt_settings.stt_endpoint);
+        let use_whisper = resolved_model.is_some()
+            && (find_whisper_server_binary().is_some() || find_whisper_binary().is_some());
+
+        #[cfg(target_os = "windows")]
+        if !use_whisper && !use_local_http {
+            self.stop_sapi_live_stt();
+            let my_gen = self.sapi_live_gen.fetch_add(1, Ordering::SeqCst) + 1;
+            match spawn_windows_sapi_live_stt(
+                app.clone(),
+                Arc::clone(&self.sapi_live_gen),
+                my_gen,
+                Arc::clone(&self.last_transcript),
+                Arc::clone(&self.tts_speaking),
+            ) {
+                Ok(child) => {
+                    if let Ok(mut guard) = self.sapi_live_child.lock() {
+                        *guard = Some(child);
+                    }
+                    self.live_mic_active.store(true, Ordering::Release);
+                    if let Ok(mut st) = self.state.lock() {
+                        *st = "recording".to_string();
+                    }
+                    if let Ok(mut e) = self.last_error.lock() {
+                        *e = None;
+                    }
+                    let _ = app.emit(
+                        "alpha://voice-event",
+                        serde_json::json!({ "state": "recording", "level": 0.0, "live_mic": true }),
+                    );
+                    return Ok(self.status());
+                }
+                Err(err) => {
+                    let _ = app.emit(
+                        "alpha://voice-event",
+                        serde_json::json!({
+                            "state": "recording",
+                            "live_mic": true,
+                            "stt_notice": err,
+                        }),
+                    );
+                }
+            }
+        }
+
+        let job_slot = Arc::new(LatestSttSlot::new());
+        let job_slot_worker = Arc::clone(&job_slot);
         let stop_stt = Arc::clone(&stop);
         let app_stt = app.clone();
+        let last_tr_stt = Arc::clone(&self.last_transcript);
+        let tts_flag_stt = Arc::clone(&self.tts_speaking);
         let _ = std::thread::Builder::new()
             .name("alpha-voice-stt-worker".to_string())
             .spawn(move || {
                 let mut warned_missing = false;
+                let warm_server = resolved_model
+                    .as_ref()
+                    .and_then(|m| WarmWhisperServer::start(m, &stt_settings).ok());
+                let http_client = reqwest::Client::builder()
+                    .pool_max_idle_per_host(2)
+                    .timeout(Duration::from_secs(12))
+                    .build()
+                    .ok();
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok();
+                if warm_server.is_some() {
+                    std::thread::sleep(Duration::from_millis(350));
+                }
+
                 while !stop_stt.load(Ordering::Acquire) {
-                    match chunk_rx.recv_timeout(Duration::from_millis(120)) {
-                        Ok((samples, is_final)) => {
-                            if samples.len() < (TARGET_SAMPLE_RATE as usize / 4) {
-                                continue;
+                    let Some(job) = job_slot_worker.take_blocking(Duration::from_millis(120)) else {
+                        continue;
+                    };
+                    if tts_flag_stt.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let min_len = if job.is_final {
+                        MIN_FINAL_SAMPLES
+                    } else {
+                        MIN_PARTIAL_SAMPLES
+                    };
+                    if job.samples.len() < min_len {
+                        continue;
+                    }
+                    let rms = VadDetector::rms_pcm16(&job.samples);
+                    if rms < MIN_SPEECH_RMS {
+                        continue;
+                    }
+
+                    let mut payload = job.samples;
+                    if job.is_final {
+                        payload.resize(payload.len() + SILENCE_TAIL_SAMPLES, 0i16);
+                    }
+                    let dur_ms = (payload.len() as u64 * 1000) / (TARGET_SAMPLE_RATE as u64);
+
+                    let result = if let (Some(srv), Some(client), Some(runtime)) =
+                        (warm_server.as_ref(), http_client.as_ref(), rt.as_ref())
+                    {
+                        let r = runtime.block_on(transcribe_pcm16_http_warm(
+                            client,
+                            &srv.endpoint,
+                            &payload,
+                            &stt_settings,
+                            false,
+                        ));
+                        log_event(
+                            "INFO",
+                            &format!(
+                                "STT warm-server model={} dur_ms={} rms={:.4} is_final={} e2e_ms={}",
+                                srv.model_name,
+                                dur_ms,
+                                rms,
+                                job.is_final,
+                                job.enqueued_at.elapsed().as_millis()
+                            ),
+                        );
+                        r
+                    } else if let (true, Some(client), Some(runtime)) =
+                        (use_local_http, http_client.as_ref(), rt.as_ref())
+                    {
+                        let r = runtime.block_on(transcribe_pcm16_http_warm(
+                            client,
+                            stt_settings.stt_endpoint.trim(),
+                            &payload,
+                            &stt_settings,
+                            true,
+                        ));
+                        log_event(
+                            "INFO",
+                            &format!(
+                                "STT local-http dur_ms={} rms={:.4} is_final={} e2e_ms={}",
+                                dur_ms,
+                                rms,
+                                job.is_final,
+                                job.enqueued_at.elapsed().as_millis()
+                            ),
+                        );
+                        r
+                    } else {
+                        transcribe_pcm16_whisper_sync(&alpha_home, &payload, &stt_settings, false)
+                    };
+
+                    match result {
+                        Ok(Some(text)) => {
+                            if job.is_final {
+                                if let Ok(mut lt) = last_tr_stt.lock() {
+                                    *lt = Some(text.clone());
+                                }
                             }
-                            match transcribe_pcm16_whisper_sync(&alpha_home, &samples, &stt_settings) {
-                                Ok(Some(text)) => {
-                                    emit_caption(&app_stt, "user", &text, is_final);
-                                }
-                                Ok(None) => {}
-                                Err(err) => {
-                                    if !warned_missing {
-                                        warned_missing = true;
-                                        let _ = app_stt.emit(
-                                            "alpha://voice-event",
-                                            serde_json::json!({
-                                                "state": "recording",
-                                                "live_mic": true,
-                                                "stt_notice": err,
-                                            }),
-                                        );
-                                    }
-                                }
+                            emit_caption(&app_stt, "user", &text, job.is_final);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            if !warned_missing {
+                                warned_missing = true;
+                                let _ = app_stt.emit(
+                                    "alpha://voice-event",
+                                    serde_json::json!({
+                                        "state": "recording",
+                                        "live_mic": true,
+                                        "stt_notice": err,
+                                    }),
+                                );
                             }
                         }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                job_slot_worker.close();
+                drop(warm_server);
             });
 
         let app_cap = app.clone();
         let buf_thread = Arc::clone(&buffer);
+        let job_slot_cap = Arc::clone(&job_slot);
         let join = std::thread::Builder::new()
             .name("alpha-voice-live-mic".to_string())
             .spawn(move || {
@@ -885,21 +1551,31 @@ impl VoiceManager {
                 };
                 let channels = cfg.channels() as usize;
                 let rate = cfg.sample_rate().0;
-                let vad = Arc::new(Mutex::new(VadDetector::new(vad_sens, 40, 900)));
+                let sample_fmt = format!("{:?}", cfg.sample_format());
+                log_event(
+                    "INFO",
+                    &format!(
+                        "Live mic opened: sample_rate={} channels={} format={}",
+                        rate, channels, sample_fmt
+                    ),
+                );
+                let vad = Arc::new(Mutex::new(VadDetector::new(vad_sens, 40, SILENCE_HANG_MS)));
                 let last_emit = Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1)));
                 let last_partial = Arc::new(Mutex::new(Instant::now()));
-                let speech_announced = Arc::new(AtomicBool::new(false));
+                let pre_roll = Arc::new(Mutex::new(VecDeque::<i16>::with_capacity(PRE_ROLL_SAMPLES + 1024)));
                 let utt_buf = Arc::new(Mutex::new(Vec::<i16>::with_capacity(TARGET_SAMPLE_RATE as usize * 8)));
+                let in_speech = Arc::new(AtomicBool::new(false));
 
                 let process_f32 = {
                     let stop_cb = Arc::clone(&stop_thread);
                     let vad_cb = Arc::clone(&vad);
                     let emit_ts = Arc::clone(&last_emit);
                     let partial_ts = Arc::clone(&last_partial);
-                    let speech_ann = Arc::clone(&speech_announced);
+                    let pre_cb = Arc::clone(&pre_roll);
                     let utt_cb = Arc::clone(&utt_buf);
+                    let in_speech_cb = Arc::clone(&in_speech);
                     let app_cb = app_cap.clone();
-                    let tx_cb = chunk_tx.clone();
+                    let slot_cb = Arc::clone(&job_slot_cap);
                     move |samples_f32: &[f32]| {
                         if stop_cb.load(Ordering::Acquire) {
                             return;
@@ -917,30 +1593,61 @@ impl VoiceManager {
                         };
 
                         if speaking_now {
-                            if !speech_ann.swap(true, Ordering::AcqRel) {
-                                emit_caption(&app_cb, "user", "Listening…", false);
-                            }
+                            let just_started = !in_speech_cb.swap(true, Ordering::AcqRel);
                             if let Ok(mut b) = utt_cb.lock() {
-                                let room = (TARGET_SAMPLE_RATE as usize * 20).saturating_sub(b.len());
+                                if just_started {
+                                    b.clear();
+                                    if let Ok(pr) = pre_cb.lock() {
+                                        b.extend(pr.iter().copied());
+                                    }
+                                    if let Ok(mut pt) = partial_ts.lock() {
+                                        *pt = Instant::now();
+                                    }
+                                }
+                                let room = MAX_UTTERANCE_SAMPLES.saturating_sub(b.len());
                                 if room > 0 {
                                     b.extend_from_slice(&pcm[..pcm.len().min(room)]);
                                 }
-                                if let Ok(mut pt) = partial_ts.lock() {
-                                    if pt.elapsed() >= Duration::from_millis(1800)
-                                        && b.len() >= TARGET_SAMPLE_RATE as usize
+                                if b.len() >= MAX_UTTERANCE_SAMPLES {
+                                    let chunk = std::mem::take(&mut *b);
+                                    in_speech_cb.store(false, Ordering::Release);
+                                    slot_cb.push(SttJob {
+                                        samples: chunk,
+                                        is_final: true,
+                                        enqueued_at: Instant::now(),
+                                    });
+                                } else if let Ok(mut pt) = partial_ts.lock() {
+                                    if pt.elapsed() >= Duration::from_millis(PARTIAL_INTERVAL_MS)
+                                        && b.len() >= MIN_PARTIAL_SAMPLES
                                     {
                                         *pt = Instant::now();
-                                        let _ = tx_cb.try_send((b.clone(), false));
+                                        slot_cb.push(SttJob {
+                                            samples: b.clone(),
+                                            is_final: false,
+                                            enqueued_at: Instant::now(),
+                                        });
                                     }
                                 }
                             }
                         } else if ended {
-                            speech_ann.store(false, Ordering::Release);
+                            in_speech_cb.store(false, Ordering::Release);
                             if let Ok(mut b) = utt_cb.lock() {
+                                b.extend_from_slice(&pcm);
                                 if !b.is_empty() {
                                     let chunk = std::mem::take(&mut *b);
-                                    let _ = tx_cb.try_send((chunk, true));
+                                    slot_cb.push(SttJob {
+                                        samples: chunk,
+                                        is_final: true,
+                                        enqueued_at: Instant::now(),
+                                    });
                                 }
+                            }
+                        } else if let Ok(mut pr) = pre_cb.lock() {
+                            for &s in &pcm {
+                                if pr.len() >= PRE_ROLL_SAMPLES {
+                                    pr.pop_front();
+                                }
+                                pr.push_back(s);
                             }
                         }
 
@@ -1083,6 +1790,7 @@ impl VoiceManager {
 
     pub fn stop_mic(&self, app: Option<AppHandle>) -> VoiceStatus {
         self.live_mic_active.store(false, Ordering::Release);
+        self.stop_sapi_live_stt();
         if let Ok(mut guard) = self.capture.lock() {
             let handle = guard.take();
             drop(handle);
@@ -1386,45 +2094,49 @@ impl VoiceManager {
             }
         }
 
-        // Default zero-setup offline TTS on Windows: SAPI SpeechSynthesizer with real
-        // per-sentence stdout markers for synchronized subtitles and completion detection.
+        // Default zero-setup offline TTS on Windows: SAPI SpeechSynthesizer with explicit
+        // default audio device output, UTF-8 stdin sentences (immune to quoting/markdown),
+        // and real per-sentence stdout markers for synchronized subtitles.
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
-            let sentences = split_sentences(&clipped);
+            let speech_clean = clean_text_for_speech(&clipped);
+            let sentences = split_sentences(&speech_clean);
             if sentences.is_empty() {
                 return Ok(false);
             }
             let sapi_rate = ((settings.speech_rate - 1.0) * 6.0).round().clamp(-10.0, 10.0) as i32;
-            let sapi_vol = (settings.volume * 100.0).round().clamp(0.0, 100.0) as i32;
+            let sapi_vol = (settings.volume * 100.0).round().clamp(15.0, 100.0) as i32;
             let voice_clause = settings
                 .tts_voice
                 .as_deref()
                 .filter(|v| !v.trim().is_empty())
                 .map(|v| format!("try {{ $s.SelectVoice('{}') }} catch {{}}; ", escape_ps_single(v)))
                 .unwrap_or_default();
-            let items_ps = sentences
-                .iter()
-                .map(|s| format!("'{}'", escape_ps_single(s)))
-                .collect::<Vec<_>>()
-                .join(",");
             let script = format!(
-                "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; {voice_clause}$s.Rate = {sapi_rate}; $s.Volume = {sapi_vol}; $items = @({items_ps}); for ($i = 0; $i -lt $items.Count; $i++) {{ [Console]::Out.WriteLine(\"SENT:$i\"); [Console]::Out.Flush(); $s.Speak($items[$i]) }}; [Console]::Out.WriteLine('DONE'); [Console]::Out.Flush()"
+                "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; $s.SetOutputToDefaultAudioDevice(); {voice_clause}$s.Rate = {sapi_rate}; $s.Volume = {sapi_vol}; $i = 0; while (($line = [Console]::In.ReadLine()) -ne $null) {{ if ($line.Trim().Length -gt 0) {{ [Console]::Out.WriteLine(\"SENT:$i\"); [Console]::Out.Flush(); $s.Speak($line) }}; $i++ }}; $s.Dispose(); [Console]::Out.WriteLine('DONE'); [Console]::Out.Flush()"
             );
             let mut child = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-                .stdin(Stdio::null())
+                .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
                 .creation_flags(0x0800_0000)
                 .spawn()
                 .map_err(|e| format!("Windows SAPI speech failed to start: {e}"))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                let payload = sentences.join("\n") + "\n";
+                let _ = stdin.write_all(payload.as_bytes());
+                let _ = stdin.flush();
+            }
             let stdout_opt = child.stdout.take();
             *self.tts_child.lock().unwrap() = Some(child);
+            self.tts_speaking.store(true, Ordering::Release);
             *self.state.lock().unwrap() = "speaking".to_string();
 
             if let Some(stdout) = stdout_opt {
                 let gen_ref = Arc::clone(&self.tts_gen);
+                let speaking_flag = Arc::clone(&self.tts_speaking);
                 let total = sentences.len();
                 let app_clone = app.clone();
                 let _ = std::thread::Builder::new()
@@ -1459,6 +2171,7 @@ impl VoiceManager {
                             }
                         }
                         if gen_ref.load(Ordering::SeqCst) == my_gen {
+                            speaking_flag.store(false, Ordering::Release);
                             if let Some(handle) = app_clone.as_ref() {
                                 let _ = handle.emit(
                                     "alpha://voice-event",
@@ -1483,6 +2196,7 @@ impl VoiceManager {
 
     pub fn stop_speaking(&self) {
         self.tts_gen.fetch_add(1, Ordering::SeqCst);
+        self.tts_speaking.store(false, Ordering::Release);
         self.tts_queue.lock().unwrap().clear();
         if let Some(mut child) = self.tts_child.lock().unwrap().take() {
             let _ = child.kill();
@@ -1605,5 +2319,38 @@ mod tests {
         assert!(!st.recording);
         assert!(!st.speaking);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resampler_anti_aliases_and_sanitizes_hallucinations() {
+        let mut stereo_48k = Vec::with_capacity(48_000 * 2);
+        for i in 0..48_000 {
+            let v = ((i as f32) * 0.05).sin() * 0.5;
+            stereo_48k.push(v);
+            stereo_48k.push(v);
+        }
+        let mono_16k = resample_to_mono_16k(&stereo_48k, 2, 48_000);
+        assert_eq!(mono_16k.len(), 16_000);
+        assert!(VadDetector::rms_pcm16(&mono_16k) > 0.2);
+
+        assert_eq!(sanitize_whisper_transcript("[BLANK_AUDIO]  "), None);
+        assert_eq!(
+            sanitize_whisper_transcript("  open notepad [Music] "),
+            Some("open notepad".to_string())
+        );
+
+        let slot = LatestSttSlot::new();
+        slot.push(SttJob {
+            samples: vec![1, 2],
+            is_final: false,
+            enqueued_at: Instant::now(),
+        });
+        slot.push(SttJob {
+            samples: vec![3, 4, 5],
+            is_final: false,
+            enqueued_at: Instant::now(),
+        });
+        let latest = slot.take_blocking(Duration::from_millis(10)).unwrap();
+        assert_eq!(latest.samples, vec![3, 4, 5]);
     }
 }

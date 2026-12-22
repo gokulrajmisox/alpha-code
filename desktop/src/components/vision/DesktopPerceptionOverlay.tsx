@@ -255,41 +255,42 @@ export function DesktopPerceptionOverlay({
 
       <AlphaAgentCursor target={cursor} />
 
-      <AnimatePresence>
-        {captionsVisible && liveCaptions.length > 0 && (
-          <motion.div
-            key="live-captions-bar"
-            initial={reduced ? false : { opacity: 0, y: 14 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={reduced ? undefined : { opacity: 0, y: 10 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="pointer-events-none fixed bottom-12 left-1/2 z-[90] w-[min(640px,84vw)] -translate-x-1/2 rounded-2xl border border-[#60A5FA]/40 bg-[#0F172A]/78 px-4 py-2.5 text-white shadow-[0_12px_32px_rgba(37,99,235,0.22)] backdrop-blur-md"
-          >
-            <div className="space-y-1">
-              {liveCaptions.slice(-2).map((line) => (
-                <div key={line.id} className="flex items-baseline gap-2 text-[13px] leading-[1.45]">
-                  <span
-                    className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-[0.03em] ${
-                      line.speaker === "user"
-                        ? "bg-[#3B82F6]/30 text-[#BFDBFE]"
-                        : "bg-white/15 text-white/90"
-                    }`}
-                  >
-                    {line.speaker === "user" ? "You" : "Alpha Vision"}
-                  </span>
-                  <span
-                    className={`min-w-0 flex-1 truncate ${
-                      line.isFinal ? "text-white" : "italic text-white/75"
-                    }`}
-                  >
-                    {line.text}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {captionsVisible && liveCaptions.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed bottom-12 left-1/2 z-[90] w-[min(640px,84vw)] -translate-x-1/2 rounded-2xl border border-[#60A5FA]/40 bg-[#0F172A]/82 px-4 py-2.5 text-white shadow-[0_12px_32px_rgba(37,99,235,0.22)] backdrop-blur-md"
+        >
+          <div className="space-y-1">
+            {liveCaptions.slice(-2).map((line) => (
+              <div key={line.id} className="flex items-baseline gap-2 text-[13px] leading-[1.45]">
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-semibold tracking-[0.03em] ${
+                    line.speaker === "user"
+                      ? "bg-[#3B82F6]/30 text-[#BFDBFE]"
+                      : "bg-white/15 text-white/90"
+                  }`}
+                >
+                  {line.speaker === "user" ? "You" : "Alpha Vision"}
+                </span>
+                <span
+                  className={`min-w-0 flex-1 break-words transition-colors duration-75 ${
+                    line.isFinal ? "text-white font-normal" : "italic text-white/75"
+                  }`}
+                >
+                  {line.text}
+                  {!line.isFinal && (
+                    <span
+                      aria-hidden="true"
+                      className="ml-1.5 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#60A5FA] align-middle"
+                    />
+                  )}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
 
       <AnimatePresence>
         {(active || caption) && (
@@ -300,19 +301,52 @@ export function DesktopPerceptionOverlay({
             transition={{ duration: 0.2 }}
             className="fixed bottom-6 right-6 flex items-end gap-2.5"
           >
-            <LiveCaptionStream
-              text={caption}
-              speaking={mood === "speaking"}
-              active={
-                mood === "listening" ||
-                mood === "thinking" ||
+            <div className="flex flex-col items-end gap-1.5">
+              {(mood === "thinking" ||
                 mood === "executing" ||
-                mood === "moving"
-              }
-              isError={mood === "error"}
-              compact
-            />
-            <KipCharacter mood={mood} size={52} />
+                mood === "listening" ||
+                mood === "speaking") && (
+                <div className="inline-flex items-center gap-1.5 rounded-full border border-[#60A5FA]/40 bg-[#0F172A]/88 px-2.5 py-1 text-[11px] font-medium text-white shadow-md">
+                  <span className="flex items-center gap-0.5" aria-hidden="true">
+                    {[0, 1, 2].map((i) => (
+                      <motion.span
+                        key={i}
+                        className="h-1 w-1 rounded-full bg-[#60A5FA]"
+                        animate={reduced ? undefined : { y: [0, -2.5, 0], opacity: [0.4, 1, 0.4] }}
+                        transition={{
+                          duration: 0.7,
+                          repeat: Infinity,
+                          delay: i * 0.14,
+                          ease: "easeInOut",
+                        }}
+                      />
+                    ))}
+                  </span>
+                  <span>
+                    {mood === "listening"
+                      ? "Listening…"
+                      : mood === "speaking"
+                        ? "Speaking…"
+                        : mood === "executing"
+                          ? "Processing…"
+                          : "Thinking…"}
+                  </span>
+                </div>
+              )}
+              <LiveCaptionStream
+                text={caption}
+                speaking={mood === "speaking"}
+                active={
+                  mood === "listening" ||
+                  mood === "thinking" ||
+                  mood === "executing" ||
+                  mood === "moving"
+                }
+                isError={mood === "error"}
+                compact
+              />
+            </div>
+            <KipCharacter mood={mood} micLevel={micLevel} size={52} />
           </motion.div>
         )}
       </AnimatePresence>

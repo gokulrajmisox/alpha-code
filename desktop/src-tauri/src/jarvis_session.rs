@@ -62,9 +62,9 @@ impl JarvisState {
 #[serde(rename_all = "snake_case")]
 pub enum ResponseModality {
     /// Voice reply + subtitles when the user spoke; text-only when typed.
-    #[default]
     Auto,
     /// Always speak replies and show synchronized subtitles.
+    #[default]
     VoiceSubtitles,
     /// Never auto-speak replies.
     TextOnly,

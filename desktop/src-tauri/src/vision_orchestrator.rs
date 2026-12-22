@@ -179,6 +179,19 @@ pub struct VisionTaskRecord {
     pub completed_at_ms: Option<i64>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VisionMemoryItem {
+    pub id: String,
+    pub category: String,
+    pub content: String,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub source: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct VisionMemorySnapshot {
     #[serde(default)]
@@ -189,6 +202,8 @@ struct VisionMemorySnapshot {
     messages_by_session: BTreeMap<String, Vec<VisionMemoryMessage>>,
     #[serde(default)]
     task_history: Vec<VisionTaskRecord>,
+    #[serde(default)]
+    memory_items: Vec<VisionMemoryItem>,
 }
 
 pub fn vision_memory_path(alpha_home: &Path) -> PathBuf {
@@ -212,6 +227,7 @@ impl Default for VisionMemoryStore {
             session_order: vec![sid],
             messages_by_session: BTreeMap::new(),
             task_history: Vec::new(),
+            memory_items: Vec::new(),
         };
         Self {
             path: None,
@@ -380,6 +396,194 @@ impl VisionMemoryStore {
             .lock()
             .map(|g| g.task_history.clone())
             .unwrap_or_default()
+    }
+
+    pub fn list_items(&self, query: Option<&str>, category: Option<&str>) -> Vec<VisionMemoryItem> {
+        let Ok(g) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let q = query.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+        let cat = category.map(|s| s.trim().to_ascii_lowercase()).unwrap_or_default();
+        let mut items: Vec<VisionMemoryItem> = g
+            .memory_items
+            .iter()
+            .filter(|it| {
+                if !cat.is_empty() && cat != "all" && it.category.to_ascii_lowercase() != cat {
+                    return false;
+                }
+                if !q.is_empty()
+                    && !it.content.to_ascii_lowercase().contains(&q)
+                    && !it.category.to_ascii_lowercase().contains(&q)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        items.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+        });
+        items
+    }
+
+    pub fn add_item(
+        &self,
+        category: &str,
+        content: &str,
+        pinned: bool,
+        source: &str,
+    ) -> Result<VisionMemoryItem, String> {
+        let clean = redact_secrets(content).trim().to_string();
+        if clean.is_empty() {
+            return Err("Memory note cannot be empty.".to_string());
+        }
+        let clipped: String = clean.chars().take(600).collect();
+        let norm_cat = match category.trim().to_ascii_lowercase().as_str() {
+            "preference" | "preferences" => "preference",
+            "workflow" | "workflows" => "workflow",
+            "app_context" | "app" => "app_context",
+            "constraint" | "constraints" => "constraint",
+            _ => "fact",
+        }
+        .to_string();
+        let now = Utc::now().timestamp_millis();
+        let mut g = self
+            .inner
+            .lock()
+            .map_err(|_| "Vision memory lock poisoned".to_string())?;
+        if let Some(existing) = g
+            .memory_items
+            .iter_mut()
+            .find(|it| it.content.eq_ignore_ascii_case(&clipped))
+        {
+            existing.category = norm_cat;
+            existing.pinned = existing.pinned || pinned;
+            existing.updated_at_ms = now;
+            let out = existing.clone();
+            self.flush(&g);
+            return Ok(out);
+        }
+        let item = VisionMemoryItem {
+            id: format!("vmem-{}", &Uuid::new_v4().simple().to_string()[..10]),
+            category: norm_cat,
+            content: clipped,
+            pinned,
+            source: if source.trim().is_empty() {
+                "user".to_string()
+            } else {
+                source.trim().to_string()
+            },
+            created_at_ms: now,
+            updated_at_ms: now,
+        };
+        g.memory_items.insert(0, item.clone());
+        if g.memory_items.len() > 200 {
+            g.memory_items.truncate(200);
+        }
+        self.flush(&g);
+        Ok(item)
+    }
+
+    pub fn toggle_pin(&self, item_id: &str) -> Option<VisionMemoryItem> {
+        let id = item_id.trim();
+        let mut g = self.inner.lock().ok()?;
+        let item = g.memory_items.iter_mut().find(|it| it.id == id)?;
+        item.pinned = !item.pinned;
+        item.updated_at_ms = Utc::now().timestamp_millis();
+        let out = item.clone();
+        self.flush(&g);
+        Some(out)
+    }
+
+    pub fn delete_item(&self, item_id: &str) -> bool {
+        let id = item_id.trim();
+        let Ok(mut g) = self.inner.lock() else {
+            return false;
+        };
+        let before = g.memory_items.len();
+        g.memory_items.retain(|it| it.id != id);
+        let removed = g.memory_items.len() != before;
+        if removed {
+            self.flush(&g);
+        }
+        removed
+    }
+
+    pub fn clear_items(&self) -> usize {
+        let Ok(mut g) = self.inner.lock() else {
+            return 0;
+        };
+        let count = g.memory_items.len();
+        if count > 0 {
+            g.memory_items.clear();
+            self.flush(&g);
+        }
+        count
+    }
+
+    pub fn maybe_capture_explicit_memory(&self, goal: &str) -> Option<VisionMemoryItem> {
+        let trimmed = goal.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let extracted = lower
+            .strip_prefix("remember that ")
+            .or_else(|| lower.strip_prefix("remember: "))
+            .or_else(|| lower.strip_prefix("remember "))
+            .map(|rest| {
+                let offset = trimmed.len().saturating_sub(rest.len());
+                trimmed[offset..].trim()
+            });
+        if let Some(note) = extracted.filter(|s| s.len() >= 4) {
+            let cat = if lower.contains("never ") || lower.contains("don't ") || lower.contains("do not ") {
+                "constraint"
+            } else if lower.contains("prefer") || lower.contains("always ") {
+                "preference"
+            } else {
+                "fact"
+            };
+            return self.add_item(cat, note, false, "auto").ok();
+        }
+        None
+    }
+
+    pub fn format_prompt_context(&self, active_window: &str, limit: usize) -> String {
+        let items = self.list_items(None, None);
+        if items.is_empty() {
+            return String::new();
+        }
+        let win_lower = active_window.to_ascii_lowercase();
+        let mut scored: Vec<(i32, &VisionMemoryItem)> = items
+            .iter()
+            .map(|it| {
+                let mut score = if it.pinned { 100 } else { 10 };
+                if !win_lower.is_empty()
+                    && win_lower != "unknown"
+                    && it.content.to_ascii_lowercase().contains(&win_lower)
+                {
+                    score += 40;
+                }
+                if it.category == "constraint" || it.category == "preference" {
+                    score += 15;
+                }
+                (score, it)
+            })
+            .collect();
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| b.1.updated_at_ms.cmp(&a.1.updated_at_ms))
+        });
+        let lines: Vec<String> = scored
+            .into_iter()
+            .take(limit.clamp(1, 20))
+            .map(|(_, it)| format!("- [{}] {}", it.category, it.content))
+            .collect();
+        if lines.is_empty() {
+            String::new()
+        } else {
+            format!("Alpha Vision Memory:\n{}\n", lines.join("\n"))
+        }
     }
 }
 
@@ -1295,16 +1499,28 @@ impl VisionOrchestrator {
             json!({ "session_id": clean_sid }),
         );
 
+        if self.memory.maybe_capture_explicit_memory(goal).is_some() {
+            Self::emit_event(
+                app,
+                &clean_sid,
+                &task_id,
+                "vision.memory.updated",
+                json!({ "session_id": clean_sid }),
+            );
+        }
+
         let mut messages = self.memory.recent_chat_messages(&clean_sid, 16);
         let active_title = fg_win
             .as_ref()
             .map(|w| w.title.as_str())
             .unwrap_or("unknown");
+        let memory_block = self.memory.format_prompt_context(active_title, 12);
         let system_prompt = format!(
             "You are ALPHA VISION, an independent autonomous desktop intelligence operating directly on the user's Windows computer (decoupled from Alpha Code chat).\n\
 Active window: {active_title}\n\
 Preferred tool tier: {preferred_tier:?}\n\
 Plan: {}\n\
+{memory_block}\
 Be concise, factual, and never fabricate actions or results. Use tools when desktop, window, application, filesystem, or terminal interaction is required.",
             plan.join(" -> ")
         );
@@ -1813,6 +2029,26 @@ mod tests {
         assert_eq!(reloaded.memory.get_messages(Some(&s1)).len(), 2);
         assert_eq!(reloaded.memory.get_messages(Some(&s2)).len(), 1);
         assert_eq!(reloaded.memory.recent_chat_messages(&s1, 10).len(), 2);
+
+        let m1 = reloaded
+            .memory
+            .add_item("preference", "Prefer Chrome for web research", true, "user")
+            .unwrap();
+        let m2 = reloaded
+            .memory
+            .maybe_capture_explicit_memory("Remember that I never want auto-shutdown")
+            .unwrap();
+        assert_eq!(m2.category, "constraint");
+        assert_eq!(reloaded.memory.list_items(None, None).len(), 2);
+        let ctx = reloaded.memory.format_prompt_context("Chrome", 5);
+        assert!(ctx.contains("Prefer Chrome"));
+        assert!(ctx.contains("auto-shutdown"));
+        assert!(reloaded.memory.toggle_pin(&m1.id).is_some());
+        assert!(reloaded.memory.delete_item(&m2.id));
+        assert_eq!(reloaded.memory.list_items(None, None).len(), 1);
+        let reloaded2 = VisionOrchestrator::with_home(dir.clone());
+        assert_eq!(reloaded2.memory.list_items(None, None).len(), 1);
+        assert_eq!(reloaded2.memory.clear_items(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -298,6 +298,46 @@ pub fn classify_voice_intent(transcript: &str) -> VoiceIntentResult {
         };
     }
 
+    if bare.starts_with("remember that ") || bare.starts_with("remember: ") || bare.starts_with("remember ") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::SystemControl,
+            action: "save_memory".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+    if matches!(bare, "scroll down" | "page down") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::ComputerUseExecution,
+            action: "scroll_down".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+    if matches!(bare, "scroll up" | "page up") {
+        return VoiceIntentResult {
+            category: VoiceIntentCategory::ComputerUseExecution,
+            action: "scroll_up".to_string(),
+            cleaned_text: cleaned,
+            target_app: None,
+            requested_agents: Vec::new(),
+            model_hint: None,
+            deterministic: true,
+            requires_confirmation: false,
+            speech_rate_delta: None,
+        };
+    }
+
     // 3. Provider / Model Management
     if let Some(rest) = extract_after_prefix(&cleaned, &["switch to my ", "switch to ", "use model ", "change model to "]) {
         let rest_l = rest.to_ascii_lowercase();

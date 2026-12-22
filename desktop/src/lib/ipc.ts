@@ -2286,6 +2286,35 @@ export const alphaIpc = {
     if (!isTauriRuntime()) return;
     return invoke("vision2_set_hud_pill_rect", { x, y, width, height });
   },
+  async vision2ListMemory(
+    query?: string | null,
+    category?: string | null
+  ): Promise<import("./types").VisionMemoryItem[]> {
+    if (!isTauriRuntime()) return [];
+    return invoke("vision2_list_memory", { query: query ?? null, category: category ?? null });
+  },
+  async vision2AddMemory(
+    category: string,
+    content: string,
+    pinned = false
+  ): Promise<import("./types").VisionMemoryItem> {
+    requireTauri();
+    return invoke("vision2_add_memory", { category, content, pinned });
+  },
+  async vision2ToggleMemoryPin(
+    itemId: string
+  ): Promise<import("./types").VisionMemoryItem | null> {
+    if (!isTauriRuntime()) return null;
+    return invoke("vision2_toggle_memory_pin", { itemId });
+  },
+  async vision2DeleteMemory(itemId: string): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    return invoke("vision2_delete_memory", { itemId });
+  },
+  async vision2ClearMemory(): Promise<number> {
+    if (!isTauriRuntime()) return 0;
+    return invoke("vision2_clear_memory");
+  },
   async vision2StopAll(): Promise<boolean> {
     if (!isTauriRuntime()) return false;
     return invoke("vision2_stop_all");

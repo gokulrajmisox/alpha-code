@@ -2280,6 +2280,16 @@ export interface VoiceCaptionEvent {
   timestamp_ms: number;
 }
 
+export interface VisionMemoryItem {
+  id: string;
+  category: "preference" | "workflow" | "app_context" | "constraint" | "fact" | string;
+  content: string;
+  pinned: boolean;
+  source: string;
+  created_at_ms: number;
+  updated_at_ms: number;
+}
+
 export interface CliModelDiscoveryReply {
   runtime_id: string;
   ok: boolean;
